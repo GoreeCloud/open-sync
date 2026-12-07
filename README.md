@@ -23,3 +23,5 @@ Apache-2.0; see [LICENSE](LICENSE). Third-party components require independent p
 See the [PostgreSQL fixture](storage/postgres/README.md) for isolated contract tests.
 
 The PostgreSQL fixture also tests a logical backup restored to an independent disposable database, including full row comparison, recorded revocations, restricted roles, and continued writes. Production recovery is not qualified.
+
+The [synthetic Rust recovery gateway](docs/RECOVERY-GATEWAY.md) adds an internal storage-backend contract, closed-by-default recovery, current-grant checks and epoch-bound local sessions/cursors. The only Rust backend is still in-memory; the PostgreSQL fixture remains separate.
