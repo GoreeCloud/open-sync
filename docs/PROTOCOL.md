@@ -7,3 +7,5 @@ The model validates account, app, profile, collection and device scope, bounds I
 Next: design actual authentication/consent and revocation contracts, durable PostgreSQL transactions and restart/recovery tests, scoped epoch cursor tokens, byte/tenant quotas, schema migration and reviewed client-side cryptography. No server listener, deployment, SDK or user-data integration is implemented.
 
 The separate [PostgreSQL synthetic fixture](../storage/postgres/README.md) implements transactional storage semantics and crash/restart checks, but is not connected to the Rust engine. Production authentication, scoped tokens, role separation, encryption and adapter qualification remain open.
+
+The fixture now restricts routine execution to a dedicated gateway role and tests multi-session locking and revocation races. Trusted principal arguments remain synthetic; a production gateway must derive these exclusively from qualified identity and consent contracts.
