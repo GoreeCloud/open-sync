@@ -9,3 +9,5 @@ Next: design actual authentication/consent and revocation contracts, durable Pos
 The separate [PostgreSQL synthetic fixture](../storage/postgres/README.md) implements transactional storage semantics and crash/restart checks, but is not connected to the Rust engine. Production authentication, scoped tokens, role separation, encryption and adapter qualification remain open.
 
 The fixture now restricts routine execution to a dedicated gateway role and tests multi-session locking and revocation races. Trusted principal arguments remain synthetic; a production gateway must derive these exclusively from qualified identity and consent contracts.
+
+Recovery must fail closed until post-backup grant/revocation changes have been reconciled against qualified Identity/consent authorities and stale cursors and sessions invalidated. The independent synthetic backup test only preserves captured state; it is not an authorization recovery implementation.

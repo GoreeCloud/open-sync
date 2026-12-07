@@ -9,3 +9,9 @@ The SQL routines accept trusted harness principals, not authenticated user input
 ## Concurrent transaction tests
 
 The harness uses distinct psql sessions and observes actual database lock waits before releasing transactions. It checks competing revisions, identical concurrent retry, rollback handoff without phantom receipts, and a write waiting on a grant revoked before the write can proceed. Restricted-role tests exercise both allowed routines and denied direct access. These are bounded deterministic tests, not load or production authorization qualification. Python 3 standard library orchestrates the tests; no new package dependency.
+
+## Independent backup and restore fixture
+
+The disposable source is dumped using pg_dump custom format after the concurrency tests. A second independently created network-isolated container receives a transactionally restored archive after SHA-256 verification; both containers are removed on exit. A truncated synthetic copy fails the checksum comparison. The fixture recreates the reviewed NOLOGIN roles, compares every logical row in all five tables, replays the receipt and privilege tests, verifies sequences and fresh writes, and checks that the source is unchanged. No production backup or secrets are used.
+
+A backup contains authorization state as of its capture time. Production recovery MUST start with access disabled, reconcile revocations and current grants against qualified Identity and consent authorities, invalidate stale sessions/cursors, and establish a new history epoch before admitting writes. The fixture only proves preservation of grants and revocations already captured in the backup. SHA-256 detects accidental corruption against a trusted digest; it does not authenticate a hostile archive. Encryption, authenticated backup manifests, retention, operational restoration, and point-in-time recovery remain unqualified. Never restore into a live database with this test harness.

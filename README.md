@@ -21,3 +21,5 @@ Experimental synthetic in-memory reference core under development. A separate Po
 Apache-2.0; see [LICENSE](LICENSE). Third-party components require independent provenance and compatibility review before inclusion.
 
 See the [PostgreSQL fixture](storage/postgres/README.md) for isolated contract tests.
+
+The PostgreSQL fixture also tests a logical backup restored to an independent disposable database, including full row comparison, recorded revocations, restricted roles, and continued writes. Production recovery is not qualified.

@@ -34,4 +34,5 @@ ready
 run_sql restart.sql
 run_sql roles.sql
 python3 concurrency.py "$cid"
+python3 backup_restore.py "$cid"
 echo 'PostgreSQL synthetic contract fixture passed'

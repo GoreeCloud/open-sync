@@ -17,3 +17,5 @@ Experimental in-memory reference semantics: account/collection isolation, atomic
 - Self-hosted container deployment, health checks, metrics without sensitive contents, security tests and synthetic fixtures.
 
 The PostgreSQL fixture also verifies restricted gateway privileges, concurrent same-record conflict handling, exact concurrent retries, rollback handoff and revocation races. This remains synthetic qualification, not production identity enforcement or load testing.
+
+Synthetic independent PostgreSQL logical restore verifies checksum comparison, all five tables, replay receipts, recorded revocation, restricted privileges, and continued writes. Production recovery and authorization reconciliation are not implemented.
