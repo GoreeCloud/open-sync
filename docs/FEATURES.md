@@ -2,7 +2,7 @@
 
 ## Implemented
 
-Repository planning documentation only. No service, client or integration is implemented.
+Experimental in-memory reference semantics: account/collection isolation, atomic staged batches, revision conflicts, exact retry receipts, tombstones and bounded change pages. No authenticated service, persistence, encryption or integration is implemented.
 
 ## Planned
 

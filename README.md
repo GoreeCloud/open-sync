@@ -10,7 +10,7 @@ Initial integration targets are Browser (bookmarks, settings, extensions), Launc
 
 ## Status
 
-Planning baseline only. No runtime, protocol, encryption, clients, or integrations are implemented or verified.
+Experimental synthetic in-memory reference core under development. No authenticated service, durable storage, encryption, native SDK, or application integration is implemented. Do not use real user data. See [protocol model](docs/PROTOCOL.md).
 
 - [Roadmap](docs/ROADMAP.md)
 - [Features](docs/FEATURES.md)
