@@ -33,3 +33,5 @@ The separate [SQLite offline queue reference](storage/sqlite/README.md) tests du
 The [local client/gateway conformance harness](tests/integration/README.md) exercises the actual SQLite queue and Rust gateway over private local pipes: lost receipts, stale in-flight epochs, conflicts, atomic rollback, tombstones and revocation. This is synthetic integration testing, not a production transport. PostgreSQL is still a separate fixture.
 
 The SQLite reference now persists staged downloaded records/tombstones and the exact bootstrap checkpoint atomically (schema v2); the local integration harness verifies durable commit before acknowledging the gateway. Seven integration tests, 17 SQLite tests and 18 Rust tests cover this reference. No production client or database adapter.
+
+The SQLite replica supports transactional incremental pages from the durable checkpoint. The Rust reference engine reports the failing mutation/record and both staged and committed revisions on conflict. 48 Rust/Python tests cover the reference; no production transport or native PostgreSQL adapter.

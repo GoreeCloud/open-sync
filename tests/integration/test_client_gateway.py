@@ -170,4 +170,56 @@ class Integration(unittest.TestCase):
         self.q.acknowledge_bootstrap(1,0)
         self.assertEqual(self.send(self.q.next_batch(1)),[("pending",1,1)])
 
+    def apply_delta_response(self,epoch,after,result):
+        self.assertTrue(result.startswith("ok "),result)
+        parts=result.split()
+        position,more=int(parts[1]),bool(int(parts[2]))
+        events=[]
+        for i in range(3,len(parts),6):
+            cursor,record,revision,schema,op,payload=parts[i:i+6]
+            events.append(dict(cursor=int(cursor),record=record,revision=int(revision),schema=int(schema),op=op,payload=None if op=="delete" else payload))
+        self.q.apply_delta(epoch,after,events,position,more)
+        return position,more
+
+    def test_incremental_cross_device_updates_and_lost_page(self):
+        self.bootstrap()
+        self.assertEqual(self.call("bootstrap d2"),"ok 0 0")
+        self.assertEqual(self.send([m("one",payload="ab"),m("two",1,payload=None,op="delete"),m("three",record="keep",payload="ff")],device="d2"),[("one",1,1),("two",2,2),("three",3,1)])
+        first=self.call("delta d1 0")
+        # Simulate response loss before local commit; request the durable cursor again.
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1),(0,[]))
+        self.assertEqual(first,self.call("delta d1 0"))
+        self.assertEqual(self.apply_delta_response(1,0,first),(1,True))
+        self.reopen()
+        self.assertEqual(self.apply_delta_response(1,1,self.call("delta d1 1")),(2,True))
+        self.assertEqual(self.apply_delta_response(1,2,self.call("delta d1 2")),(3,False))
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1),(3,[("keep",1,b"\xff",0),("r",2,None,1)]))
+        self.assertEqual(self.apply_delta_response(1,3,self.call("delta d1 3")),(3,False))
+
+    def test_delta_after_revocation_and_recovery_denied(self):
+        self.bootstrap()
+        self.assertEqual(self.call("revoke d1"),"ok")
+        self.assertTrue(self.call("delta d1 0").startswith("err "))
+        self.assertEqual(self.call("recover 2"),"ok")
+        self.reopen(2)
+        self.assertTrue(self.call("delta d1 0").startswith("err "))
+        self.bootstrap(2)
+        self.assertEqual(self.apply_delta_response(2,0,self.call("delta d1 0")),(0,False))
+
+    def test_conflict_identifies_failed_mutation_and_committed_revision(self):
+        self.bootstrap()
+        response=self.send([m("first"),m("second")])
+        self.assertIn('mutation_id: "second"',response)
+        self.assertIn('record: "r"',response)
+        self.assertIn('current_revision: 1',response)
+        self.assertIn('committed_revision: 0',response)
+        self.assertEqual(self.call("delta d1 0"),"ok 0 0")
+        self.assertEqual(self.send([m("first")]),[("first",1,1)])
+        response=self.send([m("stale")])
+        self.assertIn('mutation_id: "stale"',response)
+        self.assertIn('current_revision: 1',response)
+        self.assertIn('committed_revision: 1',response)
+
 if __name__=="__main__":unittest.main()

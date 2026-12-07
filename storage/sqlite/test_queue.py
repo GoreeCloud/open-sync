@@ -176,4 +176,38 @@ os._exit(17)
         self.q.acknowledge_bootstrap(1,1)
         self.assertEqual(self.q.next_batch(1),[m()])
 
+    def test_incremental_page_commit_and_reopen(self):
+        self.ready()
+        self.q.enqueue(1,m("pending"))
+        self.q.apply_delta(1,0,[self.event(1,1,payload="ab")],1,True)
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1),(1,[("r",1,b"\xab",0)]))
+        self.q.apply_delta(1,1,[self.event(2,2,payload=None,op="delete")],2,False)
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1),(2,[("r",2,None,1)]))
+        self.assertEqual(self.q.next_batch(1),[m("pending")])
+
+    def test_incremental_malformed_page_rolls_back_checkpoint(self):
+        self.ready()
+        with self.assertRaises(ValueError):
+            self.q.apply_delta(1,0,[self.event(1,1),self.event(2,3)],2,False)
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1),(0,[]))
+        self.q.apply_delta(1,0,[self.event(1,1)],1,False)
+        with self.assertRaises(ValueError):
+            self.q.apply_delta(1,0,[self.event(1,1)],1,False)
+        self.assertEqual(self.q.replica_snapshot(1),(1,[("r",1,b"\x01",0)]))
+
+    def test_delta_requires_current_acknowledged_bootstrap(self):
+        self.q.begin_bootstrap(1)
+        self.q.apply_page(1,0,[],0,False)
+        with self.assertRaises(ValueError):
+            self.q.apply_delta(1,0,[self.event(1,1)],1,False)
+        self.q.acknowledge_bootstrap(1,0)
+        self.q.advance(2)
+        with self.assertRaises(ValueError):
+            self.q.apply_delta(1,0,[self.event(1,1)],1,False)
+        with self.assertRaises(ValueError):
+            self.q.apply_delta(2,0,[self.event(1,1)],1,False)
+
 if __name__=="__main__":unittest.main()

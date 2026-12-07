@@ -10,6 +10,8 @@ struct Fixture {
     sessions: BTreeMap<(u64, String), Session>,
     epoch: u64,
     cursors: BTreeMap<String, Cursor>,
+    delta_cursors: BTreeMap<(String, u64), Cursor>,
+    ready: std::collections::BTreeSet<String>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -23,6 +25,8 @@ impl Fixture {
             sessions: BTreeMap::new(),
             epoch: 0,
             cursors: BTreeMap::new(),
+            delta_cursors: BTreeMap::new(),
+            ready: std::collections::BTreeSet::new(),
         }
     }
     fn reconcile(&mut self, epoch: u64) -> Result<String, String> {
@@ -36,6 +40,8 @@ impl Fixture {
             .map_err(|e| format!("{e:?}"))?;
         self.epoch = epoch;
         self.cursors.clear();
+        self.delta_cursors.clear();
+        self.ready.clear();
         for d in ["d1", "d2"] {
             let session = self
                 .gateway
@@ -51,6 +57,31 @@ impl Fixture {
             .cloned()
             .ok_or_else(|| "unknown synthetic session".into())
     }
+    fn render_page(page: &open_sync_core::Page) -> String {
+        let mut response = format!("ok {} {}", page.next_cursor, u8::from(page.has_more));
+        for event in &page.events {
+            let (op, body) = match &event.operation {
+                Operation::Put(bytes) => (
+                    "put",
+                    bytes
+                        .iter()
+                        .flat_map(|b| {
+                            [
+                                b"0123456789abcdef"[(b >> 4) as usize] as char,
+                                b"0123456789abcdef"[(b & 15) as usize] as char,
+                            ]
+                        })
+                        .collect::<String>(),
+                ),
+                Operation::Delete => ("delete", "-".into()),
+            };
+            response.push_str(&format!(
+                " {} {} {} {} {} {}",
+                event.cursor, event.record, event.revision, event.schema_version, op, body
+            ));
+        }
+        response
+    }
     fn command(&mut self, words: &[&str]) -> Result<String, String> {
         match words {
             ["recover", epoch] => self.reconcile(epoch.parse().map_err(|_| "invalid epoch")?),
@@ -61,6 +92,8 @@ impl Fixture {
                         .begin_bootstrap(&session, &self.collection)
                         .map_err(|e| format!("{e:?}"))?;
                     self.cursors.remove(*device);
+                    self.ready.remove(*device);
+                    self.delta_cursors.retain(|(d, _), _| d != *device);
                 } else if !self.cursors.contains_key(*device) {
                     return Err("missing cursor".into());
                 }
@@ -68,33 +101,29 @@ impl Fixture {
                     .gateway
                     .pull(&session, &self.collection, self.cursors.get(*device), 1)
                     .map_err(|e| format!("{e:?}"))?;
-                let mut response = format!(
-                    "ok {} {}",
-                    page.page.next_cursor,
-                    u8::from(page.page.has_more)
-                );
-                for event in &page.page.events {
-                    let (op, body) = match &event.operation {
-                        Operation::Put(bytes) => (
-                            "put",
-                            bytes
-                                .iter()
-                                .flat_map(|b| {
-                                    [
-                                        b"0123456789abcdef"[(b >> 4) as usize] as char,
-                                        b"0123456789abcdef"[(b & 15) as usize] as char,
-                                    ]
-                                })
-                                .collect::<String>(),
-                        ),
-                        Operation::Delete => ("delete", "-".into()),
-                    };
-                    response.push_str(&format!(
-                        " {} {} {} {} {} {}",
-                        event.cursor, event.record, event.revision, event.schema_version, op, body
-                    ));
-                }
+                let response = Self::render_page(&page.page);
+                self.delta_cursors
+                    .insert(((*device).into(), page.page.next_cursor), page.next.clone());
                 self.cursors.insert((*device).into(), page.next);
+                Ok(response)
+            }
+            ["delta", device, position] => {
+                if !self.ready.contains(*device) {
+                    return Err("BootstrapRequired".into());
+                }
+                let after = position.parse::<u64>().map_err(|_| "invalid cursor")?;
+                let session = self.session(self.epoch, device)?;
+                let cursor = self
+                    .delta_cursors
+                    .get(&((*device).into(), after))
+                    .ok_or("missing cursor")?;
+                let page = self
+                    .gateway
+                    .pull(&session, &self.collection, Some(cursor), 1)
+                    .map_err(|e| format!("{e:?}"))?;
+                let response = Self::render_page(&page.page);
+                self.delta_cursors
+                    .insert(((*device).into(), page.page.next_cursor), page.next);
                 Ok(response)
             }
             ["ack", device] => {
@@ -103,6 +132,7 @@ impl Fixture {
                 self.gateway
                     .acknowledge_bootstrap(&session, &self.collection, cursor)
                     .map_err(|e| format!("{e:?}"))?;
+                self.ready.insert((*device).into());
                 Ok("ok".into())
             }
             ["bootstrap", device] => {
@@ -128,6 +158,8 @@ impl Fixture {
                 self.gateway
                     .revoke("account", device)
                     .map_err(|e| format!("{e:?}"))?;
+                self.ready.remove(*device);
+                self.delta_cursors.retain(|(d, _), _| d != *device);
                 Ok("ok".into())
             }
             ["push", device, epoch, rest @ ..]
