@@ -13,3 +13,5 @@ The fixture now restricts routine execution to a dedicated gateway role and test
 Recovery must fail closed until post-backup grant/revocation changes have been reconciled against qualified Identity/consent authorities and stale cursors and sessions invalidated. The independent synthetic backup test only preserves captured state; it is not an authorization recovery implementation.
 
 The [recovery gateway reference](RECOVERY-GATEWAY.md) tests the in-process epoch and grant boundary over the memory backend. Production requires independently durable monotonic epochs, authenticated complete grant snapshots, signed cursor/session tokens and enforced client rebootstrap before writes. No native PostgreSQL adapter exists.
+
+Reference bootstrap flow: pull from zero, continue sequentially to final page, acknowledge final cursor, submit epoch/scope-bound queued batch. Reject earlier-epoch batches, cross-scope cursors and writes before readiness. Acknowledgment is synthetic; production still needs authenticated durable client application, stale queue quarantine and explicit rebase.

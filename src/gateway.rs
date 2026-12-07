@@ -46,6 +46,8 @@ pub enum GatewayError {
     InvalidGrants,
     Denied,
     InvalidCursor,
+    BootstrapRequired,
+    StaleBatch,
     Backend(Error),
 }
 
@@ -73,6 +75,44 @@ pub struct ScopedPage {
     pub next: Cursor,
 }
 
+/// A queued mutation batch retains the epoch and scope from when it was created.
+#[derive(Clone)]
+pub struct QueuedBatch {
+    epoch: u64,
+    account: String,
+    device: String,
+    collection: Collection,
+    mutations: Vec<Mutation>,
+}
+impl QueuedBatch {
+    pub fn synthetic(
+        session: &Session,
+        collection: &Collection,
+        mutations: Vec<Mutation>,
+    ) -> Result<Self, GatewayError> {
+        if mutations.is_empty()
+            || mutations.len() > MAX_BATCH
+            || mutations.iter().any(|m| !m.valid())
+        {
+            return Err(GatewayError::Backend(Error::Invalid));
+        }
+        Ok(Self {
+            epoch: session.epoch,
+            account: session.account.clone(),
+            device: session.device.clone(),
+            collection: collection.clone(),
+            mutations,
+        })
+    }
+}
+
+type BootstrapKey = (String, String, Collection);
+#[derive(Clone, Copy)]
+enum Bootstrap {
+    Reading { position: u64, complete: bool },
+    Ready,
+}
+
 /// Starts closed, even if the provided storage was restored from an open backup.
 /// The floor is supplied by an independent authority, not restored storage.
 pub struct Gateway<B: StorageBackend> {
@@ -80,6 +120,7 @@ pub struct Gateway<B: StorageBackend> {
     floor: u64,
     active: bool,
     grants: BTreeMap<(String, String), Principal>,
+    bootstrap: BTreeMap<BootstrapKey, Bootstrap>,
 }
 
 impl<B: StorageBackend> Gateway<B> {
@@ -89,6 +130,7 @@ impl<B: StorageBackend> Gateway<B> {
             floor: minimum_epoch,
             active: false,
             grants: BTreeMap::new(),
+            bootstrap: BTreeMap::new(),
         }
     }
 
@@ -96,6 +138,7 @@ impl<B: StorageBackend> Gateway<B> {
     pub fn begin_recovery(&mut self) {
         self.active = false;
         self.grants.clear();
+        self.bootstrap.clear();
     }
 
     /// Synthetic supervisor API. Snapshot completeness, authority authenticity and
@@ -154,6 +197,8 @@ impl<B: StorageBackend> Gateway<B> {
             return Err(GatewayError::Closed);
         }
         self.grants.remove(&(account.to_owned(), device.to_owned()));
+        self.bootstrap
+            .retain(|(a, d, _), _| a != account || d != device);
         Ok(())
     }
 
@@ -176,18 +221,56 @@ impl<B: StorageBackend> Gateway<B> {
             .map_err(GatewayError::Backend)
     }
 
+    fn key(s: &Session, c: &Collection) -> BootstrapKey {
+        (s.account.clone(), s.device.clone(), c.clone())
+    }
+
+    /// Acknowledge a complete sequential pull. This is a client assertion,
+    /// not cryptographic evidence that local state was applied.
+    pub fn acknowledge_bootstrap(
+        &mut self,
+        s: &Session,
+        c: &Collection,
+        cursor: &Cursor,
+    ) -> Result<(), GatewayError> {
+        self.authorize(s, c)?;
+        if cursor.epoch != self.floor {
+            return Err(GatewayError::StaleEpoch);
+        }
+        if cursor.account != s.account || cursor.device != s.device || &cursor.collection != c {
+            return Err(GatewayError::InvalidCursor);
+        }
+        let key = Self::key(s, c);
+        match self.bootstrap.get(&key) {
+            Some(Bootstrap::Reading {
+                position,
+                complete: true,
+            }) if *position == cursor.position => {
+                self.bootstrap.insert(key, Bootstrap::Ready);
+                Ok(())
+            }
+            _ => Err(GatewayError::BootstrapRequired),
+        }
+    }
+
     pub fn push(
         &mut self,
         s: &Session,
         c: &Collection,
-        batch: &[Mutation],
+        batch: &QueuedBatch,
     ) -> Result<Vec<Receipt>, GatewayError> {
         let p = self.authorize(s, c)?;
-        if batch.is_empty() || batch.len() > MAX_BATCH || batch.iter().any(|m| !m.valid()) {
-            return Err(GatewayError::Backend(Error::Invalid));
+        if batch.epoch != self.floor {
+            return Err(GatewayError::StaleBatch);
+        }
+        if batch.account != s.account || batch.device != s.device || &batch.collection != c {
+            return Err(GatewayError::Denied);
+        }
+        if !matches!(self.bootstrap.get(&Self::key(s, c)), Some(Bootstrap::Ready)) {
+            return Err(GatewayError::BootstrapRequired);
         }
         self.backend
-            .push(&p, c, batch)
+            .push(&p, c, &batch.mutations)
             .map_err(GatewayError::Backend)
     }
 
@@ -212,10 +295,45 @@ impl<B: StorageBackend> Gateway<B> {
             }
             Some(cur) => cur.position,
         };
+        let key = Self::key(s, c);
+        // While bootstrapping, only the exact sequential continuation may advance.
+        // A new zero-origin pull restarts an incomplete bootstrap.
+        let ready = matches!(self.bootstrap.get(&key), Some(Bootstrap::Ready));
+        if !ready
+            && cursor.is_some()
+            && !matches!(self.bootstrap.get(&key),
+            Some(Bootstrap::Reading{position, ..}) if *position == after)
+        {
+            return Err(GatewayError::InvalidCursor);
+        }
         let page = self
             .backend
             .pull(&p, c, after, limit)
             .map_err(GatewayError::Backend)?;
+        // A faulty backend must not manufacture readiness or skip history.
+        let expected = after
+            .checked_add(page.events.len() as u64)
+            .ok_or(GatewayError::InvalidCursor)?;
+        if page.events.len() > limit
+            || page.next_cursor != expected
+            || page
+                .events
+                .iter()
+                .enumerate()
+                .any(|(i, e)| e.cursor != after + i as u64 + 1)
+            || (page.has_more && page.events.is_empty())
+        {
+            return Err(GatewayError::InvalidCursor);
+        }
+        if !ready {
+            self.bootstrap.insert(
+                key,
+                Bootstrap::Reading {
+                    position: page.next_cursor,
+                    complete: !page.has_more,
+                },
+            );
+        }
         let next = Cursor {
             account: s.account.clone(),
             device: s.device.clone(),
@@ -281,16 +399,19 @@ mod tests {
         let mut g = Gateway::new(Engine::default(), 0);
         g.reconcile(1, vec![principal.clone()]).unwrap();
         let s = g.synthetic_session("a", "d").unwrap();
-        g.push(&s, &c, &[m()]).unwrap();
+        let initial = g.pull(&s, &c, None, 10).unwrap();
+        g.acknowledge_bootstrap(&s, &c, &initial.next).unwrap();
+        let batch = QueuedBatch::synthetic(&s, &c, vec![m()]).unwrap();
+        g.push(&s, &c, &batch).unwrap();
         let page = g.pull(&s, &c, None, 10).unwrap();
         g.begin_recovery();
-        assert_eq!(g.push(&s, &c, &[m()]), Err(GatewayError::Closed));
+        assert_eq!(g.push(&s, &c, &batch), Err(GatewayError::Closed));
         assert_eq!(
             g.reconcile(1, vec![principal.clone()]),
             Err(GatewayError::StaleEpoch)
         );
         g.reconcile(2, vec![principal]).unwrap();
-        assert_eq!(g.push(&s, &c, &[m()]), Err(GatewayError::StaleEpoch));
+        assert_eq!(g.push(&s, &c, &batch), Err(GatewayError::StaleEpoch));
         let fresh = g.synthetic_session("a", "d").unwrap();
         assert_eq!(
             g.pull(&fresh, &c, Some(&page.next), 10),
@@ -339,8 +460,9 @@ mod tests {
         let mut g = Gateway::new(Engine::default(), 0);
         g.reconcile(5, vec![principal.clone()]).unwrap();
         let s = g.synthetic_session("a", "d").unwrap();
+        let batch = QueuedBatch::synthetic(&s, &c, vec![m()]).unwrap();
         g.revoke("a", "d").unwrap();
-        assert_eq!(g.push(&s, &c, &[m()]), Err(GatewayError::Denied));
+        assert_eq!(g.push(&s, &c, &batch), Err(GatewayError::Denied));
         assert_eq!(g.pull(&s, &c, None, 1), Err(GatewayError::Denied));
         assert_eq!(
             g.reconcile(6, vec![principal.clone()]),
@@ -401,9 +523,10 @@ mod tests {
         let mut g = Gateway::new(Spy::default(), 0);
         g.reconcile(1, vec![p("a", "d", vec![c1.clone()])]).unwrap();
         let s = g.synthetic_session("a", "d").unwrap();
-        assert_eq!(g.push(&s, &c2, &[m()]), Err(GatewayError::Denied));
+        let batch = QueuedBatch::synthetic(&s, &c1, vec![m()]).unwrap();
+        assert_eq!(g.push(&s, &c2, &batch), Err(GatewayError::Denied));
         assert_eq!(
-            g.push(&s, &c1, &[]),
+            QueuedBatch::synthetic(&s, &c1, vec![]).map(|_| Vec::<Receipt>::new()),
             Err(GatewayError::Backend(Error::Invalid))
         );
         assert_eq!(
@@ -412,16 +535,109 @@ mod tests {
         );
         assert_eq!(g.backend.calls, 0);
         assert_eq!(
-            g.push(&s, &c1, &[m()]),
-            Err(GatewayError::Backend(Error::Capacity))
+            g.push(&s, &c1, &batch),
+            Err(GatewayError::BootstrapRequired)
         );
         assert_eq!(
             g.pull(&s, &c1, None, 1),
             Err(GatewayError::Backend(Error::Capacity))
         );
-        assert_eq!(g.backend.calls, 2);
+        assert_eq!(g.backend.calls, 1);
         g.begin_recovery();
         assert_eq!(g.pull(&s, &c1, None, 1), Err(GatewayError::Closed));
-        assert_eq!(g.backend.calls, 2);
+        assert_eq!(g.backend.calls, 1);
+    }
+
+    #[test]
+    fn sequential_bootstrap_and_acknowledgment_gate_writes() {
+        let c = c("browser");
+        let principal = p("a", "d", vec![c.clone()]);
+        let mut engine = Engine::default();
+        let mut second = m();
+        second.id = "two".into();
+        second.base_revision = 1;
+        engine.push(&principal, &c, &[m(), second]).unwrap();
+        let mut g = Gateway::new(engine, 0);
+        g.reconcile(1, vec![principal]).unwrap();
+        let s = g.synthetic_session("a", "d").unwrap();
+        let mut fresh = m();
+        fresh.id = "three".into();
+        fresh.base_revision = 2;
+        let batch = QueuedBatch::synthetic(&s, &c, vec![fresh]).unwrap();
+        assert_eq!(g.push(&s, &c, &batch), Err(GatewayError::BootstrapRequired));
+        let first = g.pull(&s, &c, None, 1).unwrap();
+        assert!(first.page.has_more);
+        assert_eq!(
+            g.acknowledge_bootstrap(&s, &c, &first.next),
+            Err(GatewayError::BootstrapRequired)
+        );
+        let last = g.pull(&s, &c, Some(&first.next), 1).unwrap();
+        assert!(!last.page.has_more);
+        assert_eq!(g.push(&s, &c, &batch), Err(GatewayError::BootstrapRequired));
+        assert_eq!(
+            g.acknowledge_bootstrap(&s, &c, &first.next),
+            Err(GatewayError::BootstrapRequired)
+        );
+        g.acknowledge_bootstrap(&s, &c, &last.next).unwrap();
+        assert_eq!(g.push(&s, &c, &batch).unwrap()[0].cursor, 3);
+    }
+
+    #[test]
+    fn stale_queue_rejected_even_after_fresh_bootstrap() {
+        let c = c("browser");
+        let principal = p("a", "d", vec![c.clone()]);
+        let mut g = Gateway::new(Engine::default(), 0);
+        g.reconcile(1, vec![principal.clone()]).unwrap();
+        let old = g.synthetic_session("a", "d").unwrap();
+        let queued = QueuedBatch::synthetic(&old, &c, vec![m()]).unwrap();
+        g.begin_recovery();
+        g.reconcile(2, vec![principal]).unwrap();
+        let fresh = g.synthetic_session("a", "d").unwrap();
+        let page = g.pull(&fresh, &c, None, 1).unwrap();
+        g.acknowledge_bootstrap(&fresh, &c, &page.next).unwrap();
+        assert_eq!(g.push(&fresh, &c, &queued), Err(GatewayError::StaleBatch));
+        let new = QueuedBatch::synthetic(&fresh, &c, vec![m()]).unwrap();
+        assert!(g.push(&fresh, &c, &new).is_ok());
+    }
+
+    #[test]
+    fn bootstrap_is_scope_specific_and_revocation_clears_it() {
+        let a = c("browser");
+        let b = c("keyboard");
+        let principal = p("a", "d", vec![a.clone(), b.clone()]);
+        let mut g = Gateway::new(Engine::default(), 0);
+        g.reconcile(1, vec![principal]).unwrap();
+        let s = g.synthetic_session("a", "d").unwrap();
+        let page = g.pull(&s, &a, None, 1).unwrap();
+        g.acknowledge_bootstrap(&s, &a, &page.next).unwrap();
+        let batch = QueuedBatch::synthetic(&s, &b, vec![m()]).unwrap();
+        assert_eq!(g.push(&s, &b, &batch), Err(GatewayError::BootstrapRequired));
+        assert_eq!(
+            g.acknowledge_bootstrap(&s, &b, &page.next),
+            Err(GatewayError::InvalidCursor)
+        );
+        g.revoke("a", "d").unwrap();
+        assert!(g.bootstrap.is_empty());
+    }
+
+    #[test]
+    fn out_of_sequence_cursor_is_rejected() {
+        let c = c("browser");
+        let principal = p("a", "d", vec![c.clone()]);
+        let mut store = Engine::default();
+        let mut second = m();
+        second.id = "two".into();
+        second.base_revision = 1;
+        store.push(&principal, &c, &[m(), second]).unwrap();
+        let mut g = Gateway::new(store, 0);
+        g.reconcile(1, vec![principal]).unwrap();
+        let s = g.synthetic_session("a", "d").unwrap();
+        let first = g.pull(&s, &c, None, 1).unwrap();
+        let last = g.pull(&s, &c, Some(&first.next), 1).unwrap();
+        g.pull(&s, &c, None, 1).unwrap();
+        assert_eq!(
+            g.pull(&s, &c, Some(&last.next), 1),
+            Err(GatewayError::InvalidCursor)
+        );
     }
 }

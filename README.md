@@ -25,3 +25,5 @@ See the [PostgreSQL fixture](storage/postgres/README.md) for isolated contract t
 The PostgreSQL fixture also tests a logical backup restored to an independent disposable database, including full row comparison, recorded revocations, restricted roles, and continued writes. Production recovery is not qualified.
 
 The [synthetic Rust recovery gateway](docs/RECOVERY-GATEWAY.md) adds an internal storage-backend contract, closed-by-default recovery, current-grant checks and epoch-bound local sessions/cursors. The only Rust backend is still in-memory; the PostgreSQL fixture remains separate.
+
+The recovery gateway now requires a complete sequential bootstrap and final cursor acknowledgment before scoped writes; epoch-bound queued batches from older recovery epochs are rejected. Synthetic in-process enforcement only.
