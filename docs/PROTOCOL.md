@@ -15,3 +15,5 @@ Recovery must fail closed until post-backup grant/revocation changes have been r
 The [recovery gateway reference](RECOVERY-GATEWAY.md) tests the in-process epoch and grant boundary over the memory backend. Production requires independently durable monotonic epochs, authenticated complete grant snapshots, signed cursor/session tokens and enforced client rebootstrap before writes. No native PostgreSQL adapter exists.
 
 Reference bootstrap flow: pull from zero, continue sequentially to final page, acknowledge final cursor, submit epoch/scope-bound queued batch. Reject earlier-epoch batches, cross-scope cursors and writes before readiness. Acknowledgment is synthetic; production still needs authenticated durable client application, stale queue quarantine and explicit rebase.
+
+The separate SQLite client queue reference retains original epoch/scope/IDs, quarantines older pending work on recovery, gates dispatch on bootstrap acknowledgment, and uses transactional validated receipt handling. Production needs authenticated transport, local application-state transaction, dispatcher coordination, encrypted storage and explicit user review.

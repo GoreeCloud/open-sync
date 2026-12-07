@@ -14,6 +14,7 @@ jobs:
       - run: cargo +1.85.0 fmt --check
       - run: cargo +1.85.0 clippy --locked --offline --all-targets -- -D warnings
       - run: cargo +1.85.0 test --locked --offline
+      - run: python3 -B -m unittest discover -s storage/sqlite -v
   postgres-contract:
     runs-on: ubuntu-latest
     timeout-minutes: 5
