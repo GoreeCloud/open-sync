@@ -1,0 +1,208 @@
+"""Synthetic durable offline queue. No credentials, real payloads or production SDK."""
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+
+MAX_ITEMS = 256
+MAX_PAYLOAD = 65536
+MAX_BYTES = 8 * 1024 * 1024
+MAX_INT = 2**63 - 1
+
+def ident(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", value) is not None
+
+def integer(value, minimum=0):
+    return type(value) is int and minimum <= value <= MAX_INT
+
+def mutation(value):
+    if not isinstance(value, dict) or set(value) != {"id","record","base","schema","op","payload"}:
+        raise ValueError("invalid mutation")
+    if not ident(value["id"]) or not ident(value["record"]) or not integer(value["base"]) or type(value["schema"]) is not int or value["schema"] != 1:
+        raise ValueError("invalid mutation")
+    payload = value["payload"]
+    if value["op"] == "put":
+        if not isinstance(payload,str) or len(payload) not in range(2,2*MAX_PAYLOAD+1) or len(payload)%2 or re.fullmatch(r"[0-9a-f]+",payload) is None:
+            raise ValueError("invalid payload")
+    elif value["op"] != "delete" or payload is not None:
+        raise ValueError("invalid operation")
+    return json.dumps(value, sort_keys=True, separators=(",",":"))
+
+class Queue:
+    """One account/device/app/profile/collection per private database.
+    Caller must use a trusted owner-only directory and current authenticated epoch.
+    No encryption, network transport or proof of local application.
+    """
+    def __init__(self, path, scope, epoch):
+        if not isinstance(scope,(tuple,list)) or len(scope)!=5 or not all(ident(x) for x in scope) or not integer(epoch,1):
+            raise ValueError("invalid scope or epoch")
+        path=Path(path)
+        parent=path.parent
+        if parent.is_symlink() or parent.stat().st_uid != os.getuid() or parent.stat().st_mode & 0o077:
+            raise PermissionError("private queue directory required")
+        try:
+            fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+            os.close(fd)
+        except FileExistsError:
+            if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
+                raise PermissionError("private queue file required")
+        self.db=sqlite3.connect(path,timeout=5,isolation_level=None)
+        try:
+            self.db.execute("PRAGMA trusted_schema=OFF")
+            self.db.execute("PRAGMA foreign_keys=ON")
+            self.db.execute("PRAGMA synchronous=FULL")
+            self.db.execute("PRAGMA journal_mode=DELETE")
+            with self.tx():
+                self.db.execute("""CREATE TABLE IF NOT EXISTS meta (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    version INTEGER NOT NULL, scope TEXT NOT NULL,
+                    epoch INTEGER NOT NULL CHECK(epoch>0), ready INTEGER NOT NULL CHECK(ready IN(0,1)))""")
+                self.db.execute("""CREATE TABLE IF NOT EXISTS queue (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                    epoch INTEGER NOT NULL, body TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN('pending','quarantined','conflict','acked','superseded')),
+                    receipt_cursor INTEGER, receipt_revision INTEGER)""")
+                self.db.execute("INSERT OR IGNORE INTO meta VALUES(1,1,?,?,0)",(json.dumps(list(scope)),epoch))
+                version,stored_scope,stored_epoch=self.db.execute("SELECT version,scope,epoch FROM meta WHERE singleton=1").fetchone()
+                if version!=1 or stored_scope!=json.dumps(list(scope)):
+                    raise ValueError("queue scope or version mismatch")
+                if epoch < stored_epoch:
+                    raise ValueError("stale epoch")
+                if epoch > stored_epoch:
+                    self._advance(epoch)
+        except BaseException:
+            self.db.close()
+            raise
+
+    @contextlib.contextmanager
+    def tx(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.db.execute("COMMIT")
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+
+    def close(self):
+        self.db.close()
+
+    def _meta(self):
+        return self.db.execute("SELECT epoch,ready FROM meta WHERE singleton=1").fetchone()
+
+    def _advance(self,epoch):
+        self.db.execute("UPDATE queue SET status='quarantined' WHERE status IN ('pending','conflict')")
+        self.db.execute("UPDATE meta SET epoch=?,ready=0 WHERE singleton=1",(epoch,))
+
+    def advance(self,epoch):
+        with self.tx():
+            if not integer(epoch,1) or epoch <= self._meta()[0]:
+                raise ValueError("non-increasing epoch")
+            self._advance(epoch)
+
+    def acknowledge_bootstrap(self,epoch):
+        """Trusted synthetic assertion; future SDK must atomically apply state first."""
+        with self.tx():
+            if not integer(epoch,1) or epoch != self._meta()[0]:
+                raise ValueError("stale bootstrap")
+            self.db.execute("UPDATE meta SET ready=1 WHERE singleton=1")
+
+    def _insert(self,epoch,body):
+        value=json.loads(body)
+        existing=self.db.execute("SELECT epoch,body FROM queue WHERE id=?",(value["id"],)).fetchone()
+        if existing:
+            if existing!=(epoch,body):
+                raise ValueError("mutation id reuse")
+            return False
+        count,size=self.db.execute("SELECT count(*),coalesce(sum(length(body)),0) FROM queue").fetchone()
+        if count>=MAX_ITEMS or size+len(body)>MAX_BYTES:
+            raise ValueError("queue capacity")
+        self.db.execute("INSERT INTO queue(id,epoch,body,status) VALUES(?,?,?,'pending')",(value["id"],epoch,body))
+        return True
+
+    def enqueue(self,epoch,value):
+        body=mutation(value)
+        with self.tx():
+            if not integer(epoch,1) or epoch!=self._meta()[0]:
+                raise ValueError("stale enqueue")
+            return self._insert(epoch,body)
+
+    def next_batch(self,epoch,limit=32):
+        if not integer(limit,1) or limit>32:
+            raise ValueError("batch limit")
+        with self.tx():
+            if not integer(epoch,1) or self._meta()!=(epoch,1):
+                raise ValueError("bootstrap required or stale epoch")
+            # Stop at first unresolved conflict. Later mutations may depend on it.
+            rows=self.db.execute("SELECT status,body FROM queue WHERE epoch=? AND status IN ('pending','conflict') ORDER BY seq LIMIT ?",(epoch,limit)).fetchall()
+            result=[]
+            for status,body in rows:
+                if status=="conflict":
+                    break
+                result.append(json.loads(body))
+            return result
+
+    def acknowledge(self,epoch,receipts):
+        """Only an authenticated durable server ACK may call this in a future SDK.
+        This reference accepts synthetic receipt tuples (mutation_id,cursor,revision).
+        """
+        if not isinstance(receipts,list) or not 1<=len(receipts)<=32 or any(not isinstance(x,(tuple,list)) or len(x)!=3 or not ident(x[0]) or not integer(x[1],1) or not integer(x[2],1) for x in receipts):
+            raise ValueError("invalid receipts")
+        if len({x[0] for x in receipts})!=len(receipts):
+            raise ValueError("duplicate receipts")
+        with self.tx():
+            if not integer(epoch,1) or self._meta()!=(epoch,1):
+                raise ValueError("stale acknowledgment")
+            pending=self.db.execute("SELECT id,status FROM queue WHERE epoch=? AND status IN ('pending','conflict') ORDER BY seq LIMIT ?",(epoch,len(receipts))).fetchall()
+            # Exact duplicate ACK after commit is harmless; mixed old/new ACKs are not accepted.
+            stored=[self.db.execute("SELECT epoch,status,receipt_cursor,receipt_revision FROM queue WHERE id=?",(x[0],)).fetchone() for x in receipts]
+            if all(row==(epoch,"acked",x[1],x[2]) for row,x in zip(stored,receipts)):
+                return
+            if pending!=[(x[0],"pending") for x in receipts]:
+                raise ValueError("acknowledgment must match queue prefix")
+            for mid,cursor,revision in receipts:
+                body=self.db.execute("SELECT body FROM queue WHERE id=?",(mid,)).fetchone()[0]
+                if revision != json.loads(body)["base"]+1:
+                    raise ValueError("receipt revision mismatch")
+                if self.db.execute("SELECT 1 FROM queue WHERE epoch=? AND receipt_cursor=? AND id<>?",(epoch,cursor,mid)).fetchone():
+                    raise ValueError("receipt cursor reuse")
+            if len({x[1] for x in receipts})!=len(receipts):
+                raise ValueError("duplicate receipt cursor")
+            for mid,cursor,revision in receipts:
+                self.db.execute("UPDATE queue SET status='acked',receipt_cursor=?,receipt_revision=? WHERE id=?",(cursor,revision,mid))
+
+    def mark_conflict(self,epoch,mid):
+        with self.tx():
+            if not integer(epoch,1) or self._meta()!=(epoch,1):
+                raise ValueError("stale conflict")
+            first=self.db.execute("SELECT id,status FROM queue WHERE epoch=? AND status IN ('pending','conflict') ORDER BY seq LIMIT 1",(epoch,)).fetchone()
+            if first!=(mid,"pending"):
+                raise ValueError("conflict must refer to queue head")
+            self.db.execute("UPDATE queue SET status='conflict' WHERE id=?",(mid,))
+
+    def resolve(self,epoch,old_id,replacement):
+        """Explicit trusted review, never automatically relabel an old batch.
+        Replacement uses fresh id and same record; caller supplies reviewed revision.
+        New mutations append at tail; later pending entries can depend on prior state.
+        Conflict resolution therefore quarantines remaining pending entries for review.
+        """
+        body=mutation(replacement)
+        if replacement["id"]==old_id:
+            raise ValueError("new mutation id required")
+        with self.tx():
+            if not integer(epoch,1) or self._meta()!=(epoch,1):
+                raise ValueError("bootstrap required")
+            old=self.db.execute("SELECT body,status FROM queue WHERE id=?",(old_id,)).fetchone()
+            if not old or old[1] not in ("quarantined","conflict") or json.loads(old[0])["record"]!=replacement["record"]:
+                raise ValueError("review required for matching record")
+            if self.db.execute("SELECT 1 FROM queue WHERE id=?",(replacement["id"],)).fetchone():
+                raise ValueError("fresh mutation id required")
+            self.db.execute("UPDATE queue SET status='quarantined' WHERE status='pending'")
+            self._insert(epoch,body)
+            self.db.execute("UPDATE queue SET status='superseded' WHERE id=?",(old_id,))
+
+    def statuses(self):
+        return self.db.execute("SELECT id,epoch,status FROM queue ORDER BY seq").fetchall()
