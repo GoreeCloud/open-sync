@@ -31,3 +31,5 @@ Five cross-language integration tests connect the SQLite queue reference to the 
 Schema v2 adds durable snapshot staging, validated per-page checkpoint transactions, atomic publication, version-1 queue migration and epoch/cursor-bound local readiness. Integrated tests apply real synthetic gateway events before acknowledgment. Actual application-state integration, authenticated transport and encryption remain planned.
 
 Incremental replica application validates each page, atomically advances the durable cursor, preserves pending mutations and rejects stale/out-of-order input. Local cross-device integration tests exercise lost-page retry. Reference Rust conflict details identify the failing mutation/record and staged versus committed revisions.
+
+PostgreSQL conflict parity: GC001 structured mutation/record and staged/pre-batch revision details, GC002 replay mismatch, explicit schema 1 in pulled events. Exact diagnostics and transaction rollback tested alongside existing restart, role, concurrency and restore fixtures. No native adapter.

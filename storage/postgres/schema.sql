@@ -57,7 +57,7 @@ CREATE FUNCTION push(p_account text, p_device text, p_app text, p_profile text,
                      p_collection text, batch jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
 DECLARE s scopes%ROWTYPE; m jsonb; prior receipts%ROWTYPE; head bigint; new_cursor bigint;
-        new_revision bigint; payload_bytes bytea; result jsonb := '[]'::jsonb;
+        new_revision bigint; initial_cursor bigint; committed_head bigint; payload_bytes bytea; result jsonb := '[]'::jsonb;
 BEGIN
     SELECT * INTO s FROM scopes WHERE account=p_account AND app=p_app AND profile=p_profile
         AND collection=p_collection FOR UPDATE;
@@ -70,6 +70,7 @@ BEGIN
     IF jsonb_array_length(batch) NOT BETWEEN 1 AND 32 THEN
         RAISE EXCEPTION 'invalid batch length' USING ERRCODE='22023';
     END IF;
+    initial_cursor := s.cursor;
     FOR m IN SELECT value FROM jsonb_array_elements(batch) LOOP
         IF jsonb_typeof(m) IS DISTINCT FROM 'object' THEN
             RAISE EXCEPTION 'invalid mutation' USING ERRCODE='22023';
@@ -107,14 +108,22 @@ BEGIN
         END IF;
         SELECT * INTO prior FROM receipts WHERE scope_id=s.id AND device=p_device AND mutation_id=m->>'id';
         IF FOUND THEN
-            IF prior.request IS DISTINCT FROM m THEN RAISE EXCEPTION 'replay mismatch' USING ERRCODE='P0001'; END IF;
+            IF prior.request IS DISTINCT FROM m THEN RAISE EXCEPTION 'replay mismatch' USING ERRCODE='GC002'; END IF;
             SELECT revision INTO new_revision FROM events WHERE scope_id=s.id AND cursor=prior.cursor;
             result := result || jsonb_build_array(jsonb_build_object('cursor',prior.cursor,'revision',new_revision));
             CONTINUE;
         END IF;
         SELECT revision INTO head FROM records WHERE scope_id=s.id AND record_id=m->>'record';
         head := coalesce(head,0);
-        IF head <> (m->>'base')::bigint THEN RAISE EXCEPTION 'revision conflict' USING ERRCODE='40001'; END IF;
+        IF head <> (m->>'base')::bigint THEN
+            -- Scope lock protects the pre-batch history. Staged events must not
+            -- masquerade as committed state if the whole batch is rejected.
+            SELECT coalesce(max(revision),0) INTO committed_head FROM events
+                WHERE scope_id=s.id AND record_id=m->>'record' AND cursor<=initial_cursor;
+            RAISE EXCEPTION 'revision conflict' USING ERRCODE='GC001',
+                DETAIL=jsonb_build_object('mutation_id',m->>'id','record',m->>'record',
+                    'current_revision',head,'committed_revision',committed_head)::text;
+        END IF;
         IF s.cursor >= 2048 THEN RAISE EXCEPTION 'capacity' USING ERRCODE='54000'; END IF;
         new_revision := head+1;
         new_cursor := s.cursor+1;
@@ -144,7 +153,7 @@ BEGIN
         RAISE EXCEPTION 'invalid cursor or page' USING ERRCODE='22023';
     END IF;
     SELECT coalesce(jsonb_agg(jsonb_build_object('cursor',e.cursor,'record',e.record_id,
-        'revision',e.revision,'op',e.operation,'payload',encode(e.payload,'hex')) ORDER BY e.cursor),'[]'::jsonb),
+        'revision',e.revision,'schema',1,'op',e.operation,'payload',encode(e.payload,'hex')) ORDER BY e.cursor),'[]'::jsonb),
         coalesce(max(e.cursor),after_cursor) INTO page,next_cursor
     FROM (SELECT * FROM events WHERE scope_id=s.id AND cursor>after_cursor ORDER BY cursor LIMIT page_limit) e;
     RETURN jsonb_build_object('events',page,'next_cursor',next_cursor,'has_more',next_cursor<s.cursor);
