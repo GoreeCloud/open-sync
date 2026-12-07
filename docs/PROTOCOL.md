@@ -1,0 +1,7 @@
+# Experimental v1 protocol model
+
+This repository contains an in-memory synthetic reference engine, not a production sync service. The trusted synthetic principal is a test input; it is not an identity or authentication mechanism.
+
+The model validates account, app, profile, collection and device scope, bounds IDs and payload sizes, uses atomic staged batches, per-record revisions, exact device-scoped retry receipts, tombstones and bounded ordered change pages. Payload bytes are opaque but NOT encrypted by this model. The cursor is a numeric position scoped by the authenticated request, not a signed token. State is lost when the process exits; memory cloning and event caps are deliberately unsuitable for production. Never pass real user data.
+
+Next: design actual authentication/consent and revocation contracts, durable PostgreSQL transactions and restart/recovery tests, scoped epoch cursor tokens, byte/tenant quotas, schema migration and reviewed client-side cryptography. No server listener, deployment, SDK or user-data integration is implemented.
