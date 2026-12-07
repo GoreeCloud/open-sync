@@ -1,0 +1,17 @@
+# Features
+
+## Implemented
+
+Repository planning documentation only. No service, client or integration is implemented.
+
+## Planned
+
+- Mandatory common cloud application-state interface; local-only mode remains available.
+- Account/app/profile/collection/device scoped authorization and versioned manifests.
+- End-to-end encrypted private payloads with client-held keys and explicit recovery policy; metadata leakage documented. No custom cryptography.
+- Durable offline mutation queue, idempotent writes, incremental cursors, snapshots, bounded retries, tombstones, schema migration, quota and integrity checks.
+- Collection-specific merge policies: per-field settings, stable ordered layouts, set semantics, CRDTs where justified, explicit conflicts for ambiguous changes.
+- Selective sync, enrollment and revocation, device groups, restore preview, user export, deletion and audit receipts.
+- Browser extension inventory and preferences (no silent installation); Launcher portable profiles with device-specific mapping; Keyboard explicit clipboard opt-in, expiry and exclusions.
+- Web console, first-party native SDKs, documented REST API, CLI, constrained MCP via approved Mesh interfaces.
+- Self-hosted container deployment, health checks, metrics without sensitive contents, security tests and synthetic fixtures.

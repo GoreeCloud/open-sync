@@ -1,1 +1,21 @@
-# open-sync
+# GoreeCloud Open Sync
+
+Open Sync is the mandatory platform for cloud-based application-state synchronization across the GoreeCloud ecosystem. I am building it as a native, open-source, self-hostable service with a web control center, first-party SDKs, and a CLI.
+
+## Scope
+
+Applications that offer cloud-based application-state synchronization must integrate Open Sync instead of creating independent competing synchronization backends. User enrollment and individual data categories remain consent-controlled; local/offline use remains available wherever feasible. Open Sync is separate from GoreeCloud Sync, whose planned domain is general file and directory synchronization.
+
+Initial integration targets are Browser (bookmarks, settings, extensions), Launcher (portable layouts, preferences and profiles), and Keyboard (layouts, settings, and explicitly opted-in clipboard history). Credentials belong to an approved vault/identity authority rather than ordinary sync collections.
+
+## Status
+
+Planning baseline only. No runtime, protocol, encryption, clients, or integrations are implemented or verified.
+
+- [Roadmap](docs/ROADMAP.md)
+- [Features](docs/FEATURES.md)
+- [Objectives](docs/OBJECTIVES.md)
+
+## License
+
+Apache-2.0; see [LICENSE](LICENSE). Third-party components require independent provenance and compatibility review before inclusion.
