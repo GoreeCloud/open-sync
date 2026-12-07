@@ -25,3 +25,5 @@ The synthetic Rust gateway now implements a storage-backend trait, closed-by-def
 Recovery write admission now requires a completed sequential pull and explicit final cursor acknowledgment for each device/collection. Epoch- and scope-bound queued batches reject stale epochs; revocation and recovery clear readiness. No durable client queue or authenticated client acknowledgment.
 
 A Python standard-library SQLite offline queue fixture persists scoped mutations, acknowledgment state and recovery quarantine; validates receipts and requires explicit reviewed replacement with a fresh mutation ID. Twelve synthetic tests cover reopen, rollback, conflict, epoch and bounds. Native SDK and integration remain planned.
+
+Five cross-language integration tests connect the SQLite queue reference to the Rust memory gateway, demonstrating lost-ACK retry, recovery quarantine, explicit rebase, atomic failure, tombstone protection and revocation. The fixture has no network service, native client, durable server backend or authenticated receipts.

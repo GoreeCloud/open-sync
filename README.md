@@ -29,3 +29,5 @@ The [synthetic Rust recovery gateway](docs/RECOVERY-GATEWAY.md) adds an internal
 The recovery gateway now requires a complete sequential bootstrap and final cursor acknowledgment before scoped writes; epoch-bound queued batches from older recovery epochs are rejected. Synthetic in-process enforcement only.
 
 The separate [SQLite offline queue reference](storage/sqlite/README.md) tests durable local mutation retention, epoch quarantine, exact ACK retries and explicit conflict replacement with synthetic data. It is not wired to the Rust gateway.
+
+The [local client/gateway conformance harness](tests/integration/README.md) exercises the actual SQLite queue and Rust gateway over private local pipes: lost receipts, stale in-flight epochs, conflicts, atomic rollback, tombstones and revocation. This is synthetic integration testing, not a production transport. PostgreSQL is still a separate fixture.

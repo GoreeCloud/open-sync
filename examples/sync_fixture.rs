@@ -1,0 +1,149 @@
+//! Local synthetic integration harness, never a production transport.
+use open_sync_core::gateway::{Gateway, QueuedBatch, Session};
+use open_sync_core::{Collection, Engine, Mutation, Operation, Principal};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+
+struct Fixture {
+    gateway: Gateway<Engine>,
+    collection: Collection,
+    sessions: BTreeMap<(u64, String), Session>,
+    epoch: u64,
+}
+impl Fixture {
+    fn new() -> Self {
+        Self {
+            gateway: Gateway::new(Engine::default(), 0),
+            collection: Collection {
+                app: "browser".into(),
+                profile: "default".into(),
+                name: "settings".into(),
+            },
+            sessions: BTreeMap::new(),
+            epoch: 0,
+        }
+    }
+    fn reconcile(&mut self, epoch: u64) -> Result<String, String> {
+        let grants = ["d1", "d2"]
+            .iter()
+            .map(|d| Principal::synthetic("account", d, vec![self.collection.clone()]).unwrap())
+            .collect();
+        self.gateway.begin_recovery();
+        self.gateway
+            .reconcile(epoch, grants)
+            .map_err(|e| format!("{e:?}"))?;
+        self.epoch = epoch;
+        for d in ["d1", "d2"] {
+            let session = self
+                .gateway
+                .synthetic_session("account", d)
+                .map_err(|e| format!("{e:?}"))?;
+            self.sessions.insert((epoch, d.into()), session);
+        }
+        Ok("ok".into())
+    }
+    fn session(&self, epoch: u64, device: &str) -> Result<Session, String> {
+        self.sessions
+            .get(&(epoch, device.into()))
+            .cloned()
+            .ok_or_else(|| "unknown synthetic session".into())
+    }
+    fn command(&mut self, words: &[&str]) -> Result<String, String> {
+        match words {
+            ["recover", epoch] => self.reconcile(epoch.parse().map_err(|_| "invalid epoch")?),
+            ["bootstrap", device] => {
+                let s = self.session(self.epoch, device)?;
+                let mut cursor = None;
+                let mut count = 0;
+                loop {
+                    let page = self
+                        .gateway
+                        .pull(&s, &self.collection, cursor.as_ref(), 1)
+                        .map_err(|e| format!("{e:?}"))?;
+                    count += page.page.events.len();
+                    if !page.page.has_more {
+                        self.gateway
+                            .acknowledge_bootstrap(&s, &self.collection, &page.next)
+                            .map_err(|e| format!("{e:?}"))?;
+                        return Ok(format!("ok {count} {}", page.page.next_cursor));
+                    }
+                    cursor = Some(page.next);
+                }
+            }
+            ["revoke", device] => {
+                self.gateway
+                    .revoke("account", device)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok("ok".into())
+            }
+            ["push", device, epoch, rest @ ..]
+                if !rest.is_empty() && rest.len() % 5 == 0 && rest.len() / 5 <= 32 =>
+            {
+                let epoch = epoch.parse().map_err(|_| "invalid epoch")?;
+                let s = self.session(self.epoch, device)?;
+                // Retain the original session epoch when reconstructing a queued batch.
+                let original = self.session(epoch, device)?;
+                let mut batch = Vec::new();
+                for row in rest.chunks_exact(5) {
+                    let op = match row[3] {
+                        "put" => {
+                            if row[4].len() % 2 != 0 || row[4].len() > 131072 || !row[4].is_ascii()
+                            {
+                                return Err("invalid hex".into());
+                            }
+                            let bytes = (0..row[4].len())
+                                .step_by(2)
+                                .map(|i| u8::from_str_radix(&row[4][i..i + 2], 16))
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|_| "invalid hex")?;
+                            Operation::Put(bytes)
+                        }
+                        "delete" if row[4] == "-" => Operation::Delete,
+                        _ => return Err("invalid operation".into()),
+                    };
+                    batch.push(Mutation {
+                        id: row[0].into(),
+                        record: row[1].into(),
+                        base_revision: row[2].parse().map_err(|_| "invalid base")?,
+                        schema_version: 1,
+                        operation: op,
+                    });
+                }
+                let queued = QueuedBatch::synthetic(&original, &self.collection, batch)
+                    .map_err(|e| format!("{e:?}"))?;
+                let receipts = self
+                    .gateway
+                    .push(&s, &self.collection, &queued)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(format!(
+                    "ok {}",
+                    receipts
+                        .iter()
+                        .map(|r| format!("{}:{}", r.cursor, r.revision))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ))
+            }
+            _ => Err("invalid fixture command".into()),
+        }
+    }
+}
+fn main() -> io::Result<()> {
+    let mut f = Fixture::new();
+    let stdin = io::stdin();
+    let mut stdout = io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let result = if line.len() > 4_300_000 {
+            Err("fixture line too large".into())
+        } else {
+            f.command(&line.split_ascii_whitespace().collect::<Vec<_>>())
+        };
+        match result {
+            Ok(s) => writeln!(stdout, "{s}")?,
+            Err(e) => writeln!(stdout, "err {e}")?,
+        }
+        stdout.flush()?;
+    }
+    Ok(())
+}
