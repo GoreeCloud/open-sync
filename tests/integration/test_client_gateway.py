@@ -40,10 +40,29 @@ class Integration(unittest.TestCase):
         self.assertTrue(response,"fixture exited")
         return response
     def bootstrap(self,epoch=1):
-        result=self.call("bootstrap d1")
-        self.assertTrue(result.startswith("ok "))
-        self.q.acknowledge_bootstrap(epoch)
-        return tuple(map(int,result.split()[1:]))
+        self.q.begin_bootstrap(epoch)
+        after=0
+        mode="start"
+        while True:
+            result=self.call("page d1 "+mode)
+            self.assertTrue(result.startswith("ok "),result)
+            parts=result.split()
+            position,more=int(parts[1]),bool(int(parts[2]))
+            events=[]
+            for i in range(3,len(parts),6):
+                cursor,record,revision,schema,op,payload=parts[i:i+6]
+                events.append(dict(cursor=int(cursor),record=record,revision=int(revision),schema=int(schema),op=op,payload=None if op=="delete" else payload))
+            self.q.apply_page(epoch,after,events,position,more)
+            after=position
+            if not more:
+                break
+            mode="next"
+        # Reopen the actual SQLite database before acknowledging to the gateway.
+        self.reopen(epoch)
+        self.assertEqual(self.q.replica_snapshot(epoch)[0],after)
+        self.assertEqual(self.call("ack d1"),"ok")
+        self.q.acknowledge_bootstrap(epoch,after)
+        return after,after
     def send(self,mutations,epoch=1,device="d1"):
         cmd=["push",device,str(epoch)]
         for v in mutations:
@@ -126,5 +145,29 @@ class Integration(unittest.TestCase):
         self.assertIn("Denied",self.send(self.q.next_batch(1)))
         self.reopen()
         self.assertEqual(self.q.statuses(),[("one",1,"pending")])
+
+    def test_real_download_applies_payloads_and_tombstones(self):
+        self.assertEqual(self.call("bootstrap d2"),"ok 0 0")
+        self.assertEqual(self.send([m("one",payload="aabb"),m("two",record="keep",payload="ff"),m("three",1,payload=None,op="delete")],device="d2"),[("one",1,1),("two",2,1),("three",3,2)])
+        self.assertEqual(self.bootstrap(),(3,3))
+        self.assertEqual(self.q.replica_snapshot(1),(3,[("keep",1,b"\xff",0),("r",2,None,1)]))
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1),(3,[("keep",1,b"\xff",0),("r",2,None,1)]))
+
+    def test_rebootstrap_closes_server_and_local_write_gates(self):
+        self.bootstrap()
+        self.q.enqueue(1,m("pending"))
+        batch=self.q.next_batch(1)
+        self.q.begin_bootstrap(1)
+        self.assertEqual(self.call("page d1 start"),"ok 0 0")
+        self.assertIn("BootstrapRequired",self.send(batch))
+        with self.assertRaises(ValueError):self.q.next_batch(1)
+        self.q.apply_page(1,0,[],0,False)
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1),(0,[]))
+        self.assertIn("BootstrapRequired",self.send(batch))
+        self.assertEqual(self.call("ack d1"),"ok")
+        self.q.acknowledge_bootstrap(1,0)
+        self.assertEqual(self.send(self.q.next_batch(1)),[("pending",1,1)])
 
 if __name__=="__main__":unittest.main()

@@ -225,6 +225,13 @@ impl<B: StorageBackend> Gateway<B> {
         (s.account.clone(), s.device.clone(), c.clone())
     }
 
+    /// Revoke readiness and restart zero-origin bootstrap for this scope.
+    pub fn begin_bootstrap(&mut self, s: &Session, c: &Collection) -> Result<(), GatewayError> {
+        self.authorize(s, c)?;
+        self.bootstrap.remove(&Self::key(s, c));
+        Ok(())
+    }
+
     /// Acknowledge a complete sequential pull. This is a client assertion,
     /// not cryptographic evidence that local state was applied.
     pub fn acknowledge_bootstrap(

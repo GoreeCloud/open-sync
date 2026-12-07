@@ -10,6 +10,8 @@ MAX_ITEMS = 256
 MAX_PAYLOAD = 65536
 MAX_BYTES = 8 * 1024 * 1024
 MAX_INT = 2**63 - 1
+MAX_EVENTS = 2048
+MAX_PAGE = 100
 
 def ident(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", value) is not None
@@ -66,10 +68,26 @@ class Queue:
                     receipt_cursor INTEGER, receipt_revision INTEGER)""")
                 self.db.execute("INSERT OR IGNORE INTO meta VALUES(1,1,?,?,0)",(json.dumps(list(scope)),epoch))
                 version,stored_scope,stored_epoch=self.db.execute("SELECT version,scope,epoch FROM meta WHERE singleton=1").fetchone()
-                if version!=1 or stored_scope!=json.dumps(list(scope)):
+                if version not in (1,2) or stored_scope!=json.dumps(list(scope)):
                     raise ValueError("queue scope or version mismatch")
                 if epoch < stored_epoch:
                     raise ValueError("stale epoch")
+                # Version 1 contained no applied-state proof. Preserve all queue
+                # rows but require a fresh bootstrap on migration.
+                self.db.execute("""CREATE TABLE IF NOT EXISTS replica (
+                    record TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                    payload BLOB, deleted INTEGER NOT NULL CHECK(deleted IN(0,1)))""")
+                self.db.execute("""CREATE TABLE IF NOT EXISTS staging (
+                    record TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                    payload BLOB, deleted INTEGER NOT NULL CHECK(deleted IN(0,1)))""")
+                self.db.execute("""CREATE TABLE IF NOT EXISTS checkpoint (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    epoch INTEGER NOT NULL, position INTEGER NOT NULL,
+                    started INTEGER NOT NULL CHECK(started IN(0,1)),
+                    complete INTEGER NOT NULL CHECK(complete IN(0,1)))""")
+                self.db.execute("INSERT OR IGNORE INTO checkpoint VALUES(1,?,0,0,0)",(stored_epoch,))
+                if version==1:
+                    self.db.execute("UPDATE meta SET version=2,ready=0 WHERE singleton=1")
                 if epoch > stored_epoch:
                     self._advance(epoch)
         except BaseException:
@@ -96,6 +114,9 @@ class Queue:
     def _advance(self,epoch):
         self.db.execute("UPDATE queue SET status='quarantined' WHERE status IN ('pending','conflict')")
         self.db.execute("UPDATE meta SET epoch=?,ready=0 WHERE singleton=1",(epoch,))
+        self.db.execute("DELETE FROM staging")
+        self.db.execute("DELETE FROM replica")
+        self.db.execute("UPDATE checkpoint SET epoch=?,position=0,started=0,complete=0 WHERE singleton=1",(epoch,))
 
     def advance(self,epoch):
         with self.tx():
@@ -103,12 +124,69 @@ class Queue:
                 raise ValueError("non-increasing epoch")
             self._advance(epoch)
 
-    def acknowledge_bootstrap(self,epoch):
-        """Trusted synthetic assertion; future SDK must atomically apply state first."""
+    def begin_bootstrap(self,epoch):
+        """Start a fresh zero-origin snapshot; old queued mutations are preserved."""
         with self.tx():
-            if not integer(epoch,1) or epoch != self._meta()[0]:
+            if not integer(epoch,1) or epoch!=self._meta()[0]:
                 raise ValueError("stale bootstrap")
+            self.db.execute("UPDATE meta SET ready=0 WHERE singleton=1")
+            self.db.execute("DELETE FROM staging")
+            self.db.execute("UPDATE checkpoint SET epoch=?,position=0,started=1,complete=0 WHERE singleton=1",(epoch,))
+
+    def apply_page(self,epoch,after,events,next_cursor,has_more):
+        """Apply a trusted synthetic page and checkpoint in the same transaction.
+        Publish staged state only on the final page, never a partial snapshot.
+        """
+        if (not integer(epoch,1) or not integer(after) or not integer(next_cursor)
+                or next_cursor>MAX_EVENTS or type(has_more) is not bool
+                or not isinstance(events,list) or len(events)>MAX_PAGE
+                or next_cursor!=after+len(events) or (has_more and (not events or next_cursor==MAX_EVENTS))):
+            raise ValueError("invalid page")
+        with self.tx():
+            checkpoint=self.db.execute("SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
+            if self._meta()[0]!=epoch or checkpoint!=(epoch,after,1,0):
+                raise ValueError("stale or out-of-order page")
+            for index,event in enumerate(events,1):
+                if not isinstance(event,dict) or set(event)!={"cursor","record","revision","schema","op","payload"}:
+                    raise ValueError("invalid event")
+                if not integer(event["cursor"],1) or event["cursor"]!=after+index or not integer(event["revision"],1):
+                    raise ValueError("invalid event position or revision")
+                # Reuse exact mutation validation for record, operation, schema and payload.
+                mutation(dict(id="event",record=event["record"],base=event["revision"]-1,schema=event["schema"],op=event["op"],payload=event["payload"]))
+                old=self.db.execute("SELECT revision FROM staging WHERE record=?",(event["record"],)).fetchone()
+                if event["revision"]!=(old[0]+1 if old else 1):
+                    raise ValueError("invalid record revision sequence")
+                deleted=event["op"]=="delete"
+                body=None if deleted else bytes.fromhex(event["payload"])
+                self.db.execute("""INSERT INTO staging VALUES(?,?,?,?)
+                    ON CONFLICT(record) DO UPDATE SET revision=excluded.revision,payload=excluded.payload,deleted=excluded.deleted""",
+                    (event["record"],event["revision"],body,int(deleted)))
+            total=self.db.execute("SELECT coalesce(sum(length(payload)),0) FROM staging").fetchone()[0]
+            if total>MAX_BYTES:
+                raise ValueError("replica capacity")
+            if not has_more:
+                self.db.execute("DELETE FROM replica")
+                self.db.execute("INSERT INTO replica SELECT * FROM staging")
+                self.db.execute("DELETE FROM staging")
+            self.db.execute("UPDATE checkpoint SET position=?,complete=? WHERE singleton=1",(next_cursor,int(not has_more)))
+
+    def acknowledge_bootstrap(self,epoch,cursor):
+        """Enable dispatch only after a complete local commit and synthetic server ACK."""
+        with self.tx():
+            if not integer(epoch,1) or not integer(cursor) or epoch!=self._meta()[0]:
+                raise ValueError("stale bootstrap")
+            checkpoint=self.db.execute("SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
+            if checkpoint!=(epoch,cursor,1,1):
+                raise ValueError("durable bootstrap required")
             self.db.execute("UPDATE meta SET ready=1 WHERE singleton=1")
+
+    def replica_snapshot(self,epoch):
+        """Return the fully committed synthetic snapshot; incomplete snapshots stay hidden."""
+        with self.tx():
+            current,position,started,complete=self.db.execute("SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
+            if not integer(epoch,1) or current!=epoch or self._meta()[0]!=epoch or not started or not complete:
+                raise ValueError("complete replica required")
+            return position,self.db.execute("SELECT record,revision,payload,deleted FROM replica ORDER BY record").fetchall()
 
     def _insert(self,epoch,body):
         value=json.loads(body)
