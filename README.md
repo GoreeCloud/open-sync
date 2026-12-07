@@ -31,3 +31,5 @@ The recovery gateway now requires a complete sequential bootstrap and final curs
 The separate [SQLite offline queue reference](storage/sqlite/README.md) tests durable local mutation retention, epoch quarantine, exact ACK retries and explicit conflict replacement with synthetic data. It is not wired to the Rust gateway.
 
 The [local client/gateway conformance harness](tests/integration/README.md) exercises the actual SQLite queue and Rust gateway over private local pipes: lost receipts, stale in-flight epochs, conflicts, atomic rollback, tombstones and revocation. This is synthetic integration testing, not a production transport. PostgreSQL is still a separate fixture.
+
+The SQLite reference now persists staged downloaded records/tombstones and the exact bootstrap checkpoint atomically (schema v2); the local integration harness verifies durable commit before acknowledging the gateway. Seven integration tests, 17 SQLite tests and 18 Rust tests cover this reference. No production client or database adapter.

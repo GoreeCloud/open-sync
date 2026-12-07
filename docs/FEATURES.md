@@ -27,3 +27,5 @@ Recovery write admission now requires a completed sequential pull and explicit f
 A Python standard-library SQLite offline queue fixture persists scoped mutations, acknowledgment state and recovery quarantine; validates receipts and requires explicit reviewed replacement with a fresh mutation ID. Twelve synthetic tests cover reopen, rollback, conflict, epoch and bounds. Native SDK and integration remain planned.
 
 Five cross-language integration tests connect the SQLite queue reference to the Rust memory gateway, demonstrating lost-ACK retry, recovery quarantine, explicit rebase, atomic failure, tombstone protection and revocation. The fixture has no network service, native client, durable server backend or authenticated receipts.
+
+Schema v2 adds durable snapshot staging, validated per-page checkpoint transactions, atomic publication, version-1 queue migration and epoch/cursor-bound local readiness. Integrated tests apply real synthetic gateway events before acknowledgment. Actual application-state integration, authenticated transport and encryption remain planned.

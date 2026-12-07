@@ -21,8 +21,10 @@ class QueueTests(unittest.TestCase):
     def reopen(self,epoch=1):
         self.q.close()
         self.q=Queue(self.path,SCOPE,epoch)
-    def ready(self):
-        self.q.acknowledge_bootstrap(1)
+    def ready(self,epoch=1):
+        self.q.begin_bootstrap(epoch)
+        self.q.apply_page(epoch,0,[],0,False)
+        self.q.acknowledge_bootstrap(epoch,0)
     def test_reopen_and_retry(self):
         self.q.enqueue(1,m());self.ready()
         self.reopen()
@@ -41,7 +43,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.q.statuses(),[("one",1,"quarantined")])
         with self.assertRaises(ValueError):self.q.next_batch(2)
         with self.assertRaises(ValueError):self.q.enqueue(1,m("old"))
-        self.q.acknowledge_bootstrap(2)
+        self.ready(2)
         self.assertEqual(self.q.next_batch(2),[])
         self.reopen(2)
         with self.assertRaises(ValueError):Queue(self.path,SCOPE,1)
@@ -70,7 +72,7 @@ class QueueTests(unittest.TestCase):
     def test_recovery_rebase_requires_new_id(self):
         self.q.enqueue(1,m());self.q.advance(2)
         with self.assertRaises(ValueError):self.q.resolve(2,"one",m("new",3))
-        self.q.acknowledge_bootstrap(2)
+        self.ready(2)
         self.q.resolve(2,"one",m("new",3));self.reopen(2)
         self.assertEqual(self.q.next_batch(2),[m("new",3)])
     def test_capacity_and_validation(self):
@@ -107,8 +109,71 @@ os._exit(17)
     def test_stale_ack_and_invalid_epoch(self):
         self.q.enqueue(1,m());self.ready()
         with self.assertRaises(ValueError):self.q.next_batch(True)
-        self.q.advance(2);self.q.acknowledge_bootstrap(2)
+        self.q.advance(2);self.ready(2)
         with self.assertRaises(ValueError):self.q.acknowledge(1,[("one",1,1)])
         self.assertEqual(self.q.statuses(),[("one",1,"quarantined")])
+
+    def event(self,cursor,revision,record="r",payload="01",op="put"):
+        return dict(cursor=cursor,record=record,revision=revision,schema=1,op=op,payload=payload)
+
+    def test_partial_snapshot_hidden_and_restart(self):
+        self.q.enqueue(1,m())
+        self.q.begin_bootstrap(1)
+        self.q.apply_page(1,0,[self.event(1,1)],1,True)
+        self.reopen()
+        with self.assertRaises(ValueError):self.q.replica_snapshot(1)
+        with self.assertRaises(ValueError):self.q.acknowledge_bootstrap(1,1)
+        with self.assertRaises(ValueError):self.q.next_batch(1)
+        self.q.apply_page(1,1,[self.event(2,2,payload=None,op="delete")],2,False)
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1),(2,[("r",2,None,1)]))
+        with self.assertRaises(ValueError):self.q.next_batch(1)
+        self.q.acknowledge_bootstrap(1,2)
+        self.assertEqual(self.q.next_batch(1),[m()])
+
+    def test_invalid_page_atomic_rollback(self):
+        self.q.begin_bootstrap(1)
+        with self.assertRaises(ValueError):
+            self.q.apply_page(1,0,[self.event(1,1),self.event(2,3)],2,False)
+        self.q.apply_page(1,0,[self.event(1,1),self.event(2,2,payload="beef")],2,False)
+        self.assertEqual(self.q.replica_snapshot(1),(2,[("r",2,b"\xbe\xef",0)]))
+
+    def test_epoch_rotation_hides_snapshot_and_preserves_queue(self):
+        self.q.enqueue(1,m())
+        self.q.begin_bootstrap(1)
+        self.q.apply_page(1,0,[self.event(1,1)],1,False)
+        self.q.acknowledge_bootstrap(1,1)
+        self.q.advance(2)
+        with self.assertRaises(ValueError):self.q.replica_snapshot(1)
+        with self.assertRaises(ValueError):self.q.replica_snapshot(2)
+        with self.assertRaises(ValueError):self.q.apply_page(1,1,[],1,False)
+        self.ready(2)
+        self.assertEqual(self.q.replica_snapshot(2),(0,[]))
+        self.assertEqual(self.q.statuses(),[("one",1,"quarantined")])
+
+    def test_legacy_schema_migration_forces_bootstrap(self):
+        self.q.enqueue(1,m());self.ready()
+        with self.q.tx():
+            for table in ("replica","staging","checkpoint"):
+                self.q.db.execute("DROP TABLE "+table)
+            self.q.db.execute("UPDATE meta SET version=1,ready=1")
+        self.reopen()
+        with self.assertRaises(ValueError):self.q.next_batch(1)
+        self.assertEqual(self.q.statuses(),[("one",1,"pending")])
+        self.ready()
+        self.assertEqual(self.q.next_batch(1),[m()])
+
+    def test_restart_bootstrap_discards_only_partial_stage(self):
+        self.q.enqueue(1,m())
+        self.q.begin_bootstrap(1)
+        self.q.apply_page(1,0,[self.event(1,1)],1,True)
+        self.reopen()
+        self.q.begin_bootstrap(1)
+        with self.assertRaises(ValueError):self.q.apply_page(1,1,[],1,False)
+        self.q.apply_page(1,0,[self.event(1,1,record="fresh",payload="ff")],1,False)
+        self.assertEqual(self.q.replica_snapshot(1),(1,[("fresh",1,b"\xff",0)]))
+        with self.assertRaises(ValueError):self.q.acknowledge_bootstrap(1,0)
+        self.q.acknowledge_bootstrap(1,1)
+        self.assertEqual(self.q.next_batch(1),[m()])
 
 if __name__=="__main__":unittest.main()

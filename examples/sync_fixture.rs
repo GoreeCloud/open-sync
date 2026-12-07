@@ -1,5 +1,5 @@
 //! Local synthetic integration harness, never a production transport.
-use open_sync_core::gateway::{Gateway, QueuedBatch, Session};
+use open_sync_core::gateway::{Cursor, Gateway, QueuedBatch, Session};
 use open_sync_core::{Collection, Engine, Mutation, Operation, Principal};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
@@ -9,6 +9,7 @@ struct Fixture {
     collection: Collection,
     sessions: BTreeMap<(u64, String), Session>,
     epoch: u64,
+    cursors: BTreeMap<String, Cursor>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -21,6 +22,7 @@ impl Fixture {
             },
             sessions: BTreeMap::new(),
             epoch: 0,
+            cursors: BTreeMap::new(),
         }
     }
     fn reconcile(&mut self, epoch: u64) -> Result<String, String> {
@@ -33,6 +35,7 @@ impl Fixture {
             .reconcile(epoch, grants)
             .map_err(|e| format!("{e:?}"))?;
         self.epoch = epoch;
+        self.cursors.clear();
         for d in ["d1", "d2"] {
             let session = self
                 .gateway
@@ -51,6 +54,57 @@ impl Fixture {
     fn command(&mut self, words: &[&str]) -> Result<String, String> {
         match words {
             ["recover", epoch] => self.reconcile(epoch.parse().map_err(|_| "invalid epoch")?),
+            ["page", device, mode] if *mode == "start" || *mode == "next" => {
+                let session = self.session(self.epoch, device)?;
+                if *mode == "start" {
+                    self.gateway
+                        .begin_bootstrap(&session, &self.collection)
+                        .map_err(|e| format!("{e:?}"))?;
+                    self.cursors.remove(*device);
+                } else if !self.cursors.contains_key(*device) {
+                    return Err("missing cursor".into());
+                }
+                let page = self
+                    .gateway
+                    .pull(&session, &self.collection, self.cursors.get(*device), 1)
+                    .map_err(|e| format!("{e:?}"))?;
+                let mut response = format!(
+                    "ok {} {}",
+                    page.page.next_cursor,
+                    u8::from(page.page.has_more)
+                );
+                for event in &page.page.events {
+                    let (op, body) = match &event.operation {
+                        Operation::Put(bytes) => (
+                            "put",
+                            bytes
+                                .iter()
+                                .flat_map(|b| {
+                                    [
+                                        b"0123456789abcdef"[(b >> 4) as usize] as char,
+                                        b"0123456789abcdef"[(b & 15) as usize] as char,
+                                    ]
+                                })
+                                .collect::<String>(),
+                        ),
+                        Operation::Delete => ("delete", "-".into()),
+                    };
+                    response.push_str(&format!(
+                        " {} {} {} {} {} {}",
+                        event.cursor, event.record, event.revision, event.schema_version, op, body
+                    ));
+                }
+                self.cursors.insert((*device).into(), page.next);
+                Ok(response)
+            }
+            ["ack", device] => {
+                let session = self.session(self.epoch, device)?;
+                let cursor = self.cursors.get(*device).ok_or("missing cursor")?;
+                self.gateway
+                    .acknowledge_bootstrap(&session, &self.collection, cursor)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok("ok".into())
+            }
             ["bootstrap", device] => {
                 let s = self.session(self.epoch, device)?;
                 let mut cursor = None;
