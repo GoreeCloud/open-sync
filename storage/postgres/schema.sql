@@ -1,6 +1,9 @@
 -- Synthetic reference fixture only; not a network-accessible database API.
 BEGIN;
-CREATE SCHEMA open_sync;
+CREATE ROLE open_sync_owner NOLOGIN;
+CREATE ROLE open_sync_gateway NOLOGIN;
+CREATE SCHEMA open_sync AUTHORIZATION open_sync_owner;
+SET LOCAL ROLE open_sync_owner;
 REVOKE ALL ON SCHEMA open_sync FROM PUBLIC;
 SET search_path = open_sync, pg_catalog;
 
@@ -52,7 +55,7 @@ CREATE TABLE receipts (
 -- Lock scope then grant to serialize writers and coordinate grant changes.
 CREATE FUNCTION push(p_account text, p_device text, p_app text, p_profile text,
                      p_collection text, batch jsonb) RETURNS jsonb
-LANGUAGE plpgsql SET search_path = open_sync, pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
 DECLARE s scopes%ROWTYPE; m jsonb; prior receipts%ROWTYPE; head bigint; new_cursor bigint;
         new_revision bigint; payload_bytes bytea; result jsonb := '[]'::jsonb;
 BEGIN
@@ -128,7 +131,7 @@ END $$;
 
 CREATE FUNCTION pull(p_account text, p_device text, p_app text, p_profile text,
                      p_collection text, after_cursor bigint, page_limit integer) RETURNS jsonb
-LANGUAGE plpgsql SET search_path = open_sync, pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
 DECLARE s scopes%ROWTYPE; page jsonb; next_cursor bigint;
 BEGIN
     SELECT * INTO s FROM scopes WHERE account=p_account AND app=p_app AND profile=p_profile
@@ -148,4 +151,7 @@ BEGIN
 END $$;
 REVOKE ALL ON ALL TABLES IN SCHEMA open_sync FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA open_sync FROM PUBLIC;
+GRANT USAGE ON SCHEMA open_sync TO open_sync_gateway;
+GRANT EXECUTE ON FUNCTION push(text,text,text,text,text,jsonb) TO open_sync_gateway;
+GRANT EXECUTE ON FUNCTION pull(text,text,text,text,text,bigint,integer) TO open_sync_gateway;
 COMMIT;

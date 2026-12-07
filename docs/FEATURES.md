@@ -15,3 +15,5 @@ Experimental in-memory reference semantics: account/collection isolation, atomic
 - Browser extension inventory and preferences (no silent installation); Launcher portable profiles with device-specific mapping; Keyboard explicit clipboard opt-in, expiry and exclusions.
 - Web console, first-party native SDKs, documented REST API, CLI, constrained MCP via approved Mesh interfaces.
 - Self-hosted container deployment, health checks, metrics without sensitive contents, security tests and synthetic fixtures.
+
+The PostgreSQL fixture also verifies restricted gateway privileges, concurrent same-record conflict handling, exact concurrent retries, rollback handoff and revocation races. This remains synthetic qualification, not production identity enforcement or load testing.

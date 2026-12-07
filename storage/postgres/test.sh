@@ -32,4 +32,6 @@ docker kill --signal KILL "$cid" >/dev/null
 docker start "$cid" >/dev/null
 ready
 run_sql restart.sql
+run_sql roles.sql
+python3 concurrency.py "$cid"
 echo 'PostgreSQL synthetic contract fixture passed'
