@@ -21,3 +21,5 @@ The PostgreSQL fixture also verifies restricted gateway privileges, concurrent s
 Synthetic independent PostgreSQL logical restore verifies checksum comparison, all five tables, replay receipts, recorded revocation, restricted privileges, and continued writes. Production recovery and authorization reconciliation are not implemented.
 
 The synthetic Rust gateway now implements a storage-backend trait, closed-by-default recovery, strictly newer epoch reconciliation, per-operation grant validation, revocation of existing sessions and account/device/collection/epoch-bound local cursors. No native database driver or real authentication.
+
+Recovery write admission now requires a completed sequential pull and explicit final cursor acknowledgment for each device/collection. Epoch- and scope-bound queued batches reject stale epochs; revocation and recovery clear readiness. No durable client queue or authenticated client acknowledgment.
