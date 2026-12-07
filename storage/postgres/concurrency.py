@@ -91,7 +91,7 @@ def main():
            SELECT id,'d2' FROM open_sync.scopes WHERE account='race';""")
     # Same record/base, different device: one accepted and one conflicts.
     race(push("d1", mutation("m1", "r", 0, "01")),
-         push("d2", mutation("m2", "r", 0, "02")), "conflict", "40001")
+         push("d2", mutation("m2", "r", 0, "02")), "conflict", "GC001")
     assert sql("SELECT cursor FROM open_sync.scopes WHERE account='race';") == "1"
     # Same device and exact mutation: concurrent retry returns the same durable receipt.
     query = push("d1", mutation("m3", "r", 1, "03"))

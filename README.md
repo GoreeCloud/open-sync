@@ -35,3 +35,5 @@ The [local client/gateway conformance harness](tests/integration/README.md) exer
 The SQLite reference now persists staged downloaded records/tombstones and the exact bootstrap checkpoint atomically (schema v2); the local integration harness verifies durable commit before acknowledging the gateway. Seven integration tests, 17 SQLite tests and 18 Rust tests cover this reference. No production client or database adapter.
 
 The SQLite replica supports transactional incremental pages from the durable checkpoint. The Rust reference engine reports the failing mutation/record and both staged and committed revisions on conflict. 48 Rust/Python tests cover the reference; no production transport or native PostgreSQL adapter.
+
+The PostgreSQL fixture now matches the Rust reference conflict fields and includes explicit event schema version 1. Dedicated application SQLSTATEs distinguish revision conflict and replay mismatch from retryable database errors. The fixture remains independent of the Rust gateway.
