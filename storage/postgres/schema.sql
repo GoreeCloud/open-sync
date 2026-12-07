@@ -1,0 +1,151 @@
+-- Synthetic reference fixture only; not a network-accessible database API.
+BEGIN;
+CREATE SCHEMA open_sync;
+REVOKE ALL ON SCHEMA open_sync FROM PUBLIC;
+SET search_path = open_sync, pg_catalog;
+
+CREATE TABLE scopes (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    account text NOT NULL CHECK (account ~ '^[A-Za-z0-9_.-]{1,96}$'),
+    app text NOT NULL CHECK (app ~ '^[A-Za-z0-9_.-]{1,96}$'),
+    profile text NOT NULL CHECK (profile ~ '^[A-Za-z0-9_.-]{1,96}$'),
+    collection text NOT NULL CHECK (collection ~ '^[A-Za-z0-9_.-]{1,96}$'),
+    cursor bigint NOT NULL DEFAULT 0 CHECK (cursor BETWEEN 0 AND 2048),
+    UNIQUE(account, app, profile, collection)
+);
+CREATE TABLE grants (
+    scope_id bigint REFERENCES scopes(id),
+    device text NOT NULL CHECK (device ~ '^[A-Za-z0-9_.-]{1,96}$'),
+    active boolean NOT NULL DEFAULT true,
+    PRIMARY KEY(scope_id, device)
+);
+CREATE TABLE records (
+    scope_id bigint REFERENCES scopes(id),
+    record_id text NOT NULL,
+    revision bigint NOT NULL CHECK (revision > 0),
+    PRIMARY KEY(scope_id, record_id)
+);
+CREATE TABLE events (
+    scope_id bigint REFERENCES scopes(id),
+    cursor bigint NOT NULL CHECK (cursor > 0),
+    record_id text NOT NULL,
+    revision bigint NOT NULL CHECK (revision > 0),
+    operation text NOT NULL CHECK (operation IN ('put','delete')),
+    payload bytea,
+    CHECK ((operation='put' AND payload IS NOT NULL AND octet_length(payload) BETWEEN 1 AND 65536)
+        OR (operation='delete' AND payload IS NULL)),
+    PRIMARY KEY(scope_id, cursor),
+    UNIQUE(scope_id, record_id, revision)
+);
+CREATE TABLE receipts (
+    scope_id bigint NOT NULL,
+    device text NOT NULL,
+    mutation_id text NOT NULL,
+    request jsonb NOT NULL,
+    cursor bigint NOT NULL,
+    PRIMARY KEY(scope_id, device, mutation_id),
+    FOREIGN KEY(scope_id, device) REFERENCES grants(scope_id, device),
+    FOREIGN KEY(scope_id, cursor) REFERENCES events(scope_id, cursor)
+);
+
+-- Account/device are trusted harness inputs, not proof of identity.
+-- Lock scope then grant to serialize writers and coordinate grant changes.
+CREATE FUNCTION push(p_account text, p_device text, p_app text, p_profile text,
+                     p_collection text, batch jsonb) RETURNS jsonb
+LANGUAGE plpgsql SET search_path = open_sync, pg_catalog AS $$
+DECLARE s scopes%ROWTYPE; m jsonb; prior receipts%ROWTYPE; head bigint; new_cursor bigint;
+        new_revision bigint; payload_bytes bytea; result jsonb := '[]'::jsonb;
+BEGIN
+    SELECT * INTO s FROM scopes WHERE account=p_account AND app=p_app AND profile=p_profile
+        AND collection=p_collection FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
+    PERFORM 1 FROM grants WHERE scope_id=s.id AND device=p_device AND active FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
+    IF batch IS NULL OR jsonb_typeof(batch) IS DISTINCT FROM 'array' THEN
+        RAISE EXCEPTION 'invalid batch' USING ERRCODE='22023';
+    END IF;
+    IF jsonb_array_length(batch) NOT BETWEEN 1 AND 32 THEN
+        RAISE EXCEPTION 'invalid batch length' USING ERRCODE='22023';
+    END IF;
+    FOR m IN SELECT value FROM jsonb_array_elements(batch) LOOP
+        IF jsonb_typeof(m) IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION 'invalid mutation' USING ERRCODE='22023';
+        END IF;
+        IF NOT (m ?& ARRAY['id','record','base','schema','op','payload'])
+            OR (SELECT count(*) FROM jsonb_object_keys(m)) <> 6
+            OR jsonb_typeof(m->'id') IS DISTINCT FROM 'string'
+            OR jsonb_typeof(m->'record') IS DISTINCT FROM 'string'
+            OR jsonb_typeof(m->'base') IS DISTINCT FROM 'number'
+            OR jsonb_typeof(m->'schema') IS DISTINCT FROM 'number'
+            OR jsonb_typeof(m->'op') IS DISTINCT FROM 'string'
+            OR (m->>'id') !~ '^[A-Za-z0-9_.-]{1,96}$'
+            OR (m->>'record') !~ '^[A-Za-z0-9_.-]{1,96}$'
+            OR (m->>'base') !~ '^(0|[1-9][0-9]{0,18})$'
+            OR (m->>'schema') IS DISTINCT FROM '1'
+            OR (m->>'op') NOT IN ('put','delete') THEN
+            RAISE EXCEPTION 'invalid mutation' USING ERRCODE='22023';
+        END IF;
+        IF (m->>'base')::numeric > 9223372036854775807 THEN
+            RAISE EXCEPTION 'invalid revision' USING ERRCODE='22023';
+        END IF;
+        IF m->>'op'='put' THEN
+            IF jsonb_typeof(m->'payload') IS DISTINCT FROM 'string'
+                OR length(m->>'payload') NOT BETWEEN 2 AND 131072
+                OR length(m->>'payload') % 2 <> 0
+                OR (m->>'payload') !~ '^[0-9a-f]+$' THEN
+                RAISE EXCEPTION 'invalid payload' USING ERRCODE='22023';
+            END IF;
+            payload_bytes := decode(m->>'payload','hex');
+        ELSE
+            IF m->'payload' IS DISTINCT FROM 'null'::jsonb THEN
+                RAISE EXCEPTION 'invalid tombstone' USING ERRCODE='22023';
+            END IF;
+            payload_bytes := NULL;
+        END IF;
+        SELECT * INTO prior FROM receipts WHERE scope_id=s.id AND device=p_device AND mutation_id=m->>'id';
+        IF FOUND THEN
+            IF prior.request IS DISTINCT FROM m THEN RAISE EXCEPTION 'replay mismatch' USING ERRCODE='P0001'; END IF;
+            SELECT revision INTO new_revision FROM events WHERE scope_id=s.id AND cursor=prior.cursor;
+            result := result || jsonb_build_array(jsonb_build_object('cursor',prior.cursor,'revision',new_revision));
+            CONTINUE;
+        END IF;
+        SELECT revision INTO head FROM records WHERE scope_id=s.id AND record_id=m->>'record';
+        head := coalesce(head,0);
+        IF head <> (m->>'base')::bigint THEN RAISE EXCEPTION 'revision conflict' USING ERRCODE='40001'; END IF;
+        IF s.cursor >= 2048 THEN RAISE EXCEPTION 'capacity' USING ERRCODE='54000'; END IF;
+        new_revision := head+1;
+        new_cursor := s.cursor+1;
+        INSERT INTO records VALUES(s.id,m->>'record',new_revision)
+            ON CONFLICT(scope_id,record_id) DO UPDATE SET revision=excluded.revision;
+        INSERT INTO events VALUES(s.id,new_cursor,m->>'record',new_revision,m->>'op',payload_bytes);
+        INSERT INTO receipts VALUES(s.id,p_device,m->>'id',m,new_cursor);
+        UPDATE scopes SET cursor=new_cursor WHERE id=s.id;
+        s.cursor := new_cursor;
+        result := result || jsonb_build_array(jsonb_build_object('cursor',new_cursor,'revision',new_revision));
+    END LOOP;
+    RETURN result;
+END $$;
+
+CREATE FUNCTION pull(p_account text, p_device text, p_app text, p_profile text,
+                     p_collection text, after_cursor bigint, page_limit integer) RETURNS jsonb
+LANGUAGE plpgsql SET search_path = open_sync, pg_catalog AS $$
+DECLARE s scopes%ROWTYPE; page jsonb; next_cursor bigint;
+BEGIN
+    SELECT * INTO s FROM scopes WHERE account=p_account AND app=p_app AND profile=p_profile
+        AND collection=p_collection FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
+    PERFORM 1 FROM grants WHERE scope_id=s.id AND device=p_device AND active FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
+    IF after_cursor IS NULL OR after_cursor NOT BETWEEN 0 AND s.cursor OR
+       page_limit IS NULL OR page_limit NOT BETWEEN 1 AND 100 THEN
+        RAISE EXCEPTION 'invalid cursor or page' USING ERRCODE='22023';
+    END IF;
+    SELECT coalesce(jsonb_agg(jsonb_build_object('cursor',e.cursor,'record',e.record_id,
+        'revision',e.revision,'op',e.operation,'payload',encode(e.payload,'hex')) ORDER BY e.cursor),'[]'::jsonb),
+        coalesce(max(e.cursor),after_cursor) INTO page,next_cursor
+    FROM (SELECT * FROM events WHERE scope_id=s.id AND cursor>after_cursor ORDER BY cursor LIMIT page_limit) e;
+    RETURN jsonb_build_object('events',page,'next_cursor',next_cursor,'has_more',next_cursor<s.cursor);
+END $$;
+REVOKE ALL ON ALL TABLES IN SCHEMA open_sync FROM PUBLIC;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA open_sync FROM PUBLIC;
+COMMIT;

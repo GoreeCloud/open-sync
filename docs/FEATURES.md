@@ -2,7 +2,7 @@
 
 ## Implemented
 
-Experimental in-memory reference semantics: account/collection isolation, atomic staged batches, revision conflicts, exact retry receipts, tombstones and bounded change pages. No authenticated service, persistence, encryption or integration is implemented.
+Experimental in-memory reference semantics: account/collection isolation, atomic staged batches, revision conflicts, exact retry receipts, tombstones and bounded change pages. A separate PostgreSQL SQL fixture verifies transactional state/events/receipts, rollback, device grant checks and crash/restart recovery with synthetic data. No authenticated service, production database adapter, encryption or integration is implemented.
 
 ## Planned
 

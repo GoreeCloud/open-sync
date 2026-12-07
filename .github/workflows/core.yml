@@ -14,3 +14,10 @@ jobs:
       - run: cargo +1.85.0 fmt --check
       - run: cargo +1.85.0 clippy --locked --offline --all-targets -- -D warnings
       - run: cargo +1.85.0 test --locked --offline
+  postgres-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: docker pull postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+      - run: bash storage/postgres/test.sh
