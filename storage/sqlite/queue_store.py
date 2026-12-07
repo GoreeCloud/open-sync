@@ -133,42 +133,62 @@ class Queue:
             self.db.execute("DELETE FROM staging")
             self.db.execute("UPDATE checkpoint SET epoch=?,position=0,started=1,complete=0 WHERE singleton=1",(epoch,))
 
-    def apply_page(self,epoch,after,events,next_cursor,has_more):
-        """Apply a trusted synthetic page and checkpoint in the same transaction.
-        Publish staged state only on the final page, never a partial snapshot.
-        """
+    @staticmethod
+    def _validate_page(epoch,after,events,next_cursor,has_more):
         if (not integer(epoch,1) or not integer(after) or not integer(next_cursor)
                 or next_cursor>MAX_EVENTS or type(has_more) is not bool
                 or not isinstance(events,list) or len(events)>MAX_PAGE
                 or next_cursor!=after+len(events) or (has_more and (not events or next_cursor==MAX_EVENTS))):
             raise ValueError("invalid page")
+
+    def _apply_events(self,table,after,events):
+        # The table name is internal and never supplied by external input.
+        assert table in ("staging","replica")
+        for index,event in enumerate(events,1):
+            if not isinstance(event,dict) or set(event)!={"cursor","record","revision","schema","op","payload"}:
+                raise ValueError("invalid event")
+            if not integer(event["cursor"],1) or event["cursor"]!=after+index or not integer(event["revision"],1):
+                raise ValueError("invalid event position or revision")
+            # Reuse exact mutation validation for record, operation, schema and payload.
+            mutation(dict(id="event",record=event["record"],base=event["revision"]-1,schema=event["schema"],op=event["op"],payload=event["payload"]))
+            old=self.db.execute(f"SELECT revision FROM {table} WHERE record=?",(event["record"],)).fetchone()
+            if event["revision"]!=(old[0]+1 if old else 1):
+                raise ValueError("invalid record revision sequence")
+            deleted=event["op"]=="delete"
+            body=None if deleted else bytes.fromhex(event["payload"])
+            self.db.execute(f"""INSERT INTO {table} VALUES(?,?,?,?)
+                ON CONFLICT(record) DO UPDATE SET revision=excluded.revision,payload=excluded.payload,deleted=excluded.deleted""",
+                (event["record"],event["revision"],body,int(deleted)))
+        total=self.db.execute(f"SELECT coalesce(sum(length(payload)),0) FROM {table}").fetchone()[0]
+        if total>MAX_BYTES:
+            raise ValueError("replica capacity")
+
+    def apply_page(self,epoch,after,events,next_cursor,has_more):
+        """Stage bootstrap pages and publish the complete snapshot atomically."""
+        self._validate_page(epoch,after,events,next_cursor,has_more)
         with self.tx():
             checkpoint=self.db.execute("SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
             if self._meta()[0]!=epoch or checkpoint!=(epoch,after,1,0):
                 raise ValueError("stale or out-of-order page")
-            for index,event in enumerate(events,1):
-                if not isinstance(event,dict) or set(event)!={"cursor","record","revision","schema","op","payload"}:
-                    raise ValueError("invalid event")
-                if not integer(event["cursor"],1) or event["cursor"]!=after+index or not integer(event["revision"],1):
-                    raise ValueError("invalid event position or revision")
-                # Reuse exact mutation validation for record, operation, schema and payload.
-                mutation(dict(id="event",record=event["record"],base=event["revision"]-1,schema=event["schema"],op=event["op"],payload=event["payload"]))
-                old=self.db.execute("SELECT revision FROM staging WHERE record=?",(event["record"],)).fetchone()
-                if event["revision"]!=(old[0]+1 if old else 1):
-                    raise ValueError("invalid record revision sequence")
-                deleted=event["op"]=="delete"
-                body=None if deleted else bytes.fromhex(event["payload"])
-                self.db.execute("""INSERT INTO staging VALUES(?,?,?,?)
-                    ON CONFLICT(record) DO UPDATE SET revision=excluded.revision,payload=excluded.payload,deleted=excluded.deleted""",
-                    (event["record"],event["revision"],body,int(deleted)))
-            total=self.db.execute("SELECT coalesce(sum(length(payload)),0) FROM staging").fetchone()[0]
-            if total>MAX_BYTES:
-                raise ValueError("replica capacity")
+            self._apply_events("staging",after,events)
             if not has_more:
                 self.db.execute("DELETE FROM replica")
                 self.db.execute("INSERT INTO replica SELECT * FROM staging")
                 self.db.execute("DELETE FROM staging")
             self.db.execute("UPDATE checkpoint SET position=?,complete=? WHERE singleton=1",(next_cursor,int(not has_more)))
+
+    def apply_delta(self,epoch,after,events,next_cursor,has_more):
+        """Apply a committed-history prefix and advance its cursor atomically.
+        A retry must fetch from the durable cursor; already-applied pages are rejected.
+        Does not rewrite pending mutations or imply that catch-up has finished.
+        """
+        self._validate_page(epoch,after,events,next_cursor,has_more)
+        with self.tx():
+            checkpoint=self.db.execute("SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
+            if self._meta()!=(epoch,1) or checkpoint!=(epoch,after,1,1):
+                raise ValueError("bootstrap required or stale delta")
+            self._apply_events("replica",after,events)
+            self.db.execute("UPDATE checkpoint SET position=? WHERE singleton=1",(next_cursor,))
 
     def acknowledge_bootstrap(self,epoch,cursor):
         """Enable dispatch only after a complete local commit and synthetic server ACK."""

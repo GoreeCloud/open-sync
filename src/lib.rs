@@ -111,7 +111,12 @@ pub enum Error {
     Denied,
     Invalid,
     ReplayMismatch,
-    Conflict { current_revision: u64 },
+    Conflict {
+        mutation_id: String,
+        record: String,
+        current_revision: u64,
+        committed_revision: u64,
+    },
     InvalidCursor,
     Capacity,
 }
@@ -163,7 +168,15 @@ impl Engine {
             let current = stage.revisions.get(&m.record).copied().unwrap_or(0);
             if current != m.base_revision {
                 return Err(Error::Conflict {
+                    mutation_id: m.id.clone(),
+                    record: m.record.clone(),
                     current_revision: current,
+                    committed_revision: self
+                        .scopes
+                        .get(&scope)
+                        .and_then(|state| state.revisions.get(&m.record))
+                        .copied()
+                        .unwrap_or(0),
                 });
             }
             if stage.events.len() >= MAX_COLLECTION_EVENTS {
@@ -263,7 +276,10 @@ mod tests {
         assert_eq!(
             e.push(&p, &c, &[put("one", "r", 0, 1), put("two", "r", 0, 2)]),
             Err(Error::Conflict {
-                current_revision: 1
+                mutation_id: "two".into(),
+                record: "r".into(),
+                current_revision: 1,
+                committed_revision: 0
             })
         );
         assert!(e.pull(&p, &c, 0, 10).unwrap().events.is_empty());
@@ -307,7 +323,10 @@ mod tests {
         assert_eq!(
             e.push(&q, &c, &[put("one", "r", 1, 2)]),
             Err(Error::Conflict {
-                current_revision: 2
+                mutation_id: "one".into(),
+                record: "r".into(),
+                current_revision: 2,
+                committed_revision: 2
             })
         );
         assert_eq!(

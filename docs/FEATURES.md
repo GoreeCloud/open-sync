@@ -29,3 +29,5 @@ A Python standard-library SQLite offline queue fixture persists scoped mutations
 Five cross-language integration tests connect the SQLite queue reference to the Rust memory gateway, demonstrating lost-ACK retry, recovery quarantine, explicit rebase, atomic failure, tombstone protection and revocation. The fixture has no network service, native client, durable server backend or authenticated receipts.
 
 Schema v2 adds durable snapshot staging, validated per-page checkpoint transactions, atomic publication, version-1 queue migration and epoch/cursor-bound local readiness. Integrated tests apply real synthetic gateway events before acknowledgment. Actual application-state integration, authenticated transport and encryption remain planned.
+
+Incremental replica application validates each page, atomically advances the durable cursor, preserves pending mutations and rejects stale/out-of-order input. Local cross-device integration tests exercise lost-page retry. Reference Rust conflict details identify the failing mutation/record and staged versus committed revisions.
