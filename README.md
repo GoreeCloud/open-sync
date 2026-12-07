@@ -10,7 +10,7 @@ Initial integration targets are Browser (bookmarks, settings, extensions), Launc
 
 ## Status
 
-Experimental synthetic in-memory reference core under development. No authenticated service, durable storage, encryption, native SDK, or application integration is implemented. Do not use real user data. See [protocol model](docs/PROTOCOL.md).
+Experimental synthetic in-memory reference core under development. A separate PostgreSQL synthetic transaction fixture demonstrates database persistence and crash/restart semantics; it is not wired into the Rust core. No authenticated service, production storage adapter, encryption, native SDK, or application integration is implemented. Do not use real user data. See [protocol model](docs/PROTOCOL.md).
 
 - [Roadmap](docs/ROADMAP.md)
 - [Features](docs/FEATURES.md)
@@ -19,3 +19,5 @@ Experimental synthetic in-memory reference core under development. No authentica
 ## License
 
 Apache-2.0; see [LICENSE](LICENSE). Third-party components require independent provenance and compatibility review before inclusion.
+
+See the [PostgreSQL fixture](storage/postgres/README.md) for isolated contract tests.
