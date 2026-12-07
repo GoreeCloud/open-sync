@@ -19,3 +19,5 @@ Experimental in-memory reference semantics: account/collection isolation, atomic
 The PostgreSQL fixture also verifies restricted gateway privileges, concurrent same-record conflict handling, exact concurrent retries, rollback handoff and revocation races. This remains synthetic qualification, not production identity enforcement or load testing.
 
 Synthetic independent PostgreSQL logical restore verifies checksum comparison, all five tables, replay receipts, recorded revocation, restricted privileges, and continued writes. Production recovery and authorization reconciliation are not implemented.
+
+The synthetic Rust gateway now implements a storage-backend trait, closed-by-default recovery, strictly newer epoch reconciliation, per-operation grant validation, revocation of existing sessions and account/device/collection/epoch-bound local cursors. No native database driver or real authentication.

@@ -2,6 +2,8 @@
 //! No authentication, encryption, durable storage, network API or production guarantee.
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod gateway;
+
 pub const MAX_BATCH: usize = 32;
 pub const MAX_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PAGE: usize = 100;
@@ -36,6 +38,16 @@ pub struct Principal {
     allowed: BTreeSet<Collection>,
 }
 impl Principal {
+    pub fn account_id(&self) -> &str {
+        &self.account
+    }
+    pub fn device_id(&self) -> &str {
+        &self.device
+    }
+    pub fn allows(&self, c: &Collection) -> bool {
+        c.valid() && self.allowed.contains(c)
+    }
+
     pub fn synthetic(account: &str, device: &str, allowed: Vec<Collection>) -> Result<Self, Error> {
         if !valid_id(account)
             || !valid_id(device)

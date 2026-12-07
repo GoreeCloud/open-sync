@@ -1,0 +1,427 @@
+//! Synthetic storage and recovery gateway. No network authentication or signed tokens.
+//! The recovery epoch and current grant snapshot must come from an independent,
+//! trusted authority in a future production implementation.
+use crate::{Collection, Engine, Error, Mutation, Page, Principal, Receipt, MAX_BATCH, MAX_PAGE};
+use std::collections::BTreeMap;
+
+pub const MAX_PRINCIPALS: usize = 128;
+
+/// An adapter must preserve atomic mutations and receipt semantics.
+/// Implementations receive only the current, gateway-validated principal.
+/// This is an internal contract, not a production database driver.
+pub trait StorageBackend {
+    fn push(
+        &mut self,
+        principal: &Principal,
+        collection: &Collection,
+        batch: &[Mutation],
+    ) -> Result<Vec<Receipt>, Error>;
+    fn pull(
+        &mut self,
+        principal: &Principal,
+        collection: &Collection,
+        after: u64,
+        limit: usize,
+    ) -> Result<Page, Error>;
+}
+impl StorageBackend for Engine {
+    fn push(
+        &mut self,
+        p: &Principal,
+        c: &Collection,
+        b: &[Mutation],
+    ) -> Result<Vec<Receipt>, Error> {
+        Engine::push(self, p, c, b)
+    }
+    fn pull(&mut self, p: &Principal, c: &Collection, a: u64, l: usize) -> Result<Page, Error> {
+        Engine::pull(self, p, c, a, l)
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum GatewayError {
+    Closed,
+    AlreadyOpen,
+    StaleEpoch,
+    InvalidGrants,
+    Denied,
+    InvalidCursor,
+    Backend(Error),
+}
+
+/// Local test capability only. Private fields prevent accidental construction in
+/// other modules; they do not provide cryptographic protection.
+#[derive(Clone)]
+pub struct Session {
+    account: String,
+    device: String,
+    epoch: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Cursor {
+    account: String,
+    device: String,
+    collection: Collection,
+    epoch: u64,
+    position: u64,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct ScopedPage {
+    pub page: Page,
+    pub next: Cursor,
+}
+
+/// Starts closed, even if the provided storage was restored from an open backup.
+/// The floor is supplied by an independent authority, not restored storage.
+pub struct Gateway<B: StorageBackend> {
+    backend: B,
+    floor: u64,
+    active: bool,
+    grants: BTreeMap<(String, String), Principal>,
+}
+
+impl<B: StorageBackend> Gateway<B> {
+    pub fn new(backend: B, minimum_epoch: u64) -> Self {
+        Self {
+            backend,
+            floor: minimum_epoch,
+            active: false,
+            grants: BTreeMap::new(),
+        }
+    }
+
+    /// Close first and discard old grants. Only a strictly newer epoch may reopen.
+    pub fn begin_recovery(&mut self) {
+        self.active = false;
+        self.grants.clear();
+    }
+
+    /// Synthetic supervisor API. Snapshot completeness, authority authenticity and
+    /// epoch durability are external prerequisites and NOT supplied by this model.
+    /// An empty snapshot is valid and denies every device.
+    pub fn reconcile(
+        &mut self,
+        epoch: u64,
+        principals: Vec<Principal>,
+    ) -> Result<(), GatewayError> {
+        if self.active {
+            return Err(GatewayError::AlreadyOpen);
+        }
+        if epoch <= self.floor {
+            return Err(GatewayError::StaleEpoch);
+        }
+        if principals.len() > MAX_PRINCIPALS {
+            return Err(GatewayError::InvalidGrants);
+        }
+        let mut grants = BTreeMap::new();
+        for p in principals {
+            let key = (p.account_id().to_owned(), p.device_id().to_owned());
+            if grants.insert(key, p).is_some() {
+                return Err(GatewayError::InvalidGrants);
+            }
+        }
+        self.grants = grants;
+        self.floor = epoch;
+        self.active = true;
+        Ok(())
+    }
+
+    /// Synthetic enrollment/session issuance, NOT authentication. The real service
+    /// must establish identity and consent independently before calling this.
+    pub fn synthetic_session(&self, account: &str, device: &str) -> Result<Session, GatewayError> {
+        if !self.active {
+            return Err(GatewayError::Closed);
+        }
+        if !self
+            .grants
+            .contains_key(&(account.to_owned(), device.to_owned()))
+        {
+            return Err(GatewayError::Denied);
+        }
+        Ok(Session {
+            account: account.into(),
+            device: device.into(),
+            epoch: self.floor,
+        })
+    }
+
+    /// Trusted local supervisor revocation; existing sessions are checked on every operation.
+    /// Regrant requires closing and reconciling a strictly newer complete snapshot.
+    pub fn revoke(&mut self, account: &str, device: &str) -> Result<(), GatewayError> {
+        if !self.active {
+            return Err(GatewayError::Closed);
+        }
+        self.grants.remove(&(account.to_owned(), device.to_owned()));
+        Ok(())
+    }
+
+    fn authorize(&self, s: &Session, c: &Collection) -> Result<Principal, GatewayError> {
+        if !self.active {
+            return Err(GatewayError::Closed);
+        }
+        if s.epoch != self.floor {
+            return Err(GatewayError::StaleEpoch);
+        }
+        let p = self
+            .grants
+            .get(&(s.account.clone(), s.device.clone()))
+            .ok_or(GatewayError::Denied)?;
+        if !p.allows(c) {
+            return Err(GatewayError::Denied);
+        }
+        // Pass a collection-specific principal rather than the caller's original snapshot.
+        Principal::synthetic(p.account_id(), p.device_id(), vec![c.clone()])
+            .map_err(GatewayError::Backend)
+    }
+
+    pub fn push(
+        &mut self,
+        s: &Session,
+        c: &Collection,
+        batch: &[Mutation],
+    ) -> Result<Vec<Receipt>, GatewayError> {
+        let p = self.authorize(s, c)?;
+        if batch.is_empty() || batch.len() > MAX_BATCH || batch.iter().any(|m| !m.valid()) {
+            return Err(GatewayError::Backend(Error::Invalid));
+        }
+        self.backend
+            .push(&p, c, batch)
+            .map_err(GatewayError::Backend)
+    }
+
+    pub fn pull(
+        &mut self,
+        s: &Session,
+        c: &Collection,
+        cursor: Option<&Cursor>,
+        limit: usize,
+    ) -> Result<ScopedPage, GatewayError> {
+        let p = self.authorize(s, c)?;
+        if limit == 0 || limit > MAX_PAGE {
+            return Err(GatewayError::Backend(Error::Invalid));
+        }
+        let after = match cursor {
+            None => 0,
+            Some(cur) if cur.epoch != self.floor => return Err(GatewayError::StaleEpoch),
+            Some(cur)
+                if cur.account != s.account || cur.device != s.device || &cur.collection != c =>
+            {
+                return Err(GatewayError::InvalidCursor)
+            }
+            Some(cur) => cur.position,
+        };
+        let page = self
+            .backend
+            .pull(&p, c, after, limit)
+            .map_err(GatewayError::Backend)?;
+        let next = Cursor {
+            account: s.account.clone(),
+            device: s.device.clone(),
+            collection: c.clone(),
+            epoch: self.floor,
+            position: page.next_cursor,
+        };
+        Ok(ScopedPage { page, next })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Operation;
+
+    fn c(app: &str) -> Collection {
+        Collection {
+            app: app.into(),
+            profile: "default".into(),
+            name: "settings".into(),
+        }
+    }
+    fn p(a: &str, d: &str, cols: Vec<Collection>) -> Principal {
+        Principal::synthetic(a, d, cols).unwrap()
+    }
+    fn m() -> Mutation {
+        Mutation {
+            id: "one".into(),
+            record: "r".into(),
+            base_revision: 0,
+            schema_version: 1,
+            operation: Operation::Put(vec![1]),
+        }
+    }
+
+    #[test]
+    fn recovered_backend_starts_closed_and_rejects_revoked_device() {
+        let c = c("browser");
+        let old = p("a", "old", vec![c.clone()]);
+        let mut store = Engine::default();
+        store.push(&old, &c, &[m()]).unwrap();
+        let mut g = Gateway::new(store, 9);
+        assert!(matches!(
+            g.synthetic_session("a", "old"),
+            Err(GatewayError::Closed)
+        ));
+        assert_eq!(g.reconcile(9, vec![old]), Err(GatewayError::StaleEpoch));
+        g.reconcile(10, vec![p("a", "new", vec![c.clone()])])
+            .unwrap();
+        assert!(matches!(
+            g.synthetic_session("a", "old"),
+            Err(GatewayError::Denied)
+        ));
+        let s = g.synthetic_session("a", "new").unwrap();
+        assert_eq!(g.pull(&s, &c, None, 10).unwrap().page.events.len(), 1);
+    }
+
+    #[test]
+    fn sessions_and_cursors_invalidated_on_recovery() {
+        let c = c("browser");
+        let principal = p("a", "d", vec![c.clone()]);
+        let mut g = Gateway::new(Engine::default(), 0);
+        g.reconcile(1, vec![principal.clone()]).unwrap();
+        let s = g.synthetic_session("a", "d").unwrap();
+        g.push(&s, &c, &[m()]).unwrap();
+        let page = g.pull(&s, &c, None, 10).unwrap();
+        g.begin_recovery();
+        assert_eq!(g.push(&s, &c, &[m()]), Err(GatewayError::Closed));
+        assert_eq!(
+            g.reconcile(1, vec![principal.clone()]),
+            Err(GatewayError::StaleEpoch)
+        );
+        g.reconcile(2, vec![principal]).unwrap();
+        assert_eq!(g.push(&s, &c, &[m()]), Err(GatewayError::StaleEpoch));
+        let fresh = g.synthetic_session("a", "d").unwrap();
+        assert_eq!(
+            g.pull(&fresh, &c, Some(&page.next), 10),
+            Err(GatewayError::StaleEpoch)
+        );
+        assert_eq!(g.pull(&fresh, &c, None, 10).unwrap().page.events.len(), 1);
+    }
+
+    #[test]
+    fn cursor_cannot_cross_account_device_or_collection() {
+        let c1 = c("browser");
+        let c2 = c("keyboard");
+        let mut g = Gateway::new(Engine::default(), 0);
+        g.reconcile(
+            1,
+            vec![
+                p("a", "d", vec![c1.clone(), c2.clone()]),
+                p("a", "e", vec![c1.clone()]),
+                p("b", "d", vec![c1.clone()]),
+            ],
+        )
+        .unwrap();
+        let s = g.synthetic_session("a", "d").unwrap();
+        let e = g.synthetic_session("a", "e").unwrap();
+        let b = g.synthetic_session("b", "d").unwrap();
+        let page = g.pull(&s, &c1, None, 1).unwrap();
+        assert_eq!(
+            g.pull(&s, &c2, Some(&page.next), 1),
+            Err(GatewayError::InvalidCursor)
+        );
+        assert_eq!(
+            g.pull(&e, &c1, Some(&page.next), 1),
+            Err(GatewayError::InvalidCursor)
+        );
+        assert_eq!(
+            g.pull(&b, &c1, Some(&page.next), 1),
+            Err(GatewayError::InvalidCursor)
+        );
+        assert!(g.pull(&s, &c1, Some(&page.next), 1).is_ok());
+    }
+
+    #[test]
+    fn revocation_denies_existing_session_and_stale_grant_replay() {
+        let c = c("browser");
+        let principal = p("a", "d", vec![c.clone()]);
+        let mut g = Gateway::new(Engine::default(), 0);
+        g.reconcile(5, vec![principal.clone()]).unwrap();
+        let s = g.synthetic_session("a", "d").unwrap();
+        g.revoke("a", "d").unwrap();
+        assert_eq!(g.push(&s, &c, &[m()]), Err(GatewayError::Denied));
+        assert_eq!(g.pull(&s, &c, None, 1), Err(GatewayError::Denied));
+        assert_eq!(
+            g.reconcile(6, vec![principal.clone()]),
+            Err(GatewayError::AlreadyOpen)
+        );
+        g.begin_recovery();
+        assert_eq!(
+            g.reconcile(5, vec![principal]),
+            Err(GatewayError::StaleEpoch)
+        );
+        g.reconcile(6, vec![]).unwrap();
+        assert!(matches!(
+            g.synthetic_session("a", "d"),
+            Err(GatewayError::Denied)
+        ));
+    }
+
+    #[test]
+    fn duplicate_snapshot_leaves_gateway_closed() {
+        let c = c("browser");
+        let principal = p("a", "d", vec![c]);
+        let mut g = Gateway::new(Engine::default(), 2);
+        assert_eq!(
+            g.reconcile(3, vec![principal.clone(), principal]),
+            Err(GatewayError::InvalidGrants)
+        );
+        assert!(matches!(
+            g.synthetic_session("a", "d"),
+            Err(GatewayError::Closed)
+        ));
+        assert!(g.reconcile(3, vec![]).is_ok());
+    }
+
+    #[derive(Default)]
+    struct Spy {
+        calls: usize,
+    }
+    impl StorageBackend for Spy {
+        fn push(
+            &mut self,
+            _: &Principal,
+            _: &Collection,
+            _: &[Mutation],
+        ) -> Result<Vec<Receipt>, Error> {
+            self.calls += 1;
+            Err(Error::Capacity)
+        }
+        fn pull(&mut self, _: &Principal, _: &Collection, _: u64, _: usize) -> Result<Page, Error> {
+            self.calls += 1;
+            Err(Error::Capacity)
+        }
+    }
+
+    #[test]
+    fn authorization_and_validation_precede_backend_and_errors_propagate() {
+        let c1 = c("browser");
+        let c2 = c("keyboard");
+        let mut g = Gateway::new(Spy::default(), 0);
+        g.reconcile(1, vec![p("a", "d", vec![c1.clone()])]).unwrap();
+        let s = g.synthetic_session("a", "d").unwrap();
+        assert_eq!(g.push(&s, &c2, &[m()]), Err(GatewayError::Denied));
+        assert_eq!(
+            g.push(&s, &c1, &[]),
+            Err(GatewayError::Backend(Error::Invalid))
+        );
+        assert_eq!(
+            g.pull(&s, &c1, None, 0),
+            Err(GatewayError::Backend(Error::Invalid))
+        );
+        assert_eq!(g.backend.calls, 0);
+        assert_eq!(
+            g.push(&s, &c1, &[m()]),
+            Err(GatewayError::Backend(Error::Capacity))
+        );
+        assert_eq!(
+            g.pull(&s, &c1, None, 1),
+            Err(GatewayError::Backend(Error::Capacity))
+        );
+        assert_eq!(g.backend.calls, 2);
+        g.begin_recovery();
+        assert_eq!(g.pull(&s, &c1, None, 1), Err(GatewayError::Closed));
+        assert_eq!(g.backend.calls, 2);
+    }
+}
