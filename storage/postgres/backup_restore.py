@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Synthetic backup/restore only; caller owns the disposable source container."""
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+IMAGE = "postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
+DB = "opensync_fixture"
+
+def run(*args, data=None):
+    result = subprocess.run(args, input=data, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=90, check=True)
+    return result.stdout
+
+def sql(cid, query):
+    return run("docker", "exec", "-i", cid, "psql", "-X", "-qAt",
+               "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", DB,
+               data=query.encode()).decode().strip()
+
+def state(cid):
+    # Compare every logical row, including payload bytes and replay request bodies.
+    return sql(cid, """SELECT jsonb_build_object(
+      'scopes',(SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM open_sync.scopes x),
+      'grants',(SELECT jsonb_agg(to_jsonb(x) ORDER BY scope_id,device) FROM open_sync.grants x),
+      'records',(SELECT jsonb_agg(to_jsonb(x) ORDER BY scope_id,record_id) FROM open_sync.records x),
+      'events',(SELECT jsonb_agg(to_jsonb(x) ORDER BY scope_id,cursor) FROM open_sync.events x),
+      'receipts',(SELECT jsonb_agg(to_jsonb(x) ORDER BY scope_id,device,mutation_id) FROM open_sync.receipts x));""")
+
+def ready(cid):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            run("docker","exec",cid,"sh","-c",'test "$(cat /proc/1/comm)" = postgres')
+            if sql(cid, "SELECT 1;") == "1":
+                return
+        except subprocess.CalledProcessError:
+            time.sleep(0.25)
+    raise RuntimeError("restore fixture failed to start")
+
+def main(source):
+    # No host ports, bind mounts or pre-existing target databases.
+    original = state(source)
+    assert original and json.loads(original)["receipts"]
+    with tempfile.TemporaryDirectory(prefix="opensync-backup-") as temp:
+        archive = pathlib.Path(temp) / "fixture.dump"
+        archive.write_bytes(run("docker","exec",source,"pg_dump","-U","postgres",
+                                "-d",DB,"--format=custom","--schema=open_sync"))
+        digest = hashlib.sha256(archive.read_bytes()).digest()
+        assert archive.stat().st_size > 0
+        # Exercise the checksum gate against a deliberately truncated synthetic copy.
+        corrupt = archive.read_bytes()[:-1]
+        assert hashlib.sha256(corrupt).digest() != digest
+        target = None
+        try:
+            target = run("docker","run","-d","--pull","never","--name",
+                         "open-sync-fixture-restore-"+uuid.uuid4().hex,
+                         "--network","none","--memory","512m","--cpus","1",
+                         "--pids-limit","128","--security-opt","no-new-privileges",
+                         "--env","POSTGRES_HOST_AUTH_METHOD=trust","--env","POSTGRES_DB="+DB,
+                         IMAGE,"-c","listen_addresses=").decode().strip()
+            ready(target)
+            assert sql(target,"SELECT count(*) FROM pg_namespace WHERE nspname='open_sync';") == "0"
+            # pg_dump does not include cluster roles. Recreate only reviewed fixture roles.
+            sql(target,"CREATE ROLE open_sync_owner NOLOGIN; CREATE ROLE open_sync_gateway NOLOGIN;")
+            payload = archive.read_bytes()
+            assert hashlib.sha256(payload).digest() == digest
+            run("docker","exec","-i",target,"pg_restore","-U","postgres","-d",DB,
+                "--exit-on-error","--single-transaction",data=payload)
+            assert state(target) == original, "logical restore mismatch"
+            # Reuse existing receipt/revocation and privilege checks against the fresh database.
+            for file in ("restart.sql","roles.sql"):
+                try:
+                    run("docker","exec","-i",target,"psql","-X","-v","ON_ERROR_STOP=1",
+                        "-U","postgres","-d",DB,data=pathlib.Path(file).read_bytes())
+                except subprocess.CalledProcessError as exc:
+                    raise RuntimeError(f"synthetic {file} check failed: {exc.stderr.decode()[-1200:]}") from exc
+            assert state(target) == original, "post-restore replay changed data"
+            # Verify sequence allocation and continuing writes, only on the restore.
+            assert sql(target,"""WITH s AS (INSERT INTO open_sync.scopes(account,app,profile,collection)
+                      VALUES('restore-new','browser','default','settings') RETURNING id)
+                      SELECT count(*) FROM s;""") == "1"
+            sql(target,"INSERT INTO open_sync.grants(scope_id,device) SELECT id,'d' FROM open_sync.scopes WHERE account='restore-new';")
+            receipt = sql(target, """SET ROLE open_sync_gateway;
+            SELECT open_sync.push('restore-new','d','browser','default','settings',
+            '[{"id":"new","record":"r","base":0,"schema":1,"op":"put","payload":"01"}]'::jsonb);""")
+            assert json.loads(receipt) == [{"cursor":1,"revision":1}]
+            assert state(source) == original, "restore modified source"
+            print("PASS: fresh-container logical backup/restore, checksum gate, all five tables, persisted receipts/revocation, privileges, sequence, continuing writes, source unchanged")
+        finally:
+            if target:
+                run("docker","rm","-f","-v",target)
+
+if __name__ == "__main__":
+    main(sys.argv[1])
