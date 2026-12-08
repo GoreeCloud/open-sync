@@ -119,6 +119,10 @@ pub enum Error {
     },
     InvalidCursor,
     Capacity,
+    /// Transaction rolled back; retry only the exact original request.
+    RetryTransaction,
+    /// Backend unavailable or malformed response; a write outcome may be unknown.
+    BackendUncertain,
 }
 #[derive(Clone, Default)]
 struct State {

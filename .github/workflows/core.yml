@@ -13,7 +13,7 @@ jobs:
       - run: rustup toolchain install 1.85.0 --profile minimal --component rustfmt,clippy
       - run: cargo +1.85.0 fmt --check
       - run: cargo +1.85.0 clippy --locked --offline --all-targets -- -D warnings
-      - run: cargo +1.85.0 test --locked --offline
+      - run: cargo +1.85.0 test --locked --offline --all-targets
       - run: python3 -B -m unittest discover -s storage/sqlite -v
       - run: cargo +1.85.0 build --locked --offline --example sync_fixture
       - run: python3 -B -m unittest discover -s tests/integration -v
@@ -23,4 +23,6 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: docker pull postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
-      - run: bash storage/postgres/test.sh
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 build --locked --offline --example postgres_gateway
+      - run: OPEN_SYNC_GATEWAY_FIXTURE="$PWD/target/debug/examples/postgres_gateway" bash storage/postgres/test.sh

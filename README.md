@@ -37,3 +37,5 @@ The SQLite reference now persists staged downloaded records/tombstones and the e
 The SQLite replica supports transactional incremental pages from the durable checkpoint. The Rust reference engine reports the failing mutation/record and both staged and committed revisions on conflict. 48 Rust/Python tests cover the reference; no production transport or native PostgreSQL adapter.
 
 The PostgreSQL fixture now matches the Rust reference conflict fields and includes explicit event schema version 1. Dedicated application SQLSTATEs distinguish revision conflict and replay mismatch from retryable database errors. The fixture remains independent of the Rust gateway.
+
+The [PostgreSQL gateway integration fixture](storage/postgres/README.md) now connects the actual Rust StorageBackend interface to isolated PostgreSQL routines through a local test-only process bridge. Native driver and production authentication remain planned.
