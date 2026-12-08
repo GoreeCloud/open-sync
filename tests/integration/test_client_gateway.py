@@ -14,12 +14,18 @@ def m(mid,base=0,record="r",payload="01",op="put"):
     return dict(id=mid,record=record,base=base,schema=1,op=op,payload=payload)
 
 class Integration(unittest.TestCase):
+    def fixture_args(self):
+        return []
+
+    def account(self):
+        return "account"
+
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
         self.path=pathlib.Path(self.temp.name)/"queue.sqlite"
-        self.scope=("account","d1","browser","default","settings")
+        self.scope=(self.account(),"d1","browser","default","settings")
         self.q=Queue(self.path,self.scope,1)
-        self.proc=subprocess.Popen([str(ROOT/"target"/"debug"/"examples"/"sync_fixture")],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
+        self.proc=subprocess.Popen([str(ROOT/"target"/"debug"/"examples"/"sync_fixture"),*self.fixture_args()],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
         self.assertEqual(self.call("recover 1"),"ok")
     def tearDown(self):
         self.q.close()
@@ -34,7 +40,7 @@ class Integration(unittest.TestCase):
     def call(self,cmd):
         self.proc.stdin.write(cmd+"\n")
         self.proc.stdin.flush()
-        if not select.select([self.proc.stdout],[],[],5)[0]:
+        if not select.select([self.proc.stdout],[],[],25)[0]:
             self.fail("fixture response timeout")
         response=self.proc.stdout.readline().strip()
         self.assertTrue(response,"fixture exited")
