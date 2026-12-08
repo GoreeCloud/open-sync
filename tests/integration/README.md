@@ -12,3 +12,7 @@ Seven tests demonstrate lost-ACK retry with durable client reopen, original-epoc
 ## Incremental conformance
 
 Ten tests now include three additional scenarios: cross-device incremental updates with lost-page retry and durable local checkpoints, revocation/recovery denial, and exact failing mutation with staged versus committed revision. The test pipe uses a process-local cache of issued cursor objects, cleared on recovery/rebootstrap/revocation. No durable server cursor service. Conflict detail is Rust reference only; conservative explicit queue review still applies.
+
+## Persistent backend conformance
+
+Run from the reviewed checkout via cargo build --locked --offline --examples followed by OPEN_SYNC_GATEWAY_FIXTURE="$PWD/target/debug/examples/postgres_gateway" bash storage/postgres/test.sh. The harness runs the ten existing client scenarios against a fresh synthetic PostgreSQL account scope for each case, plus three persistent-specific cases. The generic Rust fixture shares one PostgreSQL adapter. Database crashes are limited to the harness-owned isolated container. The standard memory suite remains independent. No production endpoints or data.

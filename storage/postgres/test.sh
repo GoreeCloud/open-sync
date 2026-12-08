@@ -38,5 +38,6 @@ python3 backup_restore.py "$cid"
 if [[ -n "${OPEN_SYNC_GATEWAY_FIXTURE:-}" ]]; then
     run_sql bridge.sql
     "$OPEN_SYNC_GATEWAY_FIXTURE" "$cid"
+    python3 -B ../../tests/integration/postgres_client.py "$cid"
 fi
 echo 'PostgreSQL synthetic contract fixture passed'

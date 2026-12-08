@@ -1,11 +1,16 @@
 //! Local synthetic integration harness, never a production transport.
-use open_sync_core::gateway::{Cursor, Gateway, QueuedBatch, Session};
+use open_sync_core::gateway::{Cursor, Gateway, QueuedBatch, Session, StorageBackend};
 use open_sync_core::{Collection, Engine, Mutation, Operation, Principal};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
-struct Fixture {
-    gateway: Gateway<Engine>,
+#[path = "support/postgres.rs"]
+mod postgres;
+use postgres::FixtureBackend;
+
+struct Fixture<B: StorageBackend> {
+    gateway: Gateway<B>,
+    account: String,
     collection: Collection,
     sessions: BTreeMap<(u64, String), Session>,
     epoch: u64,
@@ -13,10 +18,11 @@ struct Fixture {
     delta_cursors: BTreeMap<(String, u64), Cursor>,
     ready: std::collections::BTreeSet<String>,
 }
-impl Fixture {
-    fn new() -> Self {
+impl<B: StorageBackend> Fixture<B> {
+    fn new(backend: B, account: String) -> Self {
         Self {
-            gateway: Gateway::new(Engine::default(), 0),
+            gateway: Gateway::new(backend, 0),
+            account,
             collection: Collection {
                 app: "browser".into(),
                 profile: "default".into(),
@@ -32,7 +38,7 @@ impl Fixture {
     fn reconcile(&mut self, epoch: u64) -> Result<String, String> {
         let grants = ["d1", "d2"]
             .iter()
-            .map(|d| Principal::synthetic("account", d, vec![self.collection.clone()]).unwrap())
+            .map(|d| Principal::synthetic(&self.account, d, vec![self.collection.clone()]).unwrap())
             .collect();
         self.gateway.begin_recovery();
         self.gateway
@@ -45,7 +51,7 @@ impl Fixture {
         for d in ["d1", "d2"] {
             let session = self
                 .gateway
-                .synthetic_session("account", d)
+                .synthetic_session(&self.account, d)
                 .map_err(|e| format!("{e:?}"))?;
             self.sessions.insert((epoch, d.into()), session);
         }
@@ -156,7 +162,7 @@ impl Fixture {
             }
             ["revoke", device] => {
                 self.gateway
-                    .revoke("account", device)
+                    .revoke(&self.account, device)
                     .map_err(|e| format!("{e:?}"))?;
                 self.ready.remove(*device);
                 self.delta_cursors.retain(|(d, _), _| d != *device);
@@ -214,8 +220,7 @@ impl Fixture {
         }
     }
 }
-fn main() -> io::Result<()> {
-    let mut f = Fixture::new();
+fn run<B: StorageBackend>(mut f: Fixture<B>) -> io::Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -232,4 +237,28 @@ fn main() -> io::Result<()> {
         stdout.flush()?;
     }
     Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => run(Fixture::new(Engine::default(), "account".into())),
+        [mode, cid, account]
+            if mode == "--postgres-fixture"
+                && account.starts_with("pgref-")
+                && account.len() == 38
+                && account[6..]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            run(Fixture::new(
+                FixtureBackend { cid: cid.clone() },
+                account.clone(),
+            ))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid synthetic fixture arguments",
+        )),
+    }
 }

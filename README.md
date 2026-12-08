@@ -39,3 +39,5 @@ The SQLite replica supports transactional incremental pages from the durable che
 The PostgreSQL fixture now matches the Rust reference conflict fields and includes explicit event schema version 1. Dedicated application SQLSTATEs distinguish revision conflict and replay mismatch from retryable database errors. The fixture remains independent of the Rust gateway.
 
 The [PostgreSQL gateway integration fixture](storage/postgres/README.md) now connects the actual Rust StorageBackend interface to isolated PostgreSQL routines through a local test-only process bridge. Native driver and production authentication remain planned.
+
+The same SQLite client conformance harness now exercises the real PostgreSQL-backed gateway in isolated tests, including database restart, unavailable backend and database revocation. 13 persistent client cases pass in addition to the original 49 distinct Rust/Python cases; no native driver or production deployment.

@@ -24,5 +24,5 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: docker pull postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
       - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 build --locked --offline --example postgres_gateway
+      - run: cargo +1.85.0 build --locked --offline --examples
       - run: OPEN_SYNC_GATEWAY_FIXTURE="$PWD/target/debug/examples/postgres_gateway" bash storage/postgres/test.sh

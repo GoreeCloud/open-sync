@@ -35,3 +35,5 @@ Incremental replica application validates each page, atomically advances the dur
 PostgreSQL conflict parity: GC001 structured mutation/record and staged/pre-batch revision details, GC002 replay mismatch, explicit schema 1 in pulled events. Exact diagnostics and transaction rollback tested alongside existing restart, role, concurrency and restore fixtures. No native adapter.
 
 Rust/PostgreSQL integration: fixture-only StorageBackend using restricted SQL routines, validated receipt/page/diagnostic mapping, retryable versus uncertain backend failures, durable write/replay, rollback and gateway recreation. No native driver or real data.
+
+Full synthetic SQLite-to-PostgreSQL conformance: shared generic client harness runs 13 persistent scenarios (10 existing scenarios on PostgreSQL and three database-specific cases), including actual abrupt database restart after a committed but locally unacknowledged mutation, unavailable backend preserving queue/checkpoint, and database-level revocation. Native driver, authenticated transport and production clients remain planned.
