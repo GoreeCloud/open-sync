@@ -115,7 +115,9 @@ enum Bootstrap {
         complete: bool,
         generation: u64,
     },
-    Ready { generation: u64 },
+    Ready {
+        generation: u64,
+    },
 }
 
 /// Starts closed, even if the provided storage was restored from an open backup.
@@ -286,7 +288,10 @@ impl<B: StorageBackend> Gateway<B> {
         if batch.account != s.account || batch.device != s.device || &batch.collection != c {
             return Err(GatewayError::Denied);
         }
-        if !matches!(self.bootstrap.get(&Self::key(s, c)), Some(Bootstrap::Ready { .. })) {
+        if !matches!(
+            self.bootstrap.get(&Self::key(s, c)),
+            Some(Bootstrap::Ready { .. })
+        ) {
             return Err(GatewayError::BootstrapRequired);
         }
         self.backend
@@ -322,9 +327,7 @@ impl<B: StorageBackend> Gateway<B> {
         let ready = matches!(current, Some(Bootstrap::Ready { .. }));
         let generation = match (current, cursor) {
             (Some(Bootstrap::Ready { generation }), None) => generation,
-            (Some(Bootstrap::Ready { generation }), Some(cur))
-                if generation == cur.generation =>
-            {
+            (Some(Bootstrap::Ready { generation }), Some(cur)) if generation == cur.generation => {
                 generation
             }
             (
