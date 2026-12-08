@@ -16,3 +16,7 @@ Tests demonstrate deny-before-storage, backend error propagation, restored stale
 4. Submit epoch- and scope-bound QueuedBatch values.
 
 The gateway rejects incorrect or out-of-order cursors while bootstrapping and structurally inconsistent backend pages. Readiness is device/collection/epoch scoped, not an authenticated client proof. Existing revision conflict and receipt semantics still apply if changes arrive after bootstrap. No snapshot high-water mark, signed token, durable local queue or production authorization is supplied.
+
+## Bootstrap generation
+
+Each successful zero-origin pull while not ready assigns a fresh process-local monotonic generation. Continuation and acknowledgment require the matching generation as well as the existing scope, epoch and cursor position. A restarted bootstrap therefore cannot acknowledge an old same-position cursor. Ready-state pulls retain the admitted generation. Overflow fails closed; recovery still requires a separately held strictly newer epoch. This is an in-memory synthetic capability, not a signed token, network authentication, proof of local application, or cross-instance uniqueness guarantee.
