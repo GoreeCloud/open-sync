@@ -1,0 +1,51 @@
+-- Fixture-only bridge; invoker has the existing gateway role's permissions.
+BEGIN;
+CREATE SCHEMA fixture_bridge;
+REVOKE ALL ON SCHEMA fixture_bridge FROM PUBLIC;
+GRANT USAGE ON SCHEMA fixture_bridge TO open_sync_gateway;
+CREATE FUNCTION fixture_bridge.push(a text,d text,app text,p text,c text,b jsonb)
+RETURNS SETOF text LANGUAGE plpgsql SECURITY INVOKER
+SET search_path=pg_catalog,open_sync,pg_temp AS $$
+DECLARE result jsonb; item jsonb; detail text; diag jsonb;
+BEGIN
+    result:=open_sync.push(a,d,app,p,c,b);
+    RETURN NEXT 'ok';
+    FOR item IN SELECT value FROM jsonb_array_elements(result) LOOP
+        RETURN NEXT concat_ws('|','r',item->>'cursor',item->>'revision');
+    END LOOP;
+EXCEPTION
+    WHEN SQLSTATE 'GC001' THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+        diag:=detail::jsonb;
+        RETURN NEXT concat_ws('|','conflict',diag->>'mutation_id',diag->>'record',
+            diag->>'current_revision',diag->>'committed_revision');
+    WHEN SQLSTATE 'GC002' THEN RETURN NEXT 'replay';
+    WHEN insufficient_privilege THEN RETURN NEXT 'denied';
+    WHEN invalid_parameter_value THEN RETURN NEXT 'invalid';
+    WHEN program_limit_exceeded THEN RETURN NEXT 'capacity';
+    WHEN serialization_failure OR deadlock_detected THEN RETURN NEXT 'retry';
+END $$;
+CREATE FUNCTION fixture_bridge.pull(a text,d text,app text,p text,c text,pos bigint,lim int)
+RETURNS SETOF text LANGUAGE plpgsql SECURITY INVOKER
+SET search_path=pg_catalog,open_sync,pg_temp AS $$
+DECLARE result jsonb; item jsonb;
+BEGIN
+    result:=open_sync.pull(a,d,app,p,c,pos,lim);
+    RETURN NEXT concat_ws('|','page',result->>'next_cursor',result->>'has_more');
+    FOR item IN SELECT value FROM jsonb_array_elements(result->'events') LOOP
+        RETURN NEXT concat_ws('|','e',item->>'cursor',item->>'record',
+            item->>'revision',item->>'schema',item->>'op',coalesce(item->>'payload','-'));
+    END LOOP;
+EXCEPTION
+    WHEN insufficient_privilege THEN RETURN NEXT 'denied';
+    WHEN invalid_parameter_value THEN RETURN NEXT 'cursor';
+    WHEN serialization_failure OR deadlock_detected THEN RETURN NEXT 'retry';
+END $$;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA fixture_bridge FROM PUBLIC;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA fixture_bridge TO open_sync_gateway;
+INSERT INTO open_sync.scopes(account,app,profile,collection) VALUES
+('bridge','browser','default','settings');
+INSERT INTO open_sync.grants(scope_id,device)
+SELECT id,device FROM open_sync.scopes CROSS JOIN (VALUES ('d1'),('d2')) AS devices(device)
+WHERE account='bridge';
+COMMIT;

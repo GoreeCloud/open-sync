@@ -35,4 +35,8 @@ run_sql restart.sql
 run_sql roles.sql
 python3 concurrency.py "$cid"
 python3 backup_restore.py "$cid"
+if [[ -n "${OPEN_SYNC_GATEWAY_FIXTURE:-}" ]]; then
+    run_sql bridge.sql
+    "$OPEN_SYNC_GATEWAY_FIXTURE" "$cid"
+fi
 echo 'PostgreSQL synthetic contract fixture passed'
