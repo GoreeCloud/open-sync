@@ -42,6 +42,9 @@ class Queue:
         if not isinstance(scope,(tuple,list)) or len(scope)!=5 or not all(ident(x) for x in scope) or not integer(epoch,1):
             raise ValueError("invalid scope or epoch")
         path=Path(path)
+        # A database name must not collide with SQLite's own sidecar namespace.
+        if not path.name or path.name.endswith(("-journal", "-wal", "-shm")):
+            raise ValueError("invalid queue filename")
         parent=path.parent
         directory=parent.lstat()
         if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o077:
