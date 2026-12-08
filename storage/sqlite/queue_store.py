@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 
 MAX_ITEMS = 256
 MAX_PAYLOAD = 65536
@@ -42,14 +43,30 @@ class Queue:
             raise ValueError("invalid scope or epoch")
         path=Path(path)
         parent=path.parent
-        if parent.is_symlink() or parent.stat().st_uid != os.getuid() or parent.stat().st_mode & 0o077:
+        directory=parent.lstat()
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o077:
             raise PermissionError("private queue directory required")
+        # These checks assume the documented trusted, exclusively managed
+        # parent directory. They do not defend against concurrent path swaps
+        # by the same owner or untrusted ancestors.
+        def check_existing(candidate):
+            try:
+                info=candidate.lstat()
+            except FileNotFoundError:
+                return
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1):
+                raise PermissionError("private unaliased queue file required")
+        # A stale rollback journal may be legitimate recovery evidence.
+        # Do not delete it; refuse unsafe aliases before SQLite opens them.
+        for suffix in ("-journal","-wal","-shm"):
+            check_existing(Path(str(path)+suffix))
         try:
             fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
             os.close(fd)
         except FileExistsError:
-            if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
-                raise PermissionError("private queue file required")
+            pass
+        check_existing(path)
         self.db=sqlite3.connect(path,timeout=5,isolation_level=None)
         try:
             self.db.execute("PRAGMA trusted_schema=OFF")
