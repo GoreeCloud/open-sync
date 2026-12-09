@@ -45,3 +45,5 @@ Candidate durable dispatch fencing: exact ordered issuance persists across reope
 Candidate precise conflict recovery: durable actual-failure diagnostics, conservative dependent-work quarantine, invalid-report rollback, conflict-first review gate and migration preserving outstanding dispatch.
 
 Candidate local dispatcher ownership: nonexpiring advisory lock, separate-process contention, ownership transfer preserving issued work, abrupt process-exit recovery and unsafe lock alias refusal.
+
+Candidate dispatch-attempt correlation: durable random attempt identifier, explicit original-response binding, stale-owner/retry/bootstrap rejection, preserved dispatch across schema migration, and synthetic end-to-end correlation regression tests.

@@ -13,6 +13,7 @@ def m(mid="one",base=0,record="r",payload="01"):
 
 class QueueTests(unittest.TestCase):
     def setUp(self):
+        self.attempts={}
         self.temp=tempfile.TemporaryDirectory()
         self.path=Path(self.temp.name)/"queue.sqlite"
         self.q=Queue(self.path,SCOPE,1)
@@ -24,6 +25,14 @@ class QueueTests(unittest.TestCase):
         self.q.close()
         self.q=Queue(self.path,SCOPE,epoch)
         self.q.claim_dispatch()
+    def issue(self,q,epoch,limit=32):
+        token,batch=q.issue_attempt(epoch,limit)
+        if token is not None:self.attempts[q]=token
+        return batch
+    def ack(self,q,scope,epoch,receipts):
+        q.acknowledge(scope,epoch,receipts,attempt=self.attempts.get(q))
+    def conflict(self,q,scope,epoch,*args):
+        q.mark_conflict(scope,epoch,*args,attempt=self.attempts.get(q))
     def ready(self,epoch=1):
         self.q.begin_bootstrap(epoch)
         self.q.apply_page(SCOPE,epoch,0,[],0,False)
@@ -31,10 +40,10 @@ class QueueTests(unittest.TestCase):
     def test_reopen_and_retry(self):
         self.q.enqueue(1,m());self.ready()
         self.reopen()
-        self.assertEqual(self.q.next_batch(1),[m()])
+        self.assertEqual(self.issue(self.q,1),[m()])
         self.assertFalse(self.q.enqueue(1,m()))
         with self.assertRaises(ValueError):self.q.enqueue(1,m(payload="02"))
-        self.assertEqual(self.q.next_batch(1),[m()])
+        self.assertEqual(self.issue(self.q,1),[m()])
     def test_legacy_unbound_queue_is_not_reinterpreted(self):
         self.q.db.execute("UPDATE meta SET scope=?", (json.dumps(list(SCOPE[1:])),))
         self.q.close()
@@ -67,8 +76,8 @@ class QueueTests(unittest.TestCase):
             event=self.event(1,1)
             other.apply_page(foreign,1,0,[event],1,False)
             other.acknowledge_bootstrap(foreign,1,1)
-            other.next_batch(1)
-            other.acknowledge(foreign,1,[("one",1,1)])
+            self.issue(other,1)
+            self.ack(other,foreign,1,[("one",1,1)])
             before=self.path.read_bytes()
             for scope in (foreign,wrong_device,None,SCOPE[1:],list(SCOPE[:-1])):
                 with self.assertRaises(ValueError):
@@ -78,19 +87,19 @@ class QueueTests(unittest.TestCase):
             self.q.apply_page(SCOPE,1,0,[event],1,False)
             for scope in (foreign,wrong_device,None):
                 with self.assertRaises(ValueError):self.q.acknowledge_bootstrap(scope,1,1)
-            with self.assertRaises(ValueError):self.q.next_batch(1)
+            with self.assertRaises(ValueError):self.issue(self.q,1)
             self.q.acknowledge_bootstrap(SCOPE,1,1)
             before=self.path.read_bytes()
             for scope in (foreign,wrong_device,None):
-                with self.assertRaises(ValueError):self.q.acknowledge(scope,1,[("one",1,1)])
-                with self.assertRaises(ValueError):self.q.mark_conflict(scope,1,"one","r",1,1)
+                with self.assertRaises(ValueError):self.ack(self.q,scope,1,[("one",1,1)])
+                with self.assertRaises(ValueError):self.conflict(self.q,scope,1,"one","r",1,1)
                 with self.assertRaises(ValueError):self.q.apply_delta(scope,1,1,[self.event(2,2)],2,False)
             self.assertEqual(self.path.read_bytes(),before)
-            self.assertEqual(self.q.next_batch(1),[m()])
+            self.assertEqual(self.issue(self.q,1),[m()])
             self.assertEqual(self.q.replica_snapshot(1),(1,[("r",1,b"\x01",0)]))
-            self.q.acknowledge(SCOPE,1,[("one",1,1)])
+            self.ack(self.q,SCOPE,1,[("one",1,1)])
             self.q.apply_delta(SCOPE,1,1,[self.event(2,2)],2,False)
-            self.assertEqual(self.q.next_batch(1),[])
+            self.assertEqual(self.issue(self.q,1),[])
             self.assertEqual(self.q.replica_snapshot(1),(2,[("r",2,b"\x01",0)]))
             self.assertEqual(other.statuses(),[("one",1,"acked")])
         finally:
@@ -98,51 +107,54 @@ class QueueTests(unittest.TestCase):
 
     def test_inbound_source_scope_cannot_be_omitted_or_changed_in_store(self):
         self.q.enqueue(1,m());self.ready()
-        with self.assertRaises(TypeError):self.q.acknowledge(1,[("one",1,1)])
+        with self.assertRaises(TypeError):self.ack(self.q,1,[("one",1,1)])
         with self.q.tx():
             self.q.db.execute("UPDATE meta SET scope=?", (json.dumps(["foreign",*SCOPE[1:]]),))
-        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
+        with self.assertRaises(ValueError):self.ack(self.q,SCOPE,1,[("one",1,1)])
         self.assertEqual(self.q.statuses(),[("one",1,"pending")])
 
     def test_recovery_quarantine_persists(self):
         self.q.enqueue(1,m());self.ready();self.reopen(2)
         self.assertEqual(self.q.statuses(),[("one",1,"quarantined")])
-        with self.assertRaises(ValueError):self.q.next_batch(2)
+        with self.assertRaises(ValueError):self.issue(self.q,2)
         with self.assertRaises(ValueError):self.q.enqueue(1,m("old"))
         self.ready(2)
-        self.assertEqual(self.q.next_batch(2),[])
+        self.assertEqual(self.issue(self.q,2),[])
         self.reopen(2)
         with self.assertRaises(ValueError):Queue(self.path,SCOPE,1)
     def test_ack_and_replay(self):
         self.q.enqueue(1,m());self.ready()
-        self.q.next_batch(1)
+        self.issue(self.q,1)
         ack=[("one",1,1)]
-        self.q.acknowledge(SCOPE,1,ack);self.reopen()
-        self.q.acknowledge(SCOPE,1,ack)
-        self.assertEqual(self.q.next_batch(1),[])
-        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",2,1)])
+        token=self.attempts[self.q]
+        self.ack(self.q,SCOPE,1,ack)
+        self.ack(self.q,SCOPE,1,ack)
+        self.reopen()
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,ack,attempt=token)
+        self.assertEqual(self.issue(self.q,1),[])
+        with self.assertRaises(ValueError):self.ack(self.q,SCOPE,1,[("one",2,1)])
     def test_atomic_invalid_ack(self):
         self.q.enqueue(1,m());self.q.enqueue(1,m("two",1));self.ready()
-        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1),("wrong",2,2)])
-        self.assertEqual(self.q.next_batch(1),[m(),m("two",1)])
-        self.q.acknowledge(SCOPE,1,[("one",1,1),("two",2,2)])
-        self.assertEqual(self.q.next_batch(1),[])
+        with self.assertRaises(ValueError):self.ack(self.q,SCOPE,1,[("one",1,1),("wrong",2,2)])
+        self.assertEqual(self.issue(self.q,1),[m(),m("two",1)])
+        self.ack(self.q,SCOPE,1,[("one",1,1),("two",2,2)])
+        self.assertEqual(self.issue(self.q,1),[])
     def test_conflict_blocks_and_explicit_review(self):
         self.q.enqueue(1,m());self.q.enqueue(1,m("two",1));self.ready()
-        self.q.next_batch(1)
-        self.q.mark_conflict(SCOPE,1,"one","r",1,1);self.reopen()
-        self.assertEqual(self.q.next_batch(1),[])
+        self.issue(self.q,1)
+        self.conflict(self.q,SCOPE,1,"one","r",1,1);self.reopen()
+        self.assertEqual(self.issue(self.q,1),[])
         with self.assertRaises(ValueError):self.q.resolve(1,"one",m("one",3))
         with self.assertRaises(ValueError):self.q.resolve(1,"one",m("new",3,record="other"))
         self.q.resolve(1,"one",m("new",3))
         self.assertEqual(self.q.statuses(),[("one",1,"superseded"),("two",1,"quarantined"),("new",1,"pending")])
-        self.assertEqual(self.q.next_batch(1),[m("new",3)])
+        self.assertEqual(self.issue(self.q,1),[m("new",3)])
     def test_recovery_rebase_requires_new_id(self):
         self.q.enqueue(1,m());self.q.advance(2)
         with self.assertRaises(ValueError):self.q.resolve(2,"one",m("new",3))
         self.ready(2)
         self.q.resolve(2,"one",m("new",3));self.reopen(2)
-        self.assertEqual(self.q.next_batch(2),[m("new",3)])
+        self.assertEqual(self.issue(self.q,2),[m("new",3)])
     def test_capacity_and_validation(self):
         with self.assertRaises(ValueError):self.q.enqueue(1,m(payload="A1"))
         with self.assertRaises(ValueError):self.q.enqueue(1,m(base=True))
@@ -160,27 +172,27 @@ os._exit(17)
         p=subprocess.run([sys.executable,"-c",code,str(self.path)],check=False)
         self.assertEqual(p.returncode,17)
         self.reopen()
-        self.assertEqual(self.q.next_batch(1),[m()])
+        self.assertEqual(self.issue(self.q,1),[m()])
     def test_second_connection_epoch_observed(self):
         self.q.enqueue(1,m());self.ready()
         other=Queue(self.path,SCOPE,2);other.close()
-        with self.assertRaises(ValueError):self.q.next_batch(1)
+        with self.assertRaises(ValueError):self.issue(self.q,1)
         self.assertEqual(self.q.statuses(),[("one",1,"quarantined")])
 
     def test_receipt_revision_and_cursor_validation(self):
         self.q.enqueue(1,m());self.q.enqueue(1,m("two",1));self.ready()
-        self.q.next_batch(1,1)
-        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,2)])
-        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1),("two",1,2)])
-        self.q.acknowledge(SCOPE,1,[("one",1,1)])
-        self.q.next_batch(1)
-        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("two",1,2)])
-        self.assertEqual(self.q.next_batch(1),[m("two",1)])
+        self.issue(self.q,1,1)
+        with self.assertRaises(ValueError):self.ack(self.q,SCOPE,1,[("one",1,2)])
+        with self.assertRaises(ValueError):self.ack(self.q,SCOPE,1,[("one",1,1),("two",1,2)])
+        self.ack(self.q,SCOPE,1,[("one",1,1)])
+        self.issue(self.q,1)
+        with self.assertRaises(ValueError):self.ack(self.q,SCOPE,1,[("two",1,2)])
+        self.assertEqual(self.issue(self.q,1),[m("two",1)])
     def test_stale_ack_and_invalid_epoch(self):
         self.q.enqueue(1,m());self.ready()
-        with self.assertRaises(ValueError):self.q.next_batch(True)
+        with self.assertRaises(ValueError):self.issue(self.q,True)
         self.q.advance(2);self.ready(2)
-        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
+        with self.assertRaises(ValueError):self.ack(self.q,SCOPE,1,[("one",1,1)])
         self.assertEqual(self.q.statuses(),[("one",1,"quarantined")])
 
     def event(self,cursor,revision,record="r",payload="01",op="put"):
@@ -193,13 +205,13 @@ os._exit(17)
         self.reopen()
         with self.assertRaises(ValueError):self.q.replica_snapshot(1)
         with self.assertRaises(ValueError):self.q.acknowledge_bootstrap(SCOPE,1,1)
-        with self.assertRaises(ValueError):self.q.next_batch(1)
+        with self.assertRaises(ValueError):self.issue(self.q,1)
         self.q.apply_page(SCOPE,1,1,[self.event(2,2,payload=None,op="delete")],2,False)
         self.reopen()
         self.assertEqual(self.q.replica_snapshot(1),(2,[("r",2,None,1)]))
-        with self.assertRaises(ValueError):self.q.next_batch(1)
+        with self.assertRaises(ValueError):self.issue(self.q,1)
         self.q.acknowledge_bootstrap(SCOPE,1,2)
-        self.assertEqual(self.q.next_batch(1),[m()])
+        self.assertEqual(self.issue(self.q,1),[m()])
 
     def test_invalid_page_atomic_rollback(self):
         self.q.begin_bootstrap(1)
@@ -228,10 +240,10 @@ os._exit(17)
                 self.q.db.execute("DROP TABLE "+table)
             self.q.db.execute("UPDATE meta SET version=1,ready=1")
         self.reopen()
-        with self.assertRaises(ValueError):self.q.next_batch(1)
+        with self.assertRaises(ValueError):self.issue(self.q,1)
         self.assertEqual(self.q.statuses(),[("one",1,"pending")])
         self.ready()
-        self.assertEqual(self.q.next_batch(1),[m()])
+        self.assertEqual(self.issue(self.q,1),[m()])
 
     def test_restart_bootstrap_discards_only_partial_stage(self):
         self.q.enqueue(1,m())
@@ -244,7 +256,7 @@ os._exit(17)
         self.assertEqual(self.q.replica_snapshot(1),(1,[("fresh",1,b"\xff",0)]))
         with self.assertRaises(ValueError):self.q.acknowledge_bootstrap(SCOPE,1,0)
         self.q.acknowledge_bootstrap(SCOPE,1,1)
-        self.assertEqual(self.q.next_batch(1),[m()])
+        self.assertEqual(self.issue(self.q,1),[m()])
 
     def test_incremental_page_commit_and_reopen(self):
         self.ready()
@@ -255,7 +267,7 @@ os._exit(17)
         self.q.apply_delta(SCOPE,1,1,[self.event(2,2,payload=None,op="delete")],2,False)
         self.reopen()
         self.assertEqual(self.q.replica_snapshot(1),(2,[("r",2,None,1)]))
-        self.assertEqual(self.q.next_batch(1),[m("pending")])
+        self.assertEqual(self.issue(self.q,1),[m("pending")])
 
     def test_incremental_malformed_page_rolls_back_checkpoint(self):
         self.ready()
@@ -284,43 +296,43 @@ os._exit(17)
         self.ready()
         self.q.enqueue(1,m())
         self.q.enqueue(1,m("two",1))
-        first=self.q.next_batch(1)
+        first=self.issue(self.q,1)
         self.q.enqueue(1,m("three",2))
         self.reopen()
-        self.assertEqual(self.q.next_batch(1),first)
-        with self.assertRaises(ValueError):self.q.next_batch(1,1)
-        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
-        self.assertEqual(self.q.next_batch(1),first)
-        self.q.acknowledge(SCOPE,1,[("one",1,1),("two",2,2)])
-        self.assertEqual(self.q.next_batch(1),[m("three",2)])
+        self.assertEqual(self.issue(self.q,1),first)
+        with self.assertRaises(ValueError):self.issue(self.q,1,1)
+        with self.assertRaises(ValueError):self.ack(self.q,SCOPE,1,[("one",1,1)])
+        self.assertEqual(self.issue(self.q,1),first)
+        self.ack(self.q,SCOPE,1,[("one",1,1),("two",2,2)])
+        self.assertEqual(self.issue(self.q,1),[m("three",2)])
 
     def test_unissued_receipt_and_conflict_rejected(self):
         self.ready();self.q.enqueue(1,m())
-        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
-        with self.assertRaises(ValueError):self.q.mark_conflict(SCOPE,1,"one","r",1,1)
+        with self.assertRaises(ValueError):self.ack(self.q,SCOPE,1,[("one",1,1)])
+        with self.assertRaises(ValueError):self.conflict(self.q,SCOPE,1,"one","r",1,1)
         self.assertEqual(self.q.statuses(),[("one",1,"pending")])
-        self.assertEqual(self.q.next_batch(1),[m()])
-        self.q.acknowledge(SCOPE,1,[("one",1,1)])
+        self.assertEqual(self.issue(self.q,1),[m()])
+        self.ack(self.q,SCOPE,1,[("one",1,1)])
 
     def test_dispatch_shared_by_connections_and_cleared_on_epoch(self):
         self.ready();self.q.enqueue(1,m())
-        self.q.next_batch(1)
+        self.issue(self.q,1)
         other=Queue(self.path,SCOPE,1)
         try:
             other.enqueue(1,m("two",1))
             with self.assertRaises(PermissionError):other.claim_dispatch()
-            with self.assertRaises(PermissionError):other.next_batch(1)
+            with self.assertRaises(PermissionError):self.issue(other,1)
             self.q.release_dispatch()
             other.claim_dispatch()
-            self.assertEqual(other.next_batch(1),[m()])
+            self.assertEqual(self.issue(other,1),[m()])
             other.advance(2)
             other.release_dispatch()
             self.q.claim_dispatch()
-            with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
+            with self.assertRaises(ValueError):self.ack(self.q,SCOPE,1,[("one",1,1)])
         finally:
             other.close()
         self.reopen(2);self.ready(2)
-        self.assertEqual(self.q.next_batch(2),[])
+        self.assertEqual(self.issue(self.q,2),[])
         self.assertEqual(self.q.statuses(),[("one",1,"quarantined"),("two",1,"quarantined")])
 
     def test_v2_dispatch_migration_preserves_pending_ids(self):
@@ -329,76 +341,76 @@ os._exit(17)
             self.q.db.execute("DROP TABLE dispatch")
             self.q.db.execute("UPDATE meta SET version=2")
         self.reopen()
-        with self.assertRaises(ValueError):self.q.next_batch(1)
+        with self.assertRaises(ValueError):self.issue(self.q,1)
         self.ready()
-        self.assertEqual(self.q.next_batch(1),[m()])
-        self.q.acknowledge(SCOPE,1,[("one",1,1)])
+        self.assertEqual(self.issue(self.q,1),[m()])
+        self.ack(self.q,SCOPE,1,[("one",1,1)])
 
     def test_same_epoch_rebootstrap_preserves_dispatch(self):
         self.ready();self.q.enqueue(1,m())
-        self.q.next_batch(1)
+        self.issue(self.q,1)
         self.q.enqueue(1,m("two",1))
         self.ready()
-        self.assertEqual(self.q.next_batch(1),[m()])
-        self.q.acknowledge(SCOPE,1,[("one",1,1)])
-        self.assertEqual(self.q.next_batch(1),[m("two",1)])
+        self.assertEqual(self.issue(self.q,1),[m()])
+        self.ack(self.q,SCOPE,1,[("one",1,1)])
+        self.assertEqual(self.issue(self.q,1),[m("two",1)])
 
     def test_later_conflict_preserves_detail_and_quarantines_dependencies(self):
         self.ready()
         self.q.enqueue(1,m("first"))
         self.q.enqueue(1,m("failed"))
-        self.q.next_batch(1)
+        self.issue(self.q,1)
         self.q.enqueue(1,m("later",2))
-        self.q.mark_conflict(SCOPE,1,"failed","r",1,0)
+        self.conflict(self.q,SCOPE,1,"failed","r",1,0)
         self.reopen()
         self.assertEqual(self.q.conflict_details(1),[("failed","r",1,0)])
         self.assertEqual(self.q.statuses(),[("first",1,"quarantined"),("failed",1,"conflict"),("later",1,"quarantined")])
         self.q.enqueue(1,m("new"))
-        self.assertEqual(self.q.next_batch(1),[])
+        self.assertEqual(self.issue(self.q,1),[])
         with self.assertRaises(ValueError):self.q.resolve(1,"first",m("premature"))
         self.q.resolve(1,"failed",m("reviewed"))
-        self.assertEqual(self.q.next_batch(1),[m("reviewed")])
+        self.assertEqual(self.issue(self.q,1),[m("reviewed")])
         self.assertEqual(self.q.conflict_details(1),[("failed","r",1,0)])
 
     def test_invalid_conflict_diagnostics_leave_dispatch_unchanged(self):
         self.ready();self.q.enqueue(1,m("first"));self.q.enqueue(1,m("second"))
-        batch=self.q.next_batch(1)
+        batch=self.issue(self.q,1)
         for args in (("missing","r",1,0),("second","other",1,0),("second","r",0,0),("second","r",1,2),("second","r",2,0),("first","r",1,0)):
             with self.subTest(args=args):
-                with self.assertRaises(ValueError):self.q.mark_conflict(SCOPE,1,*args)
-                self.assertEqual(self.q.next_batch(1),batch)
+                with self.assertRaises(ValueError):self.conflict(self.q,SCOPE,1,*args)
+                self.assertEqual(self.issue(self.q,1),batch)
                 self.assertEqual(self.q.conflict_details(1),[])
-        self.q.mark_conflict(SCOPE,1,"second","r",1,0)
-        self.assertEqual(self.q.next_batch(1),[])
+        self.conflict(self.q,SCOPE,1,"second","r",1,0)
+        self.assertEqual(self.issue(self.q,1),[])
 
     def test_v3_migration_preserves_outstanding_dispatch(self):
-        self.ready();self.q.enqueue(1,m("first"));self.q.next_batch(1)
+        self.ready();self.q.enqueue(1,m("first"));self.issue(self.q,1)
         self.q.enqueue(1,m("later",1))
         with self.q.tx():
             self.q.db.execute("DROP TABLE conflict_detail")
             self.q.db.execute("UPDATE meta SET version=3")
         self.reopen()
-        self.assertEqual(self.q.next_batch(1),[m("first")])
+        self.assertEqual(self.issue(self.q,1),[m("first")])
         self.assertEqual(self.q.conflict_details(1),[])
-        self.q.acknowledge(SCOPE,1,[("first",1,1)])
-        self.assertEqual(self.q.next_batch(1),[m("later",1)])
+        self.ack(self.q,SCOPE,1,[("first",1,1)])
+        self.assertEqual(self.issue(self.q,1),[m("later",1)])
 
     def test_dispatch_owner_excludes_other_connection_until_release(self):
         self.ready();self.q.enqueue(1,m())
-        batch=self.q.next_batch(1)
+        batch=self.issue(self.q,1)
         other=Queue(self.path,SCOPE,1)
         try:
-            for attempt in (other.claim_dispatch,lambda:other.next_batch(1),
-                            lambda:other.acknowledge(SCOPE,1,[("one",1,1)]),
-                            lambda:other.mark_conflict(SCOPE,1,"one","r",1,1),
+            for attempt in (other.claim_dispatch,lambda:self.issue(other,1),
+                            lambda:self.ack(other,SCOPE,1,[("one",1,1)]),
+                            lambda:self.conflict(other,SCOPE,1,"one","r",1,1),
                             lambda:other.resolve(1,"one",m("replacement"))):
                 with self.assertRaises(PermissionError):attempt()
             self.q.release_dispatch()
             other.claim_dispatch()
-            with self.assertRaises(PermissionError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
-            self.assertEqual(other.next_batch(1),batch)
-            other.acknowledge(SCOPE,1,[("one",1,1)])
-            self.assertEqual(other.next_batch(1),[])
+            with self.assertRaises(PermissionError):self.ack(self.q,SCOPE,1,[("one",1,1)])
+            self.assertEqual(self.issue(other,1),batch)
+            self.ack(other,SCOPE,1,[("one",1,1)])
+            self.assertEqual(self.issue(other,1),[])
         finally:
             other.close()
         self.q.claim_dispatch()
@@ -411,7 +423,7 @@ sys.path.insert(0,sys.argv[2])
 from queue_store import Queue
 q=Queue(sys.argv[1],("fixture-instance","account","device","browser","default","settings"),1)
 q.claim_dispatch()
-assert q.next_batch(1)[0]["id"]=="one"
+assert q.issue_attempt(1)[1][0]["id"]=="one"
 os._exit(17)
 """
         # A distinct process acquires and freezes the original batch, then
@@ -420,9 +432,9 @@ os._exit(17)
         self.assertEqual(p.returncode,17)
         self.q.enqueue(1,m("two",1))
         self.q.claim_dispatch()
-        self.assertEqual(self.q.next_batch(1),[m()])
-        self.q.acknowledge(SCOPE,1,[("one",1,1)])
-        self.assertEqual(self.q.next_batch(1),[m("two",1)])
+        self.assertEqual(self.issue(self.q,1),[m()])
+        self.ack(self.q,SCOPE,1,[("one",1,1)])
+        self.assertEqual(self.issue(self.q,1),[m("two",1)])
 
     def test_dispatch_lock_denies_separate_process_while_held(self):
         code="""import sys
@@ -459,5 +471,51 @@ sys.exit(0)
                 lock.unlink()
         self.q.claim_dispatch()
         self.assertEqual(lock.stat().st_mode&0o777,0o600)
+
+    def test_delayed_ack_and_conflict_after_retry_rejected(self):
+        self.ready();self.q.enqueue(1,m())
+        old,batch=self.q.issue_attempt(1)
+        new,retry=self.q.issue_attempt(1)
+        self.assertNotEqual(old,new);self.assertEqual(batch,retry)
+        for token in (old,None,"x"*64):
+            with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=token)
+            with self.assertRaises(ValueError):self.q.mark_conflict(SCOPE,1,"one","r",1,1,attempt=token)
+        self.assertEqual(self.q.statuses(),[("one",1,"pending")])
+        self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=new)
+        self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=new)
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=old)
+
+    def test_replacement_owner_cannot_accept_previous_attempt(self):
+        self.ready();self.q.enqueue(1,m())
+        old,batch=self.q.issue_attempt(1)
+        self.q.release_dispatch();self.q.claim_dispatch()
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=old)
+        new,retry=self.q.issue_attempt(1)
+        self.assertNotEqual(old,new);self.assertEqual(batch,retry)
+        with self.assertRaises(ValueError):self.q.mark_conflict(SCOPE,1,"one","r",1,1,attempt=old)
+        self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=new)
+
+    def test_bootstrap_invalidates_attempt_but_preserves_batch(self):
+        self.ready();self.q.enqueue(1,m())
+        old,batch=self.q.issue_attempt(1)
+        self.ready()
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=old)
+        new,retry=self.q.issue_attempt(1)
+        self.assertNotEqual(old,new);self.assertEqual(batch,retry)
+        self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=new)
+
+    def test_v4_migration_retains_batch_without_prior_attempt_authority(self):
+        self.ready();self.q.enqueue(1,m())
+        old,batch=self.q.issue_attempt(1)
+        self.q.enqueue(1,m("later",1))
+        with self.q.tx():
+            self.q.db.execute("DROP TABLE dispatch_attempt")
+            self.q.db.execute("UPDATE meta SET version=4")
+        self.reopen()
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=old)
+        new,retry=self.q.issue_attempt(1)
+        self.assertEqual(batch,retry)
+        self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=new)
+        self.assertEqual(self.q.issue_attempt(1)[1],[m("later",1)])
 
 if __name__=="__main__":unittest.main()
