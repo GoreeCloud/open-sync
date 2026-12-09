@@ -67,6 +67,7 @@ pub struct Cursor {
     collection: Collection,
     epoch: u64,
     position: u64,
+    generation: u64,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -109,8 +110,14 @@ impl QueuedBatch {
 type BootstrapKey = (String, String, Collection);
 #[derive(Clone, Copy)]
 enum Bootstrap {
-    Reading { position: u64, complete: bool },
-    Ready,
+    Reading {
+        position: u64,
+        complete: bool,
+        generation: u64,
+    },
+    Ready {
+        generation: u64,
+    },
 }
 
 /// Starts closed, even if the provided storage was restored from an open backup.
@@ -121,6 +128,7 @@ pub struct Gateway<B: StorageBackend> {
     active: bool,
     grants: BTreeMap<(String, String), Principal>,
     bootstrap: BTreeMap<BootstrapKey, Bootstrap>,
+    generation: u64,
 }
 
 impl<B: StorageBackend> Gateway<B> {
@@ -131,6 +139,7 @@ impl<B: StorageBackend> Gateway<B> {
             active: false,
             grants: BTreeMap::new(),
             bootstrap: BTreeMap::new(),
+            generation: 0,
         }
     }
 
@@ -252,8 +261,14 @@ impl<B: StorageBackend> Gateway<B> {
             Some(Bootstrap::Reading {
                 position,
                 complete: true,
-            }) if *position == cursor.position => {
-                self.bootstrap.insert(key, Bootstrap::Ready);
+                generation,
+            }) if *position == cursor.position && *generation == cursor.generation => {
+                self.bootstrap.insert(
+                    key,
+                    Bootstrap::Ready {
+                        generation: cursor.generation,
+                    },
+                );
                 Ok(())
             }
             _ => Err(GatewayError::BootstrapRequired),
@@ -273,7 +288,10 @@ impl<B: StorageBackend> Gateway<B> {
         if batch.account != s.account || batch.device != s.device || &batch.collection != c {
             return Err(GatewayError::Denied);
         }
-        if !matches!(self.bootstrap.get(&Self::key(s, c)), Some(Bootstrap::Ready)) {
+        if !matches!(
+            self.bootstrap.get(&Self::key(s, c)),
+            Some(Bootstrap::Ready { .. })
+        ) {
             return Err(GatewayError::BootstrapRequired);
         }
         self.backend
@@ -305,14 +323,27 @@ impl<B: StorageBackend> Gateway<B> {
         let key = Self::key(s, c);
         // While bootstrapping, only the exact sequential continuation may advance.
         // A new zero-origin pull restarts an incomplete bootstrap.
-        let ready = matches!(self.bootstrap.get(&key), Some(Bootstrap::Ready));
-        if !ready
-            && cursor.is_some()
-            && !matches!(self.bootstrap.get(&key),
-            Some(Bootstrap::Reading{position, ..}) if *position == after)
-        {
-            return Err(GatewayError::InvalidCursor);
-        }
+        let current = self.bootstrap.get(&key).copied();
+        let ready = matches!(current, Some(Bootstrap::Ready { .. }));
+        let generation = match (current, cursor) {
+            (Some(Bootstrap::Ready { generation }), None) => generation,
+            (Some(Bootstrap::Ready { generation }), Some(cur)) if generation == cur.generation => {
+                generation
+            }
+            (
+                Some(Bootstrap::Reading {
+                    position,
+                    generation,
+                    ..
+                }),
+                Some(cur),
+            ) if position == after && generation == cur.generation => generation,
+            (_, None) => self
+                .generation
+                .checked_add(1)
+                .ok_or(GatewayError::InvalidCursor)?,
+            _ => return Err(GatewayError::InvalidCursor),
+        };
         let page = self
             .backend
             .pull(&p, c, after, limit)
@@ -333,11 +364,13 @@ impl<B: StorageBackend> Gateway<B> {
             return Err(GatewayError::InvalidCursor);
         }
         if !ready {
+            self.generation = self.generation.max(generation);
             self.bootstrap.insert(
                 key,
                 Bootstrap::Reading {
                     position: page.next_cursor,
                     complete: !page.has_more,
+                    generation,
                 },
             );
         }
@@ -347,6 +380,7 @@ impl<B: StorageBackend> Gateway<B> {
             collection: c.clone(),
             epoch: self.floor,
             position: page.next_cursor,
+            generation,
         };
         Ok(ScopedPage { page, next })
     }
@@ -625,6 +659,32 @@ mod tests {
         );
         g.revoke("a", "d").unwrap();
         assert!(g.bootstrap.is_empty());
+    }
+
+    #[test]
+    fn restarted_bootstrap_refuses_same_position_old_cursor() {
+        let c = c("browser");
+        let mut g = Gateway::new(Engine::default(), 0);
+        g.reconcile(1, vec![p("a", "d", vec![c.clone()])]).unwrap();
+        let s = g.synthetic_session("a", "d").unwrap();
+        let old = g.pull(&s, &c, None, 1).unwrap();
+        g.begin_bootstrap(&s, &c).unwrap();
+        let fresh = g.pull(&s, &c, None, 1).unwrap();
+        assert_eq!(old.next.position, fresh.next.position);
+        assert_eq!(
+            g.acknowledge_bootstrap(&s, &c, &old.next),
+            Err(GatewayError::BootstrapRequired)
+        );
+        assert_eq!(
+            g.pull(&s, &c, Some(&old.next), 1),
+            Err(GatewayError::InvalidCursor)
+        );
+        g.acknowledge_bootstrap(&s, &c, &fresh.next).unwrap();
+        assert_eq!(
+            g.pull(&s, &c, Some(&old.next), 1),
+            Err(GatewayError::InvalidCursor)
+        );
+        assert!(g.pull(&s, &c, Some(&fresh.next), 1).is_ok());
     }
 
     #[test]

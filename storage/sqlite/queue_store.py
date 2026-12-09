@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 
 MAX_ITEMS = 256
 MAX_PAYLOAD = 65536
@@ -32,6 +33,40 @@ def mutation(value):
         raise ValueError("invalid operation")
     return json.dumps(value, sort_keys=True, separators=(",",":"))
 
+def private_parent(path):
+    """Validate absolute ancestor chain without following symlinks.
+
+    Root-owned sticky ancestors such as /tmp are allowed: their entries cannot
+    be renamed by unrelated unprivileged users. All other ancestors must be
+    owner/root controlled and not group/world writable. The final parent must
+    be private and owned by this user. Same-UID/root concurrent mutation and
+    hostile filesystems remain outside the reference threat model.
+    """
+    if ".." in path.parts:
+        raise PermissionError("parent traversal refused")
+    if not path.is_absolute():
+        path=Path.cwd()/path
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+    fd=os.open("/",flags)
+    try:
+        for part in path.parent.parts[1:]:
+            child=os.open(part,flags,dir_fd=fd)
+            os.close(fd)
+            fd=child
+            info=os.fstat(fd)
+            if info.st_uid not in (0,os.getuid()):
+                raise PermissionError("untrusted queue ancestor")
+            if info.st_mode & 0o022 and not (info.st_uid==0 and info.st_mode & stat.S_ISVTX):
+                raise PermissionError("writable queue ancestor")
+        directory=os.fstat(fd)
+        if directory.st_uid != os.getuid() or directory.st_mode & 0o077:
+            raise PermissionError("private queue directory required")
+        return path
+    except OSError as exc:
+        raise PermissionError("untrusted queue ancestor") from exc
+    finally:
+        os.close(fd)
+
 class Queue:
     """One account/device/app/profile/collection per private database.
     Caller must use a trusted owner-only directory and current authenticated epoch.
@@ -41,15 +76,30 @@ class Queue:
         if not isinstance(scope,(tuple,list)) or len(scope)!=5 or not all(ident(x) for x in scope) or not integer(epoch,1):
             raise ValueError("invalid scope or epoch")
         path=Path(path)
-        parent=path.parent
-        if parent.is_symlink() or parent.stat().st_uid != os.getuid() or parent.stat().st_mode & 0o077:
-            raise PermissionError("private queue directory required")
+        # A database name must not collide with SQLite's own sidecar namespace.
+        if not path.name or path.name.endswith(("-journal", "-wal", "-shm")):
+            raise ValueError("invalid queue filename")
+        path=private_parent(path)
+        # SQLite reopens files by path. This validates the ancestor chain but
+        # does not defend against concurrent path swaps by the same owner/root.
+        def check_existing(candidate):
+            try:
+                info=candidate.lstat()
+            except FileNotFoundError:
+                return
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1):
+                raise PermissionError("private unaliased queue file required")
+        # A stale rollback journal may be legitimate recovery evidence.
+        # Do not delete it; refuse unsafe aliases before SQLite opens them.
+        for suffix in ("-journal","-wal","-shm"):
+            check_existing(Path(str(path)+suffix))
         try:
             fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
             os.close(fd)
         except FileExistsError:
-            if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
-                raise PermissionError("private queue file required")
+            pass
+        check_existing(path)
         self.db=sqlite3.connect(path,timeout=5,isolation_level=None)
         try:
             self.db.execute("PRAGMA trusted_schema=OFF")
