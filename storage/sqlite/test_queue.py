@@ -62,7 +62,7 @@ class QueueTests(unittest.TestCase):
             self.q.begin_bootstrap(1);other.begin_bootstrap(1)
             event=self.event(1,1)
             other.apply_page(foreign,1,0,[event],1,False)
-            other.acknowledge_bootstrap(foreign,1)
+            other.acknowledge_bootstrap(foreign,1,1)
             other.acknowledge(foreign,1,[("one",1,1)])
             before=self.path.read_bytes()
             for scope in (foreign,wrong_device,None,SCOPE[1:],list(SCOPE[:-1])):
