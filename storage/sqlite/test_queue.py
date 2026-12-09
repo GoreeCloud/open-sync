@@ -63,6 +63,7 @@ class QueueTests(unittest.TestCase):
             event=self.event(1,1)
             other.apply_page(foreign,1,0,[event],1,False)
             other.acknowledge_bootstrap(foreign,1,1)
+            other.next_batch(1)
             other.acknowledge(foreign,1,[("one",1,1)])
             before=self.path.read_bytes()
             for scope in (foreign,wrong_device,None,SCOPE[1:],list(SCOPE[:-1])):
@@ -110,6 +111,7 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(ValueError):Queue(self.path,SCOPE,1)
     def test_ack_and_replay(self):
         self.q.enqueue(1,m());self.ready()
+        self.q.next_batch(1)
         ack=[("one",1,1)]
         self.q.acknowledge(SCOPE,1,ack);self.reopen()
         self.q.acknowledge(SCOPE,1,ack)
@@ -123,6 +125,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.q.next_batch(1),[])
     def test_conflict_blocks_and_explicit_review(self):
         self.q.enqueue(1,m());self.q.enqueue(1,m("two",1));self.ready()
+        self.q.next_batch(1)
         self.q.mark_conflict(SCOPE,1,"one");self.reopen()
         self.assertEqual(self.q.next_batch(1),[])
         with self.assertRaises(ValueError):self.q.resolve(1,"one",m("one",3))
@@ -162,9 +165,11 @@ os._exit(17)
 
     def test_receipt_revision_and_cursor_validation(self):
         self.q.enqueue(1,m());self.q.enqueue(1,m("two",1));self.ready()
+        self.q.next_batch(1,1)
         with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,2)])
         with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1),("two",1,2)])
         self.q.acknowledge(SCOPE,1,[("one",1,1)])
+        self.q.next_batch(1)
         with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("two",1,2)])
         self.assertEqual(self.q.next_batch(1),[m("two",1)])
     def test_stale_ack_and_invalid_epoch(self):
@@ -270,5 +275,62 @@ os._exit(17)
             self.q.apply_delta(SCOPE,1,0,[self.event(1,1)],1,False)
         with self.assertRaises(ValueError):
             self.q.apply_delta(SCOPE,2,0,[self.event(1,1)],1,False)
+
+    def test_dispatch_frozen_across_reopen_enqueue_and_smaller_limit(self):
+        self.ready()
+        self.q.enqueue(1,m())
+        self.q.enqueue(1,m("two",1))
+        first=self.q.next_batch(1)
+        self.q.enqueue(1,m("three",2))
+        self.reopen()
+        self.assertEqual(self.q.next_batch(1),first)
+        with self.assertRaises(ValueError):self.q.next_batch(1,1)
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
+        self.assertEqual(self.q.next_batch(1),first)
+        self.q.acknowledge(SCOPE,1,[("one",1,1),("two",2,2)])
+        self.assertEqual(self.q.next_batch(1),[m("three",2)])
+
+    def test_unissued_receipt_and_conflict_rejected(self):
+        self.ready();self.q.enqueue(1,m())
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
+        with self.assertRaises(ValueError):self.q.mark_conflict(SCOPE,1,"one")
+        self.assertEqual(self.q.statuses(),[("one",1,"pending")])
+        self.assertEqual(self.q.next_batch(1),[m()])
+        self.q.acknowledge(SCOPE,1,[("one",1,1)])
+
+    def test_dispatch_shared_by_connections_and_cleared_on_epoch(self):
+        self.ready();self.q.enqueue(1,m())
+        self.q.next_batch(1)
+        other=Queue(self.path,SCOPE,1)
+        try:
+            other.enqueue(1,m("two",1))
+            self.assertEqual(other.next_batch(1),[m()])
+            other.advance(2)
+            with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
+        finally:
+            other.close()
+        self.reopen(2);self.ready(2)
+        self.assertEqual(self.q.next_batch(2),[])
+        self.assertEqual(self.q.statuses(),[("one",1,"quarantined"),("two",1,"quarantined")])
+
+    def test_v2_dispatch_migration_preserves_pending_ids(self):
+        self.ready();self.q.enqueue(1,m())
+        with self.q.tx():
+            self.q.db.execute("DROP TABLE dispatch")
+            self.q.db.execute("UPDATE meta SET version=2")
+        self.reopen()
+        with self.assertRaises(ValueError):self.q.next_batch(1)
+        self.ready()
+        self.assertEqual(self.q.next_batch(1),[m()])
+        self.q.acknowledge(SCOPE,1,[("one",1,1)])
+
+    def test_same_epoch_rebootstrap_preserves_dispatch(self):
+        self.ready();self.q.enqueue(1,m())
+        self.q.next_batch(1)
+        self.q.enqueue(1,m("two",1))
+        self.ready()
+        self.assertEqual(self.q.next_batch(1),[m()])
+        self.q.acknowledge(SCOPE,1,[("one",1,1)])
+        self.assertEqual(self.q.next_batch(1),[m("two",1)])
 
 if __name__=="__main__":unittest.main()
