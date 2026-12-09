@@ -80,6 +80,12 @@ class Integration(unittest.TestCase):
         vals=result.split()[1:]
         self.assertEqual(len(vals),len(mutations))
         return [(v["id"],*map(int,r.split(":"))) for v,r in zip(mutations,vals)]
+    def record_conflict(self,result,epoch=1):
+        parts=result.split()
+        self.assertEqual(parts[:2],["err","Conflict"])
+        self.assertEqual(len(parts),6)
+        _,_,mid,record,staged,committed=parts
+        self.q.mark_conflict(self.scope,epoch,mid,record,int(staged),int(committed))
     def reopen(self,epoch=1):
         self.q.close()
         self.q=Queue(self.path,self.scope,epoch)
@@ -120,7 +126,7 @@ class Integration(unittest.TestCase):
         self.q.enqueue(1,m("dependent",1))
         result=self.send(self.q.next_batch(1))
         self.assertIn("Conflict",result)
-        self.q.mark_conflict(self.scope,1,"local")
+        self.record_conflict(result)
         self.reopen()
         self.assertEqual(self.q.next_batch(1),[])
         self.q.resolve(1,"local",m("reviewed",1))
@@ -132,14 +138,17 @@ class Integration(unittest.TestCase):
         self.bootstrap()
         self.q.enqueue(1,m("put"))
         self.q.enqueue(1,m("bad",0))
-        self.assertIn("Conflict",self.send(self.q.next_batch(1)))
+        result=self.send(self.q.next_batch(1))
+        self.assertIn("Conflict",result)
         self.assertEqual(self.call("bootstrap d2"),"ok 0 0")
         self.assertEqual(len(self.q.next_batch(1)),2)
-        # Treat the whole failed batch as requiring review; no silent prefix ACK.
-        self.q.mark_conflict(self.scope,1,"put")
-        self.q.resolve(1,"put",m("reviewed"))
+        self.record_conflict(result)
+        self.reopen()
+        self.assertEqual(self.q.conflict_details(1),[("bad","r",1,0)])
+        self.assertEqual(self.q.statuses(),[("put",1,"quarantined"),("bad",1,"conflict")])
+        self.q.resolve(1,"bad",m("reviewed"))
         self.q.acknowledge(self.scope,1,self.send(self.q.next_batch(1)))
-        self.q.resolve(1,"bad",m("delete",1,payload=None,op="delete"))
+        self.q.resolve(1,"put",m("delete",1,payload=None,op="delete"))
         ack=self.send(self.q.next_batch(1))
         self.assertEqual(ack,[("delete",2,2)])
         self.q.acknowledge(self.scope,1,ack)
@@ -217,16 +226,11 @@ class Integration(unittest.TestCase):
     def test_conflict_identifies_failed_mutation_and_committed_revision(self):
         self.bootstrap()
         response=self.send([m("first"),m("second")])
-        self.assertIn('mutation_id: "second"',response)
-        self.assertIn('record: "r"',response)
-        self.assertIn('current_revision: 1',response)
-        self.assertIn('committed_revision: 0',response)
+        self.assertEqual(response,"err Conflict second r 1 0")
         self.assertEqual(self.call("delta d1 0"),"ok 0 0")
         self.assertEqual(self.send([m("first")]),[("first",1,1)])
         response=self.send([m("stale")])
-        self.assertIn('mutation_id: "stale"',response)
-        self.assertIn('current_revision: 1',response)
-        self.assertIn('committed_revision: 1',response)
+        self.assertEqual(response,"err Conflict stale r 1 1")
 
     def test_lost_receipt_retry_excludes_newly_queued_work(self):
         self.bootstrap()

@@ -79,7 +79,7 @@ class QueueTests(unittest.TestCase):
             before=self.path.read_bytes()
             for scope in (foreign,wrong_device,None):
                 with self.assertRaises(ValueError):self.q.acknowledge(scope,1,[("one",1,1)])
-                with self.assertRaises(ValueError):self.q.mark_conflict(scope,1,"one")
+                with self.assertRaises(ValueError):self.q.mark_conflict(scope,1,"one","r",1,1)
                 with self.assertRaises(ValueError):self.q.apply_delta(scope,1,1,[self.event(2,2)],2,False)
             self.assertEqual(self.path.read_bytes(),before)
             self.assertEqual(self.q.next_batch(1),[m()])
@@ -126,7 +126,7 @@ class QueueTests(unittest.TestCase):
     def test_conflict_blocks_and_explicit_review(self):
         self.q.enqueue(1,m());self.q.enqueue(1,m("two",1));self.ready()
         self.q.next_batch(1)
-        self.q.mark_conflict(SCOPE,1,"one");self.reopen()
+        self.q.mark_conflict(SCOPE,1,"one","r",1,1);self.reopen()
         self.assertEqual(self.q.next_batch(1),[])
         with self.assertRaises(ValueError):self.q.resolve(1,"one",m("one",3))
         with self.assertRaises(ValueError):self.q.resolve(1,"one",m("new",3,record="other"))
@@ -293,7 +293,7 @@ os._exit(17)
     def test_unissued_receipt_and_conflict_rejected(self):
         self.ready();self.q.enqueue(1,m())
         with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
-        with self.assertRaises(ValueError):self.q.mark_conflict(SCOPE,1,"one")
+        with self.assertRaises(ValueError):self.q.mark_conflict(SCOPE,1,"one","r",1,1)
         self.assertEqual(self.q.statuses(),[("one",1,"pending")])
         self.assertEqual(self.q.next_batch(1),[m()])
         self.q.acknowledge(SCOPE,1,[("one",1,1)])
@@ -332,5 +332,45 @@ os._exit(17)
         self.assertEqual(self.q.next_batch(1),[m()])
         self.q.acknowledge(SCOPE,1,[("one",1,1)])
         self.assertEqual(self.q.next_batch(1),[m("two",1)])
+
+    def test_later_conflict_preserves_detail_and_quarantines_dependencies(self):
+        self.ready()
+        self.q.enqueue(1,m("first"))
+        self.q.enqueue(1,m("failed"))
+        self.q.next_batch(1)
+        self.q.enqueue(1,m("later",2))
+        self.q.mark_conflict(SCOPE,1,"failed","r",1,0)
+        self.reopen()
+        self.assertEqual(self.q.conflict_details(1),[("failed","r",1,0)])
+        self.assertEqual(self.q.statuses(),[("first",1,"quarantined"),("failed",1,"conflict"),("later",1,"quarantined")])
+        self.q.enqueue(1,m("new"))
+        self.assertEqual(self.q.next_batch(1),[])
+        with self.assertRaises(ValueError):self.q.resolve(1,"first",m("premature"))
+        self.q.resolve(1,"failed",m("reviewed"))
+        self.assertEqual(self.q.next_batch(1),[m("reviewed")])
+        self.assertEqual(self.q.conflict_details(1),[("failed","r",1,0)])
+
+    def test_invalid_conflict_diagnostics_leave_dispatch_unchanged(self):
+        self.ready();self.q.enqueue(1,m("first"));self.q.enqueue(1,m("second"))
+        batch=self.q.next_batch(1)
+        for args in (("missing","r",1,0),("second","other",1,0),("second","r",0,0),("second","r",1,2),("second","r",2,0),("first","r",1,0)):
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError):self.q.mark_conflict(SCOPE,1,*args)
+                self.assertEqual(self.q.next_batch(1),batch)
+                self.assertEqual(self.q.conflict_details(1),[])
+        self.q.mark_conflict(SCOPE,1,"second","r",1,0)
+        self.assertEqual(self.q.next_batch(1),[])
+
+    def test_v3_migration_preserves_outstanding_dispatch(self):
+        self.ready();self.q.enqueue(1,m("first"));self.q.next_batch(1)
+        self.q.enqueue(1,m("later",1))
+        with self.q.tx():
+            self.q.db.execute("DROP TABLE conflict_detail")
+            self.q.db.execute("UPDATE meta SET version=3")
+        self.reopen()
+        self.assertEqual(self.q.next_batch(1),[m("first")])
+        self.assertEqual(self.q.conflict_details(1),[])
+        self.q.acknowledge(SCOPE,1,[("first",1,1)])
+        self.assertEqual(self.q.next_batch(1),[m("later",1)])
 
 if __name__=="__main__":unittest.main()

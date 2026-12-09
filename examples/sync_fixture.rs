@@ -206,7 +206,12 @@ impl<B: StorageBackend> Fixture<B> {
                 let receipts = self
                     .gateway
                     .push(&s, &self.collection, &queued)
-                    .map_err(|e| format!("{e:?}"))?;
+                    .map_err(|e| match e {
+                        open_sync_core::gateway::GatewayError::Backend(open_sync_core::Error::Conflict {
+                            mutation_id, record, current_revision, committed_revision
+                        }) => format!("Conflict {mutation_id} {record} {current_revision} {committed_revision}"),
+                        other => format!("{other:?}"),
+                    })?;
                 Ok(format!(
                     "ok {}",
                     receipts
