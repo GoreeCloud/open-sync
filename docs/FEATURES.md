@@ -41,3 +41,5 @@ Full synthetic SQLite-to-PostgreSQL conformance: shared generic client harness r
 Candidate queue hardening validates the directory ancestor chain without following symbolic links, refuses unsafe writable ancestors or traversal, and preserves legitimate private nested directories and journal recovery. The candidate remains synthetic and does not establish same-owner concurrent path-swap protection.
 
 Candidate durable dispatch fencing: exact ordered issuance persists across reopen and new enqueue, full-batch receipt admission, explicit conflict release, epoch quarantine and migration preserving mutation identifiers. Shared memory and PostgreSQL conformance exercises lost-receipt retry with new queued work. No exclusive lease or authenticated delivery proof.
+
+Candidate precise conflict recovery: durable actual-failure diagnostics, conservative dependent-work quarantine, invalid-report rollback, conflict-first review gate and migration preserving outstanding dispatch.
