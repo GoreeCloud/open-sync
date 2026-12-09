@@ -68,12 +68,12 @@ def private_parent(path):
         os.close(fd)
 
 class Queue:
-    """One account/device/app/profile/collection per private database.
+    """One instance/account/device/app/profile/collection per private database.
     Caller must use a trusted owner-only directory and current authenticated epoch.
     No encryption, network transport or proof of local application.
     """
     def __init__(self, path, scope, epoch):
-        if not isinstance(scope,(tuple,list)) or len(scope)!=5 or not all(ident(x) for x in scope) or not integer(epoch,1):
+        if not isinstance(scope,(tuple,list)) or len(scope)!=6 or not all(ident(x) for x in scope) or scope[0] in (".","..") or not integer(epoch,1):
             raise ValueError("invalid scope or epoch")
         path=Path(path)
         # A database name must not collide with SQLite's own sidecar namespace.

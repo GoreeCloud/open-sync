@@ -6,7 +6,7 @@ import unittest
 
 from queue_store import Queue
 
-SCOPE=("account","device","browser","default","settings")
+SCOPE=("fixture-instance","account","device","browser","default","settings")
 
 class QueueAliasTests(unittest.TestCase):
     def setUp(self):

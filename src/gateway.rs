@@ -40,6 +40,7 @@ impl StorageBackend for Engine {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum GatewayError {
+    InvalidInstance,
     Closed,
     AlreadyOpen,
     StaleEpoch,
@@ -55,6 +56,7 @@ pub enum GatewayError {
 /// other modules; they do not provide cryptographic protection.
 #[derive(Clone)]
 pub struct Session {
+    instance: String,
     account: String,
     device: String,
     epoch: u64,
@@ -62,6 +64,7 @@ pub struct Session {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Cursor {
+    instance: String,
     account: String,
     device: String,
     collection: Collection,
@@ -79,6 +82,7 @@ pub struct ScopedPage {
 /// A queued mutation batch retains the epoch and scope from when it was created.
 #[derive(Clone)]
 pub struct QueuedBatch {
+    instance: String,
     epoch: u64,
     account: String,
     device: String,
@@ -98,6 +102,7 @@ impl QueuedBatch {
             return Err(GatewayError::Backend(Error::Invalid));
         }
         Ok(Self {
+            instance: session.instance.clone(),
             epoch: session.epoch,
             account: session.account.clone(),
             device: session.device.clone(),
@@ -124,6 +129,7 @@ enum Bootstrap {
 /// The floor is supplied by an independent authority, not restored storage.
 pub struct Gateway<B: StorageBackend> {
     backend: B,
+    instance: String,
     floor: u64,
     active: bool,
     grants: BTreeMap<(String, String), Principal>,
@@ -132,15 +138,21 @@ pub struct Gateway<B: StorageBackend> {
 }
 
 impl<B: StorageBackend> Gateway<B> {
-    pub fn new(backend: B, minimum_epoch: u64) -> Self {
-        Self {
+    /// The trusted supervisor must supply a stable, independently provisioned
+    /// instance identifier and a backend exclusively bound to that instance.
+    pub fn new(backend: B, instance: &str, minimum_epoch: u64) -> Result<Self, GatewayError> {
+        if !crate::valid_id(instance) || instance == "." || instance == ".." {
+            return Err(GatewayError::InvalidInstance);
+        }
+        Ok(Self {
             backend,
+            instance: instance.into(),
             floor: minimum_epoch,
             active: false,
             grants: BTreeMap::new(),
             bootstrap: BTreeMap::new(),
             generation: 0,
-        }
+        })
     }
 
     /// Close first and discard old grants. Only a strictly newer epoch may reopen.
@@ -193,6 +205,7 @@ impl<B: StorageBackend> Gateway<B> {
             return Err(GatewayError::Denied);
         }
         Ok(Session {
+            instance: self.instance.clone(),
             account: account.into(),
             device: device.into(),
             epoch: self.floor,
@@ -214,6 +227,9 @@ impl<B: StorageBackend> Gateway<B> {
     fn authorize(&self, s: &Session, c: &Collection) -> Result<Principal, GatewayError> {
         if !self.active {
             return Err(GatewayError::Closed);
+        }
+        if s.instance != self.instance {
+            return Err(GatewayError::Denied);
         }
         if s.epoch != self.floor {
             return Err(GatewayError::StaleEpoch);
@@ -250,6 +266,9 @@ impl<B: StorageBackend> Gateway<B> {
         cursor: &Cursor,
     ) -> Result<(), GatewayError> {
         self.authorize(s, c)?;
+        if cursor.instance != self.instance {
+            return Err(GatewayError::InvalidCursor);
+        }
         if cursor.epoch != self.floor {
             return Err(GatewayError::StaleEpoch);
         }
@@ -282,6 +301,9 @@ impl<B: StorageBackend> Gateway<B> {
         batch: &QueuedBatch,
     ) -> Result<Vec<Receipt>, GatewayError> {
         let p = self.authorize(s, c)?;
+        if batch.instance != self.instance {
+            return Err(GatewayError::Denied);
+        }
         if batch.epoch != self.floor {
             return Err(GatewayError::StaleBatch);
         }
@@ -312,6 +334,7 @@ impl<B: StorageBackend> Gateway<B> {
         }
         let after = match cursor {
             None => 0,
+            Some(cur) if cur.instance != self.instance => return Err(GatewayError::InvalidCursor),
             Some(cur) if cur.epoch != self.floor => return Err(GatewayError::StaleEpoch),
             Some(cur)
                 if cur.account != s.account || cur.device != s.device || &cur.collection != c =>
@@ -375,6 +398,7 @@ impl<B: StorageBackend> Gateway<B> {
             );
         }
         let next = Cursor {
+            instance: self.instance.clone(),
             account: s.account.clone(),
             device: s.device.clone(),
             collection: c.clone(),
@@ -417,7 +441,7 @@ mod tests {
         let old = p("a", "old", vec![c.clone()]);
         let mut store = Engine::default();
         store.push(&old, &c, &[m()]).unwrap();
-        let mut g = Gateway::new(store, 9);
+        let mut g = Gateway::new(store, "fixture-instance", 9).unwrap();
         assert!(matches!(
             g.synthetic_session("a", "old"),
             Err(GatewayError::Closed)
@@ -437,7 +461,7 @@ mod tests {
     fn sessions_and_cursors_invalidated_on_recovery() {
         let c = c("browser");
         let principal = p("a", "d", vec![c.clone()]);
-        let mut g = Gateway::new(Engine::default(), 0);
+        let mut g = Gateway::new(Engine::default(), "fixture-instance", 0).unwrap();
         g.reconcile(1, vec![principal.clone()]).unwrap();
         let s = g.synthetic_session("a", "d").unwrap();
         let initial = g.pull(&s, &c, None, 10).unwrap();
@@ -465,7 +489,7 @@ mod tests {
     fn cursor_cannot_cross_account_device_or_collection() {
         let c1 = c("browser");
         let c2 = c("keyboard");
-        let mut g = Gateway::new(Engine::default(), 0);
+        let mut g = Gateway::new(Engine::default(), "fixture-instance", 0).unwrap();
         g.reconcile(
             1,
             vec![
@@ -498,7 +522,7 @@ mod tests {
     fn revocation_denies_existing_session_and_stale_grant_replay() {
         let c = c("browser");
         let principal = p("a", "d", vec![c.clone()]);
-        let mut g = Gateway::new(Engine::default(), 0);
+        let mut g = Gateway::new(Engine::default(), "fixture-instance", 0).unwrap();
         g.reconcile(5, vec![principal.clone()]).unwrap();
         let s = g.synthetic_session("a", "d").unwrap();
         let batch = QueuedBatch::synthetic(&s, &c, vec![m()]).unwrap();
@@ -525,7 +549,7 @@ mod tests {
     fn duplicate_snapshot_leaves_gateway_closed() {
         let c = c("browser");
         let principal = p("a", "d", vec![c]);
-        let mut g = Gateway::new(Engine::default(), 2);
+        let mut g = Gateway::new(Engine::default(), "fixture-instance", 2).unwrap();
         assert_eq!(
             g.reconcile(3, vec![principal.clone(), principal]),
             Err(GatewayError::InvalidGrants)
@@ -561,7 +585,7 @@ mod tests {
     fn authorization_and_validation_precede_backend_and_errors_propagate() {
         let c1 = c("browser");
         let c2 = c("keyboard");
-        let mut g = Gateway::new(Spy::default(), 0);
+        let mut g = Gateway::new(Spy::default(), "fixture-instance", 0).unwrap();
         g.reconcile(1, vec![p("a", "d", vec![c1.clone()])]).unwrap();
         let s = g.synthetic_session("a", "d").unwrap();
         let batch = QueuedBatch::synthetic(&s, &c1, vec![m()]).unwrap();
@@ -598,7 +622,7 @@ mod tests {
         second.id = "two".into();
         second.base_revision = 1;
         engine.push(&principal, &c, &[m(), second]).unwrap();
-        let mut g = Gateway::new(engine, 0);
+        let mut g = Gateway::new(engine, "fixture-instance", 0).unwrap();
         g.reconcile(1, vec![principal]).unwrap();
         let s = g.synthetic_session("a", "d").unwrap();
         let mut fresh = m();
@@ -627,7 +651,7 @@ mod tests {
     fn stale_queue_rejected_even_after_fresh_bootstrap() {
         let c = c("browser");
         let principal = p("a", "d", vec![c.clone()]);
-        let mut g = Gateway::new(Engine::default(), 0);
+        let mut g = Gateway::new(Engine::default(), "fixture-instance", 0).unwrap();
         g.reconcile(1, vec![principal.clone()]).unwrap();
         let old = g.synthetic_session("a", "d").unwrap();
         let queued = QueuedBatch::synthetic(&old, &c, vec![m()]).unwrap();
@@ -646,7 +670,7 @@ mod tests {
         let a = c("browser");
         let b = c("keyboard");
         let principal = p("a", "d", vec![a.clone(), b.clone()]);
-        let mut g = Gateway::new(Engine::default(), 0);
+        let mut g = Gateway::new(Engine::default(), "fixture-instance", 0).unwrap();
         g.reconcile(1, vec![principal]).unwrap();
         let s = g.synthetic_session("a", "d").unwrap();
         let page = g.pull(&s, &a, None, 1).unwrap();
@@ -664,7 +688,7 @@ mod tests {
     #[test]
     fn restarted_bootstrap_refuses_same_position_old_cursor() {
         let c = c("browser");
-        let mut g = Gateway::new(Engine::default(), 0);
+        let mut g = Gateway::new(Engine::default(), "fixture-instance", 0).unwrap();
         g.reconcile(1, vec![p("a", "d", vec![c.clone()])]).unwrap();
         let s = g.synthetic_session("a", "d").unwrap();
         let old = g.pull(&s, &c, None, 1).unwrap();
@@ -696,7 +720,7 @@ mod tests {
         second.id = "two".into();
         second.base_revision = 1;
         store.push(&principal, &c, &[m(), second]).unwrap();
-        let mut g = Gateway::new(store, 0);
+        let mut g = Gateway::new(store, "fixture-instance", 0).unwrap();
         g.reconcile(1, vec![principal]).unwrap();
         let s = g.synthetic_session("a", "d").unwrap();
         let first = g.pull(&s, &c, None, 1).unwrap();
@@ -707,4 +731,48 @@ mod tests {
             Err(GatewayError::InvalidCursor)
         );
     }
+
+    #[test]
+    fn foreign_instance_sessions_cursors_and_batches_are_denied() {
+        let collection = c("browser");
+        let principal = p("account", "device", vec![collection.clone()]);
+        let mut a = Gateway::new(Engine::default(), "fixture-a", 0).unwrap();
+        let mut b = Gateway::new(Engine::default(), "fixture-b", 0).unwrap();
+        a.reconcile(1, vec![principal.clone()]).unwrap();
+        b.reconcile(1, vec![principal]).unwrap();
+        let sa = a.synthetic_session("account", "device").unwrap();
+        let sb = b.synthetic_session("account", "device").unwrap();
+        let pa = a.pull(&sa, &collection, None, 10).unwrap();
+        let pb = b.pull(&sb, &collection, None, 10).unwrap();
+        assert_eq!(
+            b.pull(&sa, &collection, None, 10),
+            Err(GatewayError::Denied)
+        );
+        assert_eq!(
+            b.pull(&sb, &collection, Some(&pa.next), 10),
+            Err(GatewayError::InvalidCursor)
+        );
+        assert_eq!(
+            b.acknowledge_bootstrap(&sb, &collection, &pa.next),
+            Err(GatewayError::InvalidCursor)
+        );
+        a.acknowledge_bootstrap(&sa, &collection, &pa.next)
+            .unwrap();
+        b.acknowledge_bootstrap(&sb, &collection, &pb.next)
+            .unwrap();
+        let batch = QueuedBatch::synthetic(&sa, &collection, vec![m()]).unwrap();
+        assert_eq!(b.push(&sb, &collection, &batch), Err(GatewayError::Denied));
+        assert!(a.push(&sa, &collection, &batch).is_ok());
+        assert!(b
+            .pull(&sb, &collection, Some(&pb.next), 10)
+            .unwrap()
+            .page
+            .events
+            .is_empty());
+        assert!(matches!(
+            Gateway::new(Engine::default(), "", 0),
+            Err(GatewayError::InvalidInstance)
+        ));
+    }
+
 }

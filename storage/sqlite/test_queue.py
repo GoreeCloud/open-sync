@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -6,7 +7,7 @@ import unittest
 from pathlib import Path
 from queue_store import Queue, MAX_ITEMS
 
-SCOPE=("account","device","browser","default","settings")
+SCOPE=("fixture-instance","account","device","browser","default","settings")
 def m(mid="one",base=0,record="r",payload="01"):
     return dict(id=mid,record=record,base=base,schema=1,op="put",payload=payload)
 
@@ -32,6 +33,19 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(self.q.enqueue(1,m()))
         with self.assertRaises(ValueError):self.q.enqueue(1,m(payload="02"))
         self.assertEqual(self.q.next_batch(1),[m()])
+    def test_legacy_unbound_queue_is_not_reinterpreted(self):
+        self.q.db.execute("UPDATE meta SET scope=?", (json.dumps(list(SCOPE[1:])),))
+        self.q.close()
+        before=self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            Queue(self.path,SCOPE,1)
+        self.assertEqual(self.path.read_bytes(),before)
+        # Restore only this synthetic fixture for normal teardown.
+        import sqlite3
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE meta SET scope=?", (json.dumps(list(SCOPE)),))
+        self.q=Queue(self.path,SCOPE,1)
+
     def test_scope_and_permission(self):
         with self.assertRaises(ValueError):Queue(self.path,("other",*SCOPE[1:]),1)
         self.assertEqual(self.path.stat().st_mode & 0o777,0o600)
