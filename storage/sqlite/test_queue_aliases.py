@@ -60,3 +60,52 @@ class QueueAliasTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Queue(candidate,SCOPE,1)
             self.assertFalse(candidate.exists())
+
+    def test_symlinked_ancestor_rejected_without_mutation(self):
+        real=self.root/"real"
+        real.mkdir(mode=0o700)
+        private=real/"private"
+        private.mkdir(mode=0o700)
+        db=private/"queue.sqlite"
+        Queue(db,SCOPE,1).close()
+        before=db.read_bytes()
+        alias=self.root/"ancestor-alias"
+        alias.symlink_to(real,target_is_directory=True)
+        with self.assertRaises(PermissionError):
+            Queue(alias/"private"/"queue.sqlite",SCOPE,2)
+        self.assertEqual(db.read_bytes(),before)
+
+    def test_writable_ancestor_rejected_before_creation(self):
+        outer=self.root/"shared"
+        outer.mkdir(mode=0o700)
+        inner=outer/"private"
+        inner.mkdir(mode=0o700)
+        for mode in (0o770,0o707,0o1777):
+            with self.subTest(mode=mode):
+                outer.chmod(mode)
+                # Sticky directories owned by an ordinary user are not allowed.
+                if os.getuid()==0 and mode==0o1777:
+                    continue
+                with self.assertRaises(PermissionError):
+                    Queue(inner/"queue.sqlite",SCOPE,1)
+                self.assertFalse((inner/"queue.sqlite").exists())
+        outer.chmod(0o700)
+        Queue(inner/"queue.sqlite",SCOPE,1).close()
+
+    def test_parent_traversal_rejected_before_creation(self):
+        nested=self.root/"nested"
+        nested.mkdir(mode=0o700)
+        with self.assertRaises(PermissionError):
+            Queue(nested/".."/"new.sqlite",SCOPE,1)
+        self.assertFalse((self.root/"new.sqlite").exists())
+
+    def test_private_nested_path_reopens_normally(self):
+        nested=self.root/"nested"
+        nested.mkdir(mode=0o700)
+        db=nested/"queue.sqlite"
+        Queue(db,SCOPE,1).close()
+        q=Queue(db,SCOPE,2)
+        try:
+            self.assertEqual(q.statuses(),[])
+        finally:
+            q.close()
