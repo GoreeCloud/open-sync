@@ -756,10 +756,8 @@ mod tests {
             b.acknowledge_bootstrap(&sb, &collection, &pa.next),
             Err(GatewayError::InvalidCursor)
         );
-        a.acknowledge_bootstrap(&sa, &collection, &pa.next)
-            .unwrap();
-        b.acknowledge_bootstrap(&sb, &collection, &pb.next)
-            .unwrap();
+        a.acknowledge_bootstrap(&sa, &collection, &pa.next).unwrap();
+        b.acknowledge_bootstrap(&sb, &collection, &pb.next).unwrap();
         let batch = QueuedBatch::synthetic(&sa, &collection, vec![m()]).unwrap();
         assert_eq!(b.push(&sb, &collection, &batch), Err(GatewayError::Denied));
         assert!(a.push(&sa, &collection, &batch).is_ok());
@@ -774,5 +772,4 @@ mod tests {
             Err(GatewayError::InvalidInstance)
         ));
     }
-
 }
