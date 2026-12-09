@@ -24,8 +24,8 @@ class QueueTests(unittest.TestCase):
         self.q=Queue(self.path,SCOPE,epoch)
     def ready(self,epoch=1):
         self.q.begin_bootstrap(epoch)
-        self.q.apply_page(epoch,0,[],0,False)
-        self.q.acknowledge_bootstrap(epoch,0)
+        self.q.apply_page(SCOPE,epoch,0,[],0,False)
+        self.q.acknowledge_bootstrap(SCOPE,epoch,0)
     def test_reopen_and_retry(self):
         self.q.enqueue(1,m());self.ready()
         self.reopen()
@@ -52,6 +52,53 @@ class QueueTests(unittest.TestCase):
         self.path.chmod(0o644)
         with self.assertRaises(PermissionError):Queue(self.path,SCOPE,1)
         self.path.chmod(0o600)
+    def test_foreign_pages_receipts_and_conflict_cannot_mutate_local_queue(self):
+        foreign=("fixture-other",*SCOPE[1:])
+        wrong_device=(*SCOPE[:2],"other-device",*SCOPE[3:])
+        other=Queue(Path(self.temp.name)/"other.sqlite",foreign,1)
+        try:
+            # Deliberately identical account, device, epoch, record and mutation IDs.
+            self.q.enqueue(1,m());other.enqueue(1,m())
+            self.q.begin_bootstrap(1);other.begin_bootstrap(1)
+            event=self.event(1,1)
+            other.apply_page(foreign,1,0,[event],1,False)
+            other.acknowledge_bootstrap(foreign,1,1)
+            other.acknowledge(foreign,1,[("one",1,1)])
+            before=self.path.read_bytes()
+            for scope in (foreign,wrong_device,None,SCOPE[1:],list(SCOPE[:-1])):
+                with self.assertRaises(ValueError):
+                    self.q.apply_page(scope,1,0,[event],1,False)
+            self.assertEqual(self.path.read_bytes(),before)
+            with self.assertRaises(ValueError):self.q.replica_snapshot(1)
+            self.q.apply_page(SCOPE,1,0,[event],1,False)
+            for scope in (foreign,wrong_device,None):
+                with self.assertRaises(ValueError):self.q.acknowledge_bootstrap(scope,1,1)
+            with self.assertRaises(ValueError):self.q.next_batch(1)
+            self.q.acknowledge_bootstrap(SCOPE,1,1)
+            before=self.path.read_bytes()
+            for scope in (foreign,wrong_device,None):
+                with self.assertRaises(ValueError):self.q.acknowledge(scope,1,[("one",1,1)])
+                with self.assertRaises(ValueError):self.q.mark_conflict(scope,1,"one")
+                with self.assertRaises(ValueError):self.q.apply_delta(scope,1,1,[self.event(2,2)],2,False)
+            self.assertEqual(self.path.read_bytes(),before)
+            self.assertEqual(self.q.next_batch(1),[m()])
+            self.assertEqual(self.q.replica_snapshot(1),(1,[("r",1,b"\x01",0)]))
+            self.q.acknowledge(SCOPE,1,[("one",1,1)])
+            self.q.apply_delta(SCOPE,1,1,[self.event(2,2)],2,False)
+            self.assertEqual(self.q.next_batch(1),[])
+            self.assertEqual(self.q.replica_snapshot(1),(2,[("r",2,b"\x01",0)]))
+            self.assertEqual(other.statuses(),[("one",1,"acked")])
+        finally:
+            other.close()
+
+    def test_inbound_source_scope_cannot_be_omitted_or_changed_in_store(self):
+        self.q.enqueue(1,m());self.ready()
+        with self.assertRaises(TypeError):self.q.acknowledge(1,[("one",1,1)])
+        with self.q.tx():
+            self.q.db.execute("UPDATE meta SET scope=?", (json.dumps(["foreign",*SCOPE[1:]]),))
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
+        self.assertEqual(self.q.statuses(),[("one",1,"pending")])
+
     def test_recovery_quarantine_persists(self):
         self.q.enqueue(1,m());self.ready();self.reopen(2)
         self.assertEqual(self.q.statuses(),[("one",1,"quarantined")])
@@ -64,19 +111,19 @@ class QueueTests(unittest.TestCase):
     def test_ack_and_replay(self):
         self.q.enqueue(1,m());self.ready()
         ack=[("one",1,1)]
-        self.q.acknowledge(1,ack);self.reopen()
-        self.q.acknowledge(1,ack)
+        self.q.acknowledge(SCOPE,1,ack);self.reopen()
+        self.q.acknowledge(SCOPE,1,ack)
         self.assertEqual(self.q.next_batch(1),[])
-        with self.assertRaises(ValueError):self.q.acknowledge(1,[("one",2,1)])
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",2,1)])
     def test_atomic_invalid_ack(self):
         self.q.enqueue(1,m());self.q.enqueue(1,m("two",1));self.ready()
-        with self.assertRaises(ValueError):self.q.acknowledge(1,[("one",1,1),("wrong",2,2)])
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1),("wrong",2,2)])
         self.assertEqual(self.q.next_batch(1),[m(),m("two",1)])
-        self.q.acknowledge(1,[("one",1,1),("two",2,2)])
+        self.q.acknowledge(SCOPE,1,[("one",1,1),("two",2,2)])
         self.assertEqual(self.q.next_batch(1),[])
     def test_conflict_blocks_and_explicit_review(self):
         self.q.enqueue(1,m());self.q.enqueue(1,m("two",1));self.ready()
-        self.q.mark_conflict(1,"one");self.reopen()
+        self.q.mark_conflict(SCOPE,1,"one");self.reopen()
         self.assertEqual(self.q.next_batch(1),[])
         with self.assertRaises(ValueError):self.q.resolve(1,"one",m("one",3))
         with self.assertRaises(ValueError):self.q.resolve(1,"one",m("new",3,record="other"))
@@ -115,16 +162,16 @@ os._exit(17)
 
     def test_receipt_revision_and_cursor_validation(self):
         self.q.enqueue(1,m());self.q.enqueue(1,m("two",1));self.ready()
-        with self.assertRaises(ValueError):self.q.acknowledge(1,[("one",1,2)])
-        with self.assertRaises(ValueError):self.q.acknowledge(1,[("one",1,1),("two",1,2)])
-        self.q.acknowledge(1,[("one",1,1)])
-        with self.assertRaises(ValueError):self.q.acknowledge(1,[("two",1,2)])
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,2)])
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1),("two",1,2)])
+        self.q.acknowledge(SCOPE,1,[("one",1,1)])
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("two",1,2)])
         self.assertEqual(self.q.next_batch(1),[m("two",1)])
     def test_stale_ack_and_invalid_epoch(self):
         self.q.enqueue(1,m());self.ready()
         with self.assertRaises(ValueError):self.q.next_batch(True)
         self.q.advance(2);self.ready(2)
-        with self.assertRaises(ValueError):self.q.acknowledge(1,[("one",1,1)])
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
         self.assertEqual(self.q.statuses(),[("one",1,"quarantined")])
 
     def event(self,cursor,revision,record="r",payload="01",op="put"):
@@ -133,34 +180,34 @@ os._exit(17)
     def test_partial_snapshot_hidden_and_restart(self):
         self.q.enqueue(1,m())
         self.q.begin_bootstrap(1)
-        self.q.apply_page(1,0,[self.event(1,1)],1,True)
+        self.q.apply_page(SCOPE,1,0,[self.event(1,1)],1,True)
         self.reopen()
         with self.assertRaises(ValueError):self.q.replica_snapshot(1)
-        with self.assertRaises(ValueError):self.q.acknowledge_bootstrap(1,1)
+        with self.assertRaises(ValueError):self.q.acknowledge_bootstrap(SCOPE,1,1)
         with self.assertRaises(ValueError):self.q.next_batch(1)
-        self.q.apply_page(1,1,[self.event(2,2,payload=None,op="delete")],2,False)
+        self.q.apply_page(SCOPE,1,1,[self.event(2,2,payload=None,op="delete")],2,False)
         self.reopen()
         self.assertEqual(self.q.replica_snapshot(1),(2,[("r",2,None,1)]))
         with self.assertRaises(ValueError):self.q.next_batch(1)
-        self.q.acknowledge_bootstrap(1,2)
+        self.q.acknowledge_bootstrap(SCOPE,1,2)
         self.assertEqual(self.q.next_batch(1),[m()])
 
     def test_invalid_page_atomic_rollback(self):
         self.q.begin_bootstrap(1)
         with self.assertRaises(ValueError):
-            self.q.apply_page(1,0,[self.event(1,1),self.event(2,3)],2,False)
-        self.q.apply_page(1,0,[self.event(1,1),self.event(2,2,payload="beef")],2,False)
+            self.q.apply_page(SCOPE,1,0,[self.event(1,1),self.event(2,3)],2,False)
+        self.q.apply_page(SCOPE,1,0,[self.event(1,1),self.event(2,2,payload="beef")],2,False)
         self.assertEqual(self.q.replica_snapshot(1),(2,[("r",2,b"\xbe\xef",0)]))
 
     def test_epoch_rotation_hides_snapshot_and_preserves_queue(self):
         self.q.enqueue(1,m())
         self.q.begin_bootstrap(1)
-        self.q.apply_page(1,0,[self.event(1,1)],1,False)
-        self.q.acknowledge_bootstrap(1,1)
+        self.q.apply_page(SCOPE,1,0,[self.event(1,1)],1,False)
+        self.q.acknowledge_bootstrap(SCOPE,1,1)
         self.q.advance(2)
         with self.assertRaises(ValueError):self.q.replica_snapshot(1)
         with self.assertRaises(ValueError):self.q.replica_snapshot(2)
-        with self.assertRaises(ValueError):self.q.apply_page(1,1,[],1,False)
+        with self.assertRaises(ValueError):self.q.apply_page(SCOPE,1,1,[],1,False)
         self.ready(2)
         self.assertEqual(self.q.replica_snapshot(2),(0,[]))
         self.assertEqual(self.q.statuses(),[("one",1,"quarantined")])
@@ -180,23 +227,23 @@ os._exit(17)
     def test_restart_bootstrap_discards_only_partial_stage(self):
         self.q.enqueue(1,m())
         self.q.begin_bootstrap(1)
-        self.q.apply_page(1,0,[self.event(1,1)],1,True)
+        self.q.apply_page(SCOPE,1,0,[self.event(1,1)],1,True)
         self.reopen()
         self.q.begin_bootstrap(1)
-        with self.assertRaises(ValueError):self.q.apply_page(1,1,[],1,False)
-        self.q.apply_page(1,0,[self.event(1,1,record="fresh",payload="ff")],1,False)
+        with self.assertRaises(ValueError):self.q.apply_page(SCOPE,1,1,[],1,False)
+        self.q.apply_page(SCOPE,1,0,[self.event(1,1,record="fresh",payload="ff")],1,False)
         self.assertEqual(self.q.replica_snapshot(1),(1,[("fresh",1,b"\xff",0)]))
-        with self.assertRaises(ValueError):self.q.acknowledge_bootstrap(1,0)
-        self.q.acknowledge_bootstrap(1,1)
+        with self.assertRaises(ValueError):self.q.acknowledge_bootstrap(SCOPE,1,0)
+        self.q.acknowledge_bootstrap(SCOPE,1,1)
         self.assertEqual(self.q.next_batch(1),[m()])
 
     def test_incremental_page_commit_and_reopen(self):
         self.ready()
         self.q.enqueue(1,m("pending"))
-        self.q.apply_delta(1,0,[self.event(1,1,payload="ab")],1,True)
+        self.q.apply_delta(SCOPE,1,0,[self.event(1,1,payload="ab")],1,True)
         self.reopen()
         self.assertEqual(self.q.replica_snapshot(1),(1,[("r",1,b"\xab",0)]))
-        self.q.apply_delta(1,1,[self.event(2,2,payload=None,op="delete")],2,False)
+        self.q.apply_delta(SCOPE,1,1,[self.event(2,2,payload=None,op="delete")],2,False)
         self.reopen()
         self.assertEqual(self.q.replica_snapshot(1),(2,[("r",2,None,1)]))
         self.assertEqual(self.q.next_batch(1),[m("pending")])
@@ -204,24 +251,24 @@ os._exit(17)
     def test_incremental_malformed_page_rolls_back_checkpoint(self):
         self.ready()
         with self.assertRaises(ValueError):
-            self.q.apply_delta(1,0,[self.event(1,1),self.event(2,3)],2,False)
+            self.q.apply_delta(SCOPE,1,0,[self.event(1,1),self.event(2,3)],2,False)
         self.reopen()
         self.assertEqual(self.q.replica_snapshot(1),(0,[]))
-        self.q.apply_delta(1,0,[self.event(1,1)],1,False)
+        self.q.apply_delta(SCOPE,1,0,[self.event(1,1)],1,False)
         with self.assertRaises(ValueError):
-            self.q.apply_delta(1,0,[self.event(1,1)],1,False)
+            self.q.apply_delta(SCOPE,1,0,[self.event(1,1)],1,False)
         self.assertEqual(self.q.replica_snapshot(1),(1,[("r",1,b"\x01",0)]))
 
     def test_delta_requires_current_acknowledged_bootstrap(self):
         self.q.begin_bootstrap(1)
-        self.q.apply_page(1,0,[],0,False)
+        self.q.apply_page(SCOPE,1,0,[],0,False)
         with self.assertRaises(ValueError):
-            self.q.apply_delta(1,0,[self.event(1,1)],1,False)
-        self.q.acknowledge_bootstrap(1,0)
+            self.q.apply_delta(SCOPE,1,0,[self.event(1,1)],1,False)
+        self.q.acknowledge_bootstrap(SCOPE,1,0)
         self.q.advance(2)
         with self.assertRaises(ValueError):
-            self.q.apply_delta(1,0,[self.event(1,1)],1,False)
+            self.q.apply_delta(SCOPE,1,0,[self.event(1,1)],1,False)
         with self.assertRaises(ValueError):
-            self.q.apply_delta(2,0,[self.event(1,1)],1,False)
+            self.q.apply_delta(SCOPE,2,0,[self.event(1,1)],1,False)
 
 if __name__=="__main__":unittest.main()

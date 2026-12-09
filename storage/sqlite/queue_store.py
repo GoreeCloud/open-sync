@@ -75,6 +75,7 @@ class Queue:
     def __init__(self, path, scope, epoch):
         if not isinstance(scope,(tuple,list)) or len(scope)!=6 or not all(ident(x) for x in scope) or scope[0] in (".","..") or not integer(epoch,1):
             raise ValueError("invalid scope or epoch")
+        self._scope=tuple(scope)
         path=Path(path)
         # A database name must not collide with SQLite's own sidecar namespace.
         if not path.name or path.name.endswith(("-journal", "-wal", "-shm")):
@@ -158,6 +159,20 @@ class Queue:
     def close(self):
         self.db.close()
 
+    def _require_source(self,source_scope):
+        """Require the trusted caller to supply the independently bound source scope.
+
+        Called inside the same transaction as the page or receipt mutation.
+        This does not authenticate the caller or the remote result.
+        """
+        if (type(source_scope) not in (tuple,list) or len(source_scope)!=6
+                or any(type(value) is not str for value in source_scope)
+                or tuple(source_scope)!=self._scope):
+            raise ValueError("foreign or missing source scope")
+        stored=self.db.execute("SELECT scope FROM meta WHERE singleton=1").fetchone()
+        if stored!=(json.dumps(list(self._scope)),):
+            raise ValueError("queue scope changed")
+
     def _meta(self):
         return self.db.execute("SELECT epoch,ready FROM meta WHERE singleton=1").fetchone()
 
@@ -213,10 +228,11 @@ class Queue:
         if total>MAX_BYTES:
             raise ValueError("replica capacity")
 
-    def apply_page(self,epoch,after,events,next_cursor,has_more):
+    def apply_page(self,source_scope,epoch,after,events,next_cursor,has_more):
         """Stage bootstrap pages and publish the complete snapshot atomically."""
         self._validate_page(epoch,after,events,next_cursor,has_more)
         with self.tx():
+            self._require_source(source_scope)
             checkpoint=self.db.execute("SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
             if self._meta()[0]!=epoch or checkpoint!=(epoch,after,1,0):
                 raise ValueError("stale or out-of-order page")
@@ -227,22 +243,24 @@ class Queue:
                 self.db.execute("DELETE FROM staging")
             self.db.execute("UPDATE checkpoint SET position=?,complete=? WHERE singleton=1",(next_cursor,int(not has_more)))
 
-    def apply_delta(self,epoch,after,events,next_cursor,has_more):
+    def apply_delta(self,source_scope,epoch,after,events,next_cursor,has_more):
         """Apply a committed-history prefix and advance its cursor atomically.
         A retry must fetch from the durable cursor; already-applied pages are rejected.
         Does not rewrite pending mutations or imply that catch-up has finished.
         """
         self._validate_page(epoch,after,events,next_cursor,has_more)
         with self.tx():
+            self._require_source(source_scope)
             checkpoint=self.db.execute("SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
             if self._meta()!=(epoch,1) or checkpoint!=(epoch,after,1,1):
                 raise ValueError("bootstrap required or stale delta")
             self._apply_events("replica",after,events)
             self.db.execute("UPDATE checkpoint SET position=? WHERE singleton=1",(next_cursor,))
 
-    def acknowledge_bootstrap(self,epoch,cursor):
+    def acknowledge_bootstrap(self,source_scope,epoch,cursor):
         """Enable dispatch only after a complete local commit and synthetic server ACK."""
         with self.tx():
+            self._require_source(source_scope)
             if not integer(epoch,1) or not integer(cursor) or epoch!=self._meta()[0]:
                 raise ValueError("stale bootstrap")
             checkpoint=self.db.execute("SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
@@ -293,7 +311,7 @@ class Queue:
                 result.append(json.loads(body))
             return result
 
-    def acknowledge(self,epoch,receipts):
+    def acknowledge(self,source_scope,epoch,receipts):
         """Only an authenticated durable server ACK may call this in a future SDK.
         This reference accepts synthetic receipt tuples (mutation_id,cursor,revision).
         """
@@ -302,6 +320,7 @@ class Queue:
         if len({x[0] for x in receipts})!=len(receipts):
             raise ValueError("duplicate receipts")
         with self.tx():
+            self._require_source(source_scope)
             if not integer(epoch,1) or self._meta()!=(epoch,1):
                 raise ValueError("stale acknowledgment")
             pending=self.db.execute("SELECT id,status FROM queue WHERE epoch=? AND status IN ('pending','conflict') ORDER BY seq LIMIT ?",(epoch,len(receipts))).fetchall()
@@ -322,8 +341,9 @@ class Queue:
             for mid,cursor,revision in receipts:
                 self.db.execute("UPDATE queue SET status='acked',receipt_cursor=?,receipt_revision=? WHERE id=?",(cursor,revision,mid))
 
-    def mark_conflict(self,epoch,mid):
+    def mark_conflict(self,source_scope,epoch,mid):
         with self.tx():
+            self._require_source(source_scope)
             if not integer(epoch,1) or self._meta()!=(epoch,1):
                 raise ValueError("stale conflict")
             first=self.db.execute("SELECT id,status FROM queue WHERE epoch=? AND status IN ('pending','conflict') ORDER BY seq LIMIT 1",(epoch,)).fetchone()

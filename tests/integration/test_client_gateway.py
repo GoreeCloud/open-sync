@@ -58,7 +58,7 @@ class Integration(unittest.TestCase):
             for i in range(3,len(parts),6):
                 cursor,record,revision,schema,op,payload=parts[i:i+6]
                 events.append(dict(cursor=int(cursor),record=record,revision=int(revision),schema=int(schema),op=op,payload=None if op=="delete" else payload))
-            self.q.apply_page(epoch,after,events,position,more)
+            self.q.apply_page(self.scope,epoch,after,events,position,more)
             after=position
             if not more:
                 break
@@ -67,7 +67,7 @@ class Integration(unittest.TestCase):
         self.reopen(epoch)
         self.assertEqual(self.q.replica_snapshot(epoch)[0],after)
         self.assertEqual(self.call("ack d1"),"ok")
-        self.q.acknowledge_bootstrap(epoch,after)
+        self.q.acknowledge_bootstrap(self.scope,epoch,after)
         return after,after
     def send(self,mutations,epoch=1,device="d1"):
         cmd=["push",device,str(epoch)]
@@ -93,8 +93,8 @@ class Integration(unittest.TestCase):
         self.reopen()
         second=self.send(self.q.next_batch(1))
         self.assertEqual(first,second)
-        self.q.acknowledge(1,second)
-        self.q.acknowledge(1,second)
+        self.q.acknowledge(self.scope,1,second)
+        self.q.acknowledge(self.scope,1,second)
         self.assertEqual(self.q.next_batch(1),[])
         self.assertEqual(self.call("bootstrap d2"),"ok 1 1")
     def test_epoch_quarantine_and_inflight_rejection(self):
@@ -110,7 +110,7 @@ class Integration(unittest.TestCase):
         self.q.resolve(2,"old",m("reviewed"))
         ack=self.send(self.q.next_batch(2),2)
         self.assertEqual(ack,[("reviewed",1,1)])
-        self.q.acknowledge(2,ack)
+        self.q.acknowledge(self.scope,2,ack)
         self.assertEqual(self.q.next_batch(2),[])
     def test_conflict_and_explicit_rebase(self):
         self.bootstrap()
@@ -120,13 +120,13 @@ class Integration(unittest.TestCase):
         self.q.enqueue(1,m("dependent",1))
         result=self.send(self.q.next_batch(1))
         self.assertIn("Conflict",result)
-        self.q.mark_conflict(1,"local")
+        self.q.mark_conflict(self.scope,1,"local")
         self.reopen()
         self.assertEqual(self.q.next_batch(1),[])
         self.q.resolve(1,"local",m("reviewed",1))
         ack=self.send(self.q.next_batch(1))
         self.assertEqual(ack,[("reviewed",2,2)])
-        self.q.acknowledge(1,ack)
+        self.q.acknowledge(self.scope,1,ack)
         self.assertEqual(self.q.statuses(),[("local",1,"superseded"),("dependent",1,"quarantined"),("reviewed",1,"acked")])
     def test_atomic_batch_and_tombstone(self):
         self.bootstrap()
@@ -136,13 +136,13 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.call("bootstrap d2"),"ok 0 0")
         self.assertEqual(len(self.q.next_batch(1)),2)
         # Treat the whole failed batch as requiring review; no silent prefix ACK.
-        self.q.mark_conflict(1,"put")
+        self.q.mark_conflict(self.scope,1,"put")
         self.q.resolve(1,"put",m("reviewed"))
-        self.q.acknowledge(1,self.send(self.q.next_batch(1)))
+        self.q.acknowledge(self.scope,1,self.send(self.q.next_batch(1)))
         self.q.resolve(1,"bad",m("delete",1,payload=None,op="delete"))
         ack=self.send(self.q.next_batch(1))
         self.assertEqual(ack,[("delete",2,2)])
-        self.q.acknowledge(1,ack)
+        self.q.acknowledge(self.scope,1,ack)
         self.assertIn("Conflict",self.send([m("stale",1)],device="d2"))
     def test_revoked_device_keeps_pending(self):
         self.bootstrap()
@@ -168,12 +168,12 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.call("page d1 start"),"ok 0 0")
         self.assertIn("BootstrapRequired",self.send(batch))
         with self.assertRaises(ValueError):self.q.next_batch(1)
-        self.q.apply_page(1,0,[],0,False)
+        self.q.apply_page(self.scope,1,0,[],0,False)
         self.reopen()
         self.assertEqual(self.q.replica_snapshot(1),(0,[]))
         self.assertIn("BootstrapRequired",self.send(batch))
         self.assertEqual(self.call("ack d1"),"ok")
-        self.q.acknowledge_bootstrap(1,0)
+        self.q.acknowledge_bootstrap(self.scope,1,0)
         self.assertEqual(self.send(self.q.next_batch(1)),[("pending",1,1)])
 
     def apply_delta_response(self,epoch,after,result):
@@ -184,7 +184,7 @@ class Integration(unittest.TestCase):
         for i in range(3,len(parts),6):
             cursor,record,revision,schema,op,payload=parts[i:i+6]
             events.append(dict(cursor=int(cursor),record=record,revision=int(revision),schema=int(schema),op=op,payload=None if op=="delete" else payload))
-        self.q.apply_delta(epoch,after,events,position,more)
+        self.q.apply_delta(self.scope,epoch,after,events,position,more)
         return position,more
 
     def test_incremental_cross_device_updates_and_lost_page(self):
