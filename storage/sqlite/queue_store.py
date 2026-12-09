@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import stat
 
@@ -105,6 +106,7 @@ class Queue:
         self._lock_path=Path(str(path)+"-dispatch-lock")
         self._lease_fd=None
         self._lease_pid=None
+        self._owner_token=None
         self.db=sqlite3.connect(path,timeout=5,isolation_level=None)
         try:
             self.db.execute("PRAGMA trusted_schema=OFF")
@@ -123,7 +125,7 @@ class Queue:
                     receipt_cursor INTEGER, receipt_revision INTEGER)""")
                 self.db.execute("INSERT OR IGNORE INTO meta VALUES(1,1,?,?,0)",(json.dumps(list(scope)),epoch))
                 version,stored_scope,stored_epoch=self.db.execute("SELECT version,scope,epoch FROM meta WHERE singleton=1").fetchone()
-                if version not in (1,2,3,4) or stored_scope!=json.dumps(list(scope)):
+                if version not in (1,2,3,4,5) or stored_scope!=json.dumps(list(scope)):
                     raise ValueError("queue scope or version mismatch")
                 if epoch < stored_epoch:
                     raise ValueError("stale epoch")
@@ -148,14 +150,19 @@ class Queue:
                     id TEXT PRIMARY KEY REFERENCES queue(id), epoch INTEGER NOT NULL,
                     record TEXT NOT NULL, staged INTEGER NOT NULL,
                     committed INTEGER NOT NULL)""")
-                if version==3:
-                    self.db.execute("UPDATE meta SET version=4 WHERE singleton=1")
+                self.db.execute("""CREATE TABLE IF NOT EXISTS dispatch_attempt (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    epoch INTEGER NOT NULL, owner TEXT NOT NULL, token TEXT NOT NULL,
+                    ids TEXT NOT NULL, completed INTEGER NOT NULL CHECK(completed IN(0,1)))""")
+                if version in (3,4):
+                    self.db.execute("DELETE FROM dispatch_attempt")
+                    self.db.execute("UPDATE meta SET version=5 WHERE singleton=1")
                 if version in (1,2):
                     # Older versions did not retain an exact dispatch boundary.
                     # Pending work may have reached the server; preserve IDs
                     # and require fresh bootstrap before any retry.
                     self.db.execute("DELETE FROM dispatch")
-                    self.db.execute("UPDATE meta SET version=4,ready=0 WHERE singleton=1")
+                    self.db.execute("UPDATE meta SET version=5,ready=0 WHERE singleton=1")
                 if epoch > stored_epoch:
                     self._advance(epoch)
         except BaseException:
@@ -210,6 +217,7 @@ class Queue:
                 raise PermissionError("dispatch lock identity changed")
             self._lease_fd=fd
             self._lease_pid=os.getpid()
+            self._owner_token=secrets.token_hex(32)
         except BaseException:
             os.close(fd)
             raise
@@ -237,6 +245,7 @@ class Queue:
             fd=self._lease_fd
             self._lease_fd=None
             self._lease_pid=None
+            self._owner_token=None
             # Closing this description rather than explicit LOCK_UN avoids
             # releasing the parent's ownership from a forked child.
             os.close(fd)
@@ -265,6 +274,7 @@ class Queue:
         return self.db.execute("SELECT epoch,ready FROM meta WHERE singleton=1").fetchone()
 
     def _advance(self,epoch):
+        self.db.execute("DELETE FROM dispatch_attempt")
         self.db.execute("DELETE FROM dispatch")
         self.db.execute("UPDATE queue SET status='quarantined' WHERE status IN ('pending','conflict')")
         self.db.execute("UPDATE meta SET epoch=?,ready=0 WHERE singleton=1",(epoch,))
@@ -284,6 +294,7 @@ class Queue:
             if not integer(epoch,1) or epoch!=self._meta()[0]:
                 raise ValueError("stale bootstrap")
             self.db.execute("UPDATE meta SET ready=0 WHERE singleton=1")
+            self.db.execute("DELETE FROM dispatch_attempt")
             self.db.execute("DELETE FROM staging")
             self.db.execute("UPDATE checkpoint SET epoch=?,position=0,started=1,complete=0 WHERE singleton=1",(epoch,))
 
@@ -398,10 +409,10 @@ class Queue:
     def _pending_prefix(self,epoch,limit):
         return self.db.execute("SELECT id,status,body FROM queue WHERE epoch=? AND status IN ('pending','conflict') ORDER BY seq LIMIT ?",(epoch,limit)).fetchall()
 
-    def next_batch(self,epoch,limit=32):
-        """Freeze the exact pending batch before exposing it to the caller.
-        Existing dispatch retries must preserve the whole original batch.
-        Requires the local advisory dispatcher lock; not proof of delivery.
+    def issue_attempt(self,epoch,limit=32):
+        """Return (attempt token, exact batch) after durable issuance.
+        Every nonempty issuance rotates the attempt, even for identical retries.
+        A response must retain the original token; never derive it at admission.
         """
         if not integer(limit,1) or limit>32:
             raise ValueError("batch limit")
@@ -414,14 +425,14 @@ class Queue:
             if self.db.execute("SELECT 1 FROM queue WHERE epoch=? AND status='conflict'",(epoch,)).fetchone():
                 if ids is not None:
                     raise ValueError("conflict and dispatch overlap")
-                return []
+                return None,[]
             if ids is not None:
                 if len(ids)>limit:
                     raise ValueError("retry limit smaller than frozen dispatch")
                 rows=self._pending_prefix(epoch,len(ids))
                 if [(mid,status) for mid,status,_ in rows]!=[(mid,"pending") for mid in ids]:
                     raise ValueError("dispatch no longer matches pending queue")
-                return [json.loads(body) for _,_,body in rows]
+                return self._new_attempt(epoch,ids,[json.loads(body) for _,_,body in rows])
             result=[]
             ids=[]
             for mid,status,body in self._pending_prefix(epoch,limit):
@@ -431,9 +442,28 @@ class Queue:
                 result.append(json.loads(body))
             if ids:
                 self.db.execute("INSERT INTO dispatch VALUES(1,?,?)",(epoch,json.dumps(ids)))
-            return result
+            return self._new_attempt(epoch,ids,result) if ids else (None,[])
 
-    def acknowledge(self,source_scope,epoch,receipts):
+    def _new_attempt(self,epoch,ids,batch):
+        token=secrets.token_hex(32)
+        self.db.execute("""INSERT INTO dispatch_attempt VALUES(1,?,?,?,?,0)
+            ON CONFLICT(singleton) DO UPDATE SET epoch=excluded.epoch,
+            owner=excluded.owner,token=excluded.token,ids=excluded.ids,completed=0""",
+            (epoch,self._owner_token,token,json.dumps(ids)))
+        return token,batch
+
+    def _attempt(self,epoch,token):
+        if type(token) is not str or re.fullmatch(r"[0-9a-f]{64}",token) is None:
+            raise ValueError("missing or invalid dispatch attempt")
+        row=self.db.execute("SELECT epoch,owner,token,ids,completed FROM dispatch_attempt WHERE singleton=1").fetchone()
+        if row is None or row[:3]!=(epoch,self._owner_token,token):
+            raise ValueError("stale dispatch attempt")
+        ids=json.loads(row[3])
+        if type(ids) is not list or not 1<=len(ids)<=32 or not all(ident(mid) for mid in ids) or len(set(ids))!=len(ids):
+            raise ValueError("invalid attempt boundary")
+        return ids,row[4]
+
+    def acknowledge(self,source_scope,epoch,receipts,*,attempt):
         """Only an authenticated durable server ACK may call this in a future SDK.
         This reference accepts synthetic receipt tuples (mutation_id,cursor,revision).
         """
@@ -446,11 +476,16 @@ class Queue:
             self._require_source(source_scope)
             if not integer(epoch,1) or self._meta()!=(epoch,1):
                 raise ValueError("stale acknowledgment")
+            issued,completed=self._attempt(epoch,attempt)
+            if issued!=[x[0] for x in receipts]:
+                raise ValueError("receipt attempt boundary mismatch")
             pending=self.db.execute("SELECT id,status FROM queue WHERE epoch=? AND status IN ('pending','conflict') ORDER BY seq LIMIT ?",(epoch,len(receipts))).fetchall()
             # Exact duplicate ACK after commit is harmless; mixed old/new ACKs are not accepted.
             stored=[self.db.execute("SELECT epoch,status,receipt_cursor,receipt_revision FROM queue WHERE id=?",(x[0],)).fetchone() for x in receipts]
-            if all(row==(epoch,"acked",x[1],x[2]) for row,x in zip(stored,receipts)):
-                return
+            if completed:
+                if all(row==(epoch,"acked",x[1],x[2]) for row,x in zip(stored,receipts)):
+                    return
+                raise ValueError("completed attempt receipt mismatch")
             if self._dispatch_ids(epoch)!=[x[0] for x in receipts]:
                 raise ValueError("acknowledgment must match exact issued dispatch")
             if pending!=[(x[0],"pending") for x in receipts]:
@@ -466,8 +501,9 @@ class Queue:
             for mid,cursor,revision in receipts:
                 self.db.execute("UPDATE queue SET status='acked',receipt_cursor=?,receipt_revision=? WHERE id=?",(cursor,revision,mid))
             self.db.execute("DELETE FROM dispatch")
+            self.db.execute("UPDATE dispatch_attempt SET completed=1 WHERE singleton=1")
 
-    def mark_conflict(self,source_scope,epoch,mid,record,staged,committed):
+    def mark_conflict(self,source_scope,epoch,mid,record,staged,committed,*,attempt):
         """Record a known atomic rejection of the exact issued batch.
         Preserve the actual failing mutation; all other pending work needs review.
         The trusted caller must independently establish atomic rejection and source.
@@ -480,8 +516,9 @@ class Queue:
             self._require_source(source_scope)
             if not integer(epoch,1) or self._meta()!=(epoch,1):
                 raise ValueError("stale conflict")
+            issued,completed=self._attempt(epoch,attempt)
             ids=self._dispatch_ids(epoch)
-            if not ids or mid not in ids:
+            if completed or issued!=ids or not ids or mid not in ids:
                 raise ValueError("conflict must refer to issued dispatch")
             rows=self._pending_prefix(epoch,len(ids))
             if [(i,status) for i,status,_ in rows]!=[(i,"pending") for i in ids]:
@@ -497,6 +534,7 @@ class Queue:
             self.db.execute("UPDATE queue SET status='quarantined' WHERE epoch=? AND status='pending'",(epoch,))
             self.db.execute("UPDATE queue SET status='conflict' WHERE id=?",(mid,))
             self.db.execute("DELETE FROM dispatch")
+            self.db.execute("DELETE FROM dispatch_attempt")
 
     def conflict_details(self,epoch):
         with self.tx():

@@ -13,6 +13,25 @@ from queue_store import Queue
 def m(mid,base=0,record="r",payload="01",op="put"):
     return dict(id=mid,record=record,base=base,schema=1,op=op,payload=payload)
 
+class AttemptBatch(list):
+    def __init__(self,token,batch):
+        super().__init__(batch)
+        self.attempt=token
+
+class AttemptReceipts(list):
+    def __init__(self,token,receipts):
+        super().__init__(receipts)
+        self.attempt=token
+    def __getitem__(self,index):
+        result=super().__getitem__(index)
+        return AttemptReceipts(self.attempt,result) if isinstance(index,slice) else result
+
+class AttemptError(str):
+    def __new__(cls,token,value):
+        obj=super().__new__(cls,value)
+        obj.attempt=token
+        return obj
+
 class Integration(unittest.TestCase):
     def fixture_args(self):
         return []
@@ -70,23 +89,33 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.call("ack d1"),"ok")
         self.q.acknowledge_bootstrap(self.scope,epoch,after)
         return after,after
+    def issue(self,epoch,limit=32):
+        token,batch=self.q.issue_attempt(epoch,limit)
+        return AttemptBatch(token,batch)
+    def ack(self,scope,epoch,receipts):
+        self.q.acknowledge(scope,epoch,receipts,attempt=getattr(receipts,"attempt",None))
     def send(self,mutations,epoch=1,device="d1"):
         cmd=["push",device,str(epoch)]
         for v in mutations:
             cmd.extend([v["id"],v["record"],str(v["base"]),v["op"],v["payload"] if v["payload"] is not None else "-"])
+        token=getattr(mutations,"attempt",None)
+        if token is not None:cmd=["attempt",token,*cmd]
         result=self.call(" ".join(cmd))
+        if token is not None:
+            envelope,echo,result=result.split(" ",2)
+            self.assertEqual((envelope,echo),("attempt",token))
         if result.startswith("err "):
-            return result
+            return AttemptError(token,result)
         self.assertTrue(result.startswith("ok "))
         vals=result.split()[1:]
         self.assertEqual(len(vals),len(mutations))
-        return [(v["id"],*map(int,r.split(":"))) for v,r in zip(mutations,vals)]
+        return AttemptReceipts(token,[(v["id"],*map(int,r.split(":"))) for v,r in zip(mutations,vals)])
     def record_conflict(self,result,epoch=1):
         parts=result.split()
         self.assertEqual(parts[:2],["err","Conflict"])
         self.assertEqual(len(parts),6)
         _,_,mid,record,staged,committed=parts
-        self.q.mark_conflict(self.scope,epoch,mid,record,int(staged),int(committed))
+        self.q.mark_conflict(self.scope,epoch,mid,record,int(staged),int(committed),attempt=result.attempt)
     def reopen(self,epoch=1):
         self.q.close()
         self.q=Queue(self.path,self.scope,epoch)
@@ -95,71 +124,72 @@ class Integration(unittest.TestCase):
         self.q.enqueue(1,m("one"))
         self.assertIn("BootstrapRequired",self.send([m("one")]))
         self.assertEqual(self.bootstrap(),(0,0))
-        batch=self.q.next_batch(1)
+        batch=self.issue(1)
         first=self.send(batch)
         self.assertEqual(first,[("one",1,1)])
         self.reopen()
-        second=self.send(self.q.next_batch(1))
+        second=self.send(self.issue(1))
         self.assertEqual(first,second)
-        self.q.acknowledge(self.scope,1,second)
-        self.q.acknowledge(self.scope,1,second)
-        self.assertEqual(self.q.next_batch(1),[])
+        self.ack(self.scope,1,second)
+        self.ack(self.scope,1,second)
+        self.assertEqual(self.issue(1),[])
         self.assertEqual(self.call("bootstrap d2"),"ok 1 1")
     def test_epoch_quarantine_and_inflight_rejection(self):
         self.bootstrap()
         self.q.enqueue(1,m("old"))
-        in_flight=self.q.next_batch(1)
+        in_flight=self.issue(1)
         self.assertEqual(self.call("recover 2"),"ok")
         self.reopen(2)
         self.assertEqual(self.q.statuses(),[("old",1,"quarantined")])
         self.bootstrap(2)
         self.assertIn("StaleBatch",self.send(in_flight,1))
-        self.assertEqual(self.q.next_batch(2),[])
+        self.assertEqual(self.issue(2),[])
         self.q.resolve(2,"old",m("reviewed"))
-        ack=self.send(self.q.next_batch(2),2)
+        ack=self.send(self.issue(2),2)
         self.assertEqual(ack,[("reviewed",1,1)])
-        self.q.acknowledge(self.scope,2,ack)
-        self.assertEqual(self.q.next_batch(2),[])
+        self.ack(self.scope,2,ack)
+        self.assertEqual(self.issue(2),[])
     def test_conflict_and_explicit_rebase(self):
         self.bootstrap()
         self.assertEqual(self.call("bootstrap d2"),"ok 0 0")
         self.assertEqual(self.send([m("remote")],device="d2"),[("remote",1,1)])
         self.q.enqueue(1,m("local"))
         self.q.enqueue(1,m("dependent",1))
-        result=self.send(self.q.next_batch(1))
+        result=self.send(self.issue(1))
         self.assertIn("Conflict",result)
         self.record_conflict(result)
         self.reopen()
-        self.assertEqual(self.q.next_batch(1),[])
+        self.assertEqual(self.issue(1),[])
         self.q.resolve(1,"local",m("reviewed",1))
-        ack=self.send(self.q.next_batch(1))
+        ack=self.send(self.issue(1))
         self.assertEqual(ack,[("reviewed",2,2)])
-        self.q.acknowledge(self.scope,1,ack)
+        self.ack(self.scope,1,ack)
         self.assertEqual(self.q.statuses(),[("local",1,"superseded"),("dependent",1,"quarantined"),("reviewed",1,"acked")])
     def test_atomic_batch_and_tombstone(self):
         self.bootstrap()
         self.q.enqueue(1,m("put"))
         self.q.enqueue(1,m("bad",0))
-        result=self.send(self.q.next_batch(1))
+        batch=self.issue(1)
+        self.assertEqual(len(batch),2)
+        result=self.send(batch)
         self.assertIn("Conflict",result)
         self.assertEqual(self.call("bootstrap d2"),"ok 0 0")
-        self.assertEqual(len(self.q.next_batch(1)),2)
         self.record_conflict(result)
         self.reopen()
         self.assertEqual(self.q.conflict_details(1),[("bad","r",1,0)])
         self.assertEqual(self.q.statuses(),[("put",1,"quarantined"),("bad",1,"conflict")])
         self.q.resolve(1,"bad",m("reviewed"))
-        self.q.acknowledge(self.scope,1,self.send(self.q.next_batch(1)))
+        self.ack(self.scope,1,self.send(self.issue(1)))
         self.q.resolve(1,"put",m("delete",1,payload=None,op="delete"))
-        ack=self.send(self.q.next_batch(1))
+        ack=self.send(self.issue(1))
         self.assertEqual(ack,[("delete",2,2)])
-        self.q.acknowledge(self.scope,1,ack)
+        self.ack(self.scope,1,ack)
         self.assertIn("Conflict",self.send([m("stale",1)],device="d2"))
     def test_revoked_device_keeps_pending(self):
         self.bootstrap()
         self.q.enqueue(1,m("one"))
         self.assertEqual(self.call("revoke d1"),"ok")
-        self.assertIn("Denied",self.send(self.q.next_batch(1)))
+        self.assertIn("Denied",self.send(self.issue(1)))
         self.reopen()
         self.assertEqual(self.q.statuses(),[("one",1,"pending")])
 
@@ -174,18 +204,18 @@ class Integration(unittest.TestCase):
     def test_rebootstrap_closes_server_and_local_write_gates(self):
         self.bootstrap()
         self.q.enqueue(1,m("pending"))
-        batch=self.q.next_batch(1)
+        batch=self.issue(1)
         self.q.begin_bootstrap(1)
         self.assertEqual(self.call("page d1 start"),"ok 0 0")
         self.assertIn("BootstrapRequired",self.send(batch))
-        with self.assertRaises(ValueError):self.q.next_batch(1)
+        with self.assertRaises(ValueError):self.issue(1)
         self.q.apply_page(self.scope,1,0,[],0,False)
         self.reopen()
         self.assertEqual(self.q.replica_snapshot(1),(0,[]))
         self.assertIn("BootstrapRequired",self.send(batch))
         self.assertEqual(self.call("ack d1"),"ok")
         self.q.acknowledge_bootstrap(self.scope,1,0)
-        self.assertEqual(self.send(self.q.next_batch(1)),[("pending",1,1)])
+        self.assertEqual(self.send(self.issue(1)),[("pending",1,1)])
 
     def apply_delta_response(self,epoch,after,result):
         self.assertTrue(result.startswith("ok "),result)
@@ -238,20 +268,40 @@ class Integration(unittest.TestCase):
         self.bootstrap()
         self.q.enqueue(1,m("first"))
         self.q.enqueue(1,m("second",1))
-        batch=self.q.next_batch(1)
+        batch=self.issue(1)
         receipts=self.send(batch)
         self.assertEqual(receipts,[("first",1,1),("second",2,2)])
         self.q.enqueue(1,m("later",2))
         self.reopen()
-        self.assertEqual(self.q.next_batch(1),batch)
+        retry=self.issue(1)
+        self.assertEqual(retry,batch)
         with self.assertRaises(ValueError):
-            self.q.acknowledge(self.scope,1,receipts[:1])
-        self.assertEqual(self.send(self.q.next_batch(1)),receipts)
-        self.q.acknowledge(self.scope,1,receipts)
-        later=self.q.next_batch(1)
+            self.ack(self.scope,1,receipts)
+        fresh=self.send(retry)
+        self.assertEqual(fresh,receipts)
+        with self.assertRaises(ValueError):
+            self.ack(self.scope,1,fresh[:1])
+        self.ack(self.scope,1,fresh)
+        later=self.issue(1)
         self.assertEqual(later,[m("later",2)])
-        self.q.acknowledge(self.scope,1,self.send(later))
-        self.assertEqual(self.q.next_batch(1),[])
+        self.ack(self.scope,1,self.send(later))
+        self.assertEqual(self.issue(1),[])
         self.assertEqual(self.call("bootstrap d2"),"ok 3 3")
+
+    def test_delayed_receipt_after_dispatcher_reopen_is_rejected(self):
+        self.bootstrap()
+        self.q.enqueue(1,m("one"))
+        batch=self.issue(1)
+        delayed=self.send(batch)
+        self.reopen()
+        self.q.enqueue(1,m("later",1))
+        retry=self.issue(1)
+        self.assertEqual(batch,retry)
+        self.assertNotEqual(batch.attempt,retry.attempt)
+        with self.assertRaises(ValueError):self.ack(self.scope,1,delayed)
+        fresh=self.send(retry)
+        self.assertEqual(fresh,delayed)
+        self.ack(self.scope,1,fresh)
+        self.assertEqual(self.issue(1),[m("later",1)])
 
 if __name__=="__main__":unittest.main()
