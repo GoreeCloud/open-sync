@@ -67,7 +67,7 @@ class Persistent(Integration):
         self.assertEqual(self.q.next_batch(1),[m("durable",payload="deadbeef")])
         retry=self.send(self.q.next_batch(1))
         self.assertEqual(retry,receipt)
-        self.q.acknowledge(1,retry)
+        self.q.acknowledge(self.scope,1,retry)
         self.assertEqual(self.apply_delta_response(1,0,self.call("delta d1 0")),(1,False))
         self.reopen()
         self.assertEqual(self.q.replica_snapshot(1),(1,[("r",1,bytes.fromhex("deadbeef"),0)]))
@@ -87,7 +87,7 @@ class Persistent(Integration):
             self.start_database()
         receipt=self.send(self.q.next_batch(1))
         self.assertEqual(receipt,[("pending",1,1)])
-        self.q.acknowledge(1,receipt)
+        self.q.acknowledge(self.scope,1,receipt)
         self.assertEqual(self.apply_delta_response(1,0,self.call("delta d1 0")),(1,False))
 
     def test_database_revocation_denies_even_with_local_gateway_grant(self):
