@@ -16,12 +16,14 @@ class QueueTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory()
         self.path=Path(self.temp.name)/"queue.sqlite"
         self.q=Queue(self.path,SCOPE,1)
+        self.q.claim_dispatch()
     def tearDown(self):
         self.q.close()
         self.temp.cleanup()
     def reopen(self,epoch=1):
         self.q.close()
         self.q=Queue(self.path,SCOPE,epoch)
+        self.q.claim_dispatch()
     def ready(self,epoch=1):
         self.q.begin_bootstrap(epoch)
         self.q.apply_page(SCOPE,epoch,0,[],0,False)
@@ -45,6 +47,7 @@ class QueueTests(unittest.TestCase):
         with sqlite3.connect(self.path) as db:
             db.execute("UPDATE meta SET scope=?", (json.dumps(list(SCOPE)),))
         self.q=Queue(self.path,SCOPE,1)
+        self.q.claim_dispatch()
 
     def test_scope_and_permission(self):
         with self.assertRaises(ValueError):Queue(self.path,("other",*SCOPE[1:]),1)
@@ -56,6 +59,7 @@ class QueueTests(unittest.TestCase):
         foreign=("fixture-other",*SCOPE[1:])
         wrong_device=(*SCOPE[:2],"other-device",*SCOPE[3:])
         other=Queue(Path(self.temp.name)/"other.sqlite",foreign,1)
+        other.claim_dispatch()
         try:
             # Deliberately identical account, device, epoch, record and mutation IDs.
             self.q.enqueue(1,m());other.enqueue(1,m())
@@ -304,8 +308,14 @@ os._exit(17)
         other=Queue(self.path,SCOPE,1)
         try:
             other.enqueue(1,m("two",1))
+            with self.assertRaises(PermissionError):other.claim_dispatch()
+            with self.assertRaises(PermissionError):other.next_batch(1)
+            self.q.release_dispatch()
+            other.claim_dispatch()
             self.assertEqual(other.next_batch(1),[m()])
             other.advance(2)
+            other.release_dispatch()
+            self.q.claim_dispatch()
             with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
         finally:
             other.close()
@@ -372,5 +382,82 @@ os._exit(17)
         self.assertEqual(self.q.conflict_details(1),[])
         self.q.acknowledge(SCOPE,1,[("first",1,1)])
         self.assertEqual(self.q.next_batch(1),[m("later",1)])
+
+    def test_dispatch_owner_excludes_other_connection_until_release(self):
+        self.ready();self.q.enqueue(1,m())
+        batch=self.q.next_batch(1)
+        other=Queue(self.path,SCOPE,1)
+        try:
+            for attempt in (other.claim_dispatch,lambda:other.next_batch(1),
+                            lambda:other.acknowledge(SCOPE,1,[("one",1,1)]),
+                            lambda:other.mark_conflict(SCOPE,1,"one","r",1,1),
+                            lambda:other.resolve(1,"one",m("replacement"))):
+                with self.assertRaises(PermissionError):attempt()
+            self.q.release_dispatch()
+            other.claim_dispatch()
+            with self.assertRaises(PermissionError):self.q.acknowledge(SCOPE,1,[("one",1,1)])
+            self.assertEqual(other.next_batch(1),batch)
+            other.acknowledge(SCOPE,1,[("one",1,1)])
+            self.assertEqual(other.next_batch(1),[])
+        finally:
+            other.close()
+        self.q.claim_dispatch()
+
+    def test_dispatch_process_exit_preserves_frozen_batch_and_releases_lock(self):
+        self.ready();self.q.enqueue(1,m())
+        self.q.release_dispatch()
+        code="""import os,sys
+sys.path.insert(0,sys.argv[2])
+from queue_store import Queue
+q=Queue(sys.argv[1],("fixture-instance","account","device","browser","default","settings"),1)
+q.claim_dispatch()
+assert q.next_batch(1)[0]["id"]=="one"
+os._exit(17)
+"""
+        # A distinct process acquires and freezes the original batch, then
+        # terminates without releasing its ownership or closing SQLite.
+        p=subprocess.run([sys.executable,"-c",code,str(self.path),str(Path(__file__).resolve().parent)],check=False,timeout=10)
+        self.assertEqual(p.returncode,17)
+        self.q.enqueue(1,m("two",1))
+        self.q.claim_dispatch()
+        self.assertEqual(self.q.next_batch(1),[m()])
+        self.q.acknowledge(SCOPE,1,[("one",1,1)])
+        self.assertEqual(self.q.next_batch(1),[m("two",1)])
+
+    def test_dispatch_lock_denies_separate_process_while_held(self):
+        code="""import sys
+sys.path.insert(0,sys.argv[2])
+from queue_store import Queue
+q=Queue(sys.argv[1],("fixture-instance","account","device","browser","default","settings"),1)
+try:
+    q.claim_dispatch()
+except PermissionError:
+    sys.exit(23)
+finally:
+    q.close()
+sys.exit(0)
+"""
+        args=[sys.executable,"-c",code,str(self.path),str(Path(__file__).resolve().parent)]
+        self.assertEqual(subprocess.run(args,timeout=10).returncode,23)
+        self.q.release_dispatch()
+        self.assertEqual(subprocess.run(args,timeout=10).returncode,0)
+        self.q.claim_dispatch()
+
+    def test_dispatch_lock_alias_refused_without_target_mutation(self):
+        self.q.release_dispatch()
+        lock=Path(str(self.path)+"-dispatch-lock")
+        lock.unlink()
+        target=self.path.parent/"sentinel"
+        target.write_bytes(b"synthetic sentinel")
+        target.chmod(0o600)
+        for create in (lambda:lock.symlink_to(target),lambda:os.link(target,lock)):
+            create()
+            try:
+                with self.assertRaises(PermissionError):self.q.claim_dispatch()
+                self.assertEqual(target.read_bytes(),b"synthetic sentinel")
+            finally:
+                lock.unlink()
+        self.q.claim_dispatch()
+        self.assertEqual(lock.stat().st_mode&0o777,0o600)
 
 if __name__=="__main__":unittest.main()

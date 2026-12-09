@@ -1,5 +1,6 @@
 """Synthetic durable offline queue. No credentials, real payloads or production SDK."""
 import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -78,7 +79,7 @@ class Queue:
         self._scope=tuple(scope)
         path=Path(path)
         # A database name must not collide with SQLite's own sidecar namespace.
-        if not path.name or path.name.endswith(("-journal", "-wal", "-shm")):
+        if not path.name or path.name.endswith(("-journal", "-wal", "-shm", "-dispatch-lock")):
             raise ValueError("invalid queue filename")
         path=private_parent(path)
         # SQLite reopens files by path. This validates the ancestor chain but
@@ -101,6 +102,9 @@ class Queue:
         except FileExistsError:
             pass
         check_existing(path)
+        self._lock_path=Path(str(path)+"-dispatch-lock")
+        self._lease_fd=None
+        self._lease_pid=None
         self.db=sqlite3.connect(path,timeout=5,isolation_level=None)
         try:
             self.db.execute("PRAGMA trusted_schema=OFF")
@@ -169,8 +173,79 @@ class Queue:
                 self.db.execute("ROLLBACK")
             raise
 
+    @staticmethod
+    def _private_lock(info):
+        return (stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid()
+                and not info.st_mode & 0o077 and info.st_nlink==1)
+
+    def claim_dispatch(self):
+        """Acquire a nonexpiring, nonblocking advisory lock for trusted senders.
+        The owner must hold it continuously from issuance through response
+        admission. Never unlink the lock file; process exit releases the lock.
+        """
+        if self.db.in_transaction:
+            raise ValueError("claim outside transaction")
+        if self._lease_fd is not None:
+            self._require_dispatch_owner()
+            return
+        private_parent(self._lock_path)
+        try:
+            info=self._lock_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not self._private_lock(info):
+                raise PermissionError("unsafe dispatch lock")
+        fd=os.open(self._lock_path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,0o600)
+        try:
+            info=os.fstat(fd)
+            if not self._private_lock(info):
+                raise PermissionError("unsafe dispatch lock")
+            try:
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise PermissionError("dispatcher already owns queue") from exc
+            named=self._lock_path.lstat()
+            if not self._private_lock(named) or (named.st_dev,named.st_ino)!=(info.st_dev,info.st_ino):
+                raise PermissionError("dispatch lock identity changed")
+            self._lease_fd=fd
+            self._lease_pid=os.getpid()
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _require_dispatch_owner(self):
+        if self._lease_fd is None or self._lease_pid!=os.getpid():
+            raise PermissionError("dispatch ownership required")
+        info=os.fstat(self._lease_fd)
+        try:
+            named=self._lock_path.lstat()
+        except FileNotFoundError as exc:
+            raise PermissionError("dispatch lock identity changed") from exc
+        if (not self._private_lock(info) or not self._private_lock(named)
+                or (info.st_dev,info.st_ino)!=(named.st_dev,named.st_ino)):
+            raise PermissionError("dispatch lock identity changed")
+
+    def release_dispatch(self):
+        """Release only after the caller stops sending; preserve issued work."""
+        if self.db.in_transaction:
+            raise ValueError("release outside transaction")
+        self._close_dispatch_fd()
+
+    def _close_dispatch_fd(self):
+        if self._lease_fd is not None:
+            fd=self._lease_fd
+            self._lease_fd=None
+            self._lease_pid=None
+            # Closing this description rather than explicit LOCK_UN avoids
+            # releasing the parent's ownership from a forked child.
+            os.close(fd)
+
     def close(self):
-        self.db.close()
+        try:
+            self.db.close()
+        finally:
+            self._close_dispatch_fd()
 
     def _require_source(self,source_scope):
         """Require the trusted caller to supply the independently bound source scope.
@@ -326,11 +401,12 @@ class Queue:
     def next_batch(self,epoch,limit=32):
         """Freeze the exact pending batch before exposing it to the caller.
         Existing dispatch retries must preserve the whole original batch.
-        This is not a multi-process sender lease or proof of network delivery.
+        Requires the local advisory dispatcher lock; not proof of delivery.
         """
         if not integer(limit,1) or limit>32:
             raise ValueError("batch limit")
         with self.tx():
+            self._require_dispatch_owner()
             self._require_source(self._scope)
             if not integer(epoch,1) or self._meta()!=(epoch,1):
                 raise ValueError("bootstrap required or stale epoch")
@@ -366,6 +442,7 @@ class Queue:
         if len({x[0] for x in receipts})!=len(receipts):
             raise ValueError("duplicate receipts")
         with self.tx():
+            self._require_dispatch_owner()
             self._require_source(source_scope)
             if not integer(epoch,1) or self._meta()!=(epoch,1):
                 raise ValueError("stale acknowledgment")
@@ -399,6 +476,7 @@ class Queue:
                 or not integer(committed) or not 0<=committed<=staged<=MAX_EVENTS):
             raise ValueError("invalid conflict detail")
         with self.tx():
+            self._require_dispatch_owner()
             self._require_source(source_scope)
             if not integer(epoch,1) or self._meta()!=(epoch,1):
                 raise ValueError("stale conflict")
@@ -437,6 +515,7 @@ class Queue:
         if replacement["id"]==old_id:
             raise ValueError("new mutation id required")
         with self.tx():
+            self._require_dispatch_owner()
             if not integer(epoch,1) or self._meta()!=(epoch,1):
                 raise ValueError("bootstrap required")
             if self._dispatch_ids(epoch) is not None:
