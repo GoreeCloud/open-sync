@@ -36,7 +36,7 @@ try:
 finally:q.close()
 """
 CLIENT=r"""
-import json,os,socket,struct,sys
+import errno,json,os,socket,struct,sys
 from pathlib import Path
 def request(value=None,raw=None,size=None,denied=False,finish=True):
     s=socket.socket(socket.AF_UNIX)
@@ -57,7 +57,8 @@ else:
     m=dict(id="one",record="r",base=0,schema=1,op="put",payload="01")
     v={"op":"enqueue","mutation":m}
     try:os.unlink("/fixture/enqueue.sock")
-    except PermissionError:pass
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES,errno.EPERM,errno.EROFS):raise
     else:raise RuntimeError("endpoint removable")
     require(request(v)==(b"I" if sys.argv[2]=="initial" else b"R"))
     if sys.argv[2]=="multiplex":
