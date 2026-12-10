@@ -1,3 +1,4 @@
+from contextlib import closing
 import os
 import pathlib
 import sqlite3
@@ -61,7 +62,7 @@ class RecoveryAuthorityTests(unittest.TestCase):
         for stmt in ("DELETE FROM authority","CREATE TABLE unexpected (x TEXT)"):
             copy=self.path.parent/("copy"+str(len(stmt))+".sqlite")
             copy.write_bytes(self.path.read_bytes());copy.chmod(0o600)
-            with sqlite3.connect(copy) as db:db.execute(stmt)
+            with closing(sqlite3.connect(copy)) as db, db:db.execute(stmt)
             before=copy.read_bytes()
             with self.assertRaises(ValueError):RecoveryAuthority(copy,"fixture-instance")
             self.assertEqual(copy.read_bytes(),before)

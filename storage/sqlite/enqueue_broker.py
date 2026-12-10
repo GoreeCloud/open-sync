@@ -95,18 +95,30 @@ class EnqueueBroker:
                     if not 1<=size<=MAX_FRAME:
                         raise ValueError("invalid frame size")
                     value=decode(receive_exact(conn,size,deadline))
+                    remaining=deadline-time.monotonic()
+                    if remaining<=0:
+                        raise TimeoutError("request deadline")
+                    conn.settimeout(remaining)
+                    # One complete frame followed by peer write EOF. Do not
+                    # accept an otherwise valid prefix of a malformed request.
+                    if conn.recv(1):
+                        raise ValueError("trailing frame data")
                     result=b"I" if self.queue.enqueue(self.epoch,value) else b"R"
             except (ValueError,UnicodeError,RecursionError,OSError):
                 # Never disclose queue metadata, contents, paths or diagnostics.
                 pass
             # A committed enqueue with a lost response is safe to retry by ID.
-            try:conn.sendall(result)
+            try:
+                conn.settimeout(TIMEOUT)
+                conn.sendall(result)
             except OSError:pass
 
     def close(self):
         self.sock.close()
-        if self.identity is not None:
+        identity=self.identity
+        self.identity=None
+        if identity is not None:
             with contextlib.suppress(FileNotFoundError):
                 info=self.endpoint.lstat()
-                if stat.S_ISSOCK(info.st_mode) and (info.st_dev,info.st_ino)==self.identity:
+                if stat.S_ISSOCK(info.st_mode) and (info.st_dev,info.st_ino)==identity:
                     self.endpoint.unlink()

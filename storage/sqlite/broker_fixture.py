@@ -31,7 +31,7 @@ finally:q.close()
 CLIENT=r"""
 import json,os,socket,struct,sys
 from pathlib import Path
-def request(value=None,raw=None,size=None,denied=False):
+def request(value=None,raw=None,size=None,denied=False,finish=True):
     s=socket.socket(socket.AF_UNIX)
     s.settimeout(5)
     with s:
@@ -39,7 +39,7 @@ def request(value=None,raw=None,size=None,denied=False):
         if not denied:
             body=json.dumps(value).encode() if raw is None else raw
             s.sendall(struct.pack("!I",len(body) if size is None else size)+body)
-            s.shutdown(socket.SHUT_WR)
+            if finish:s.shutdown(socket.SHUT_WR)
         return s.recv(1)
 def require(value):
     if not value:raise RuntimeError("client check failed")
@@ -62,6 +62,11 @@ else:
         require(request(raw=b"",size=1000000)==b"N")
         require(request(raw=b"{",size=20)==b"N")
         require(request(raw=b'{"op":"enqueue","mutation":{"id":"one","id":"two"}}')==b"N")
+        # A valid prefix with trailing bytes or without write EOF must not
+        # enqueue a different mutation. A stalled peer is bounded by deadline.
+        fresh=json.dumps(v|{"mutation":m|{"id":"unissued"}}).encode()
+        require(request(raw=fresh+b"x",size=len(fresh))==b"N")
+        require(request(raw=fresh,finish=False)==b"N")
     for action in ("read","write"):
         try:
             with open("/fixture/owner/queue.sqlite","rb" if action=="read" else "ab") as f:
@@ -109,7 +114,7 @@ def run():
                 "unexpected synthetic fixture path")
         root.chmod(0o711)
         (root/"owner").mkdir(mode=0o700)
-        phase(root,"initial",10)
+        phase(root,"initial",12)
         phase(root,"restart",1)
         q=Queue(root/"owner"/"queue.sqlite",SCOPE,1)
         try:
