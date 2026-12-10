@@ -33,6 +33,7 @@ from pathlib import Path
 sys.path.insert(0,"/src")
 from queue_store import Queue
 from enqueue_broker import EnqueueBroker
+from service_lease import ServiceLease
 assert os.getuid()==65532 and os.getgid()==65532
 os.umask(0o077)
 root=Path("/fixture")
@@ -42,21 +43,24 @@ if sys.argv[1]=="provision":
 else:
     assert path.is_file() and not path.is_symlink()
 scope=("fixture-instance","account","device","browser","default","settings")
-q=Queue(path,scope,1)
-try:
-    broker=EnqueueBroker(q,root/"enqueue.sock",65534,1)
+with ServiceLease(root/"enqueue.sock") as lease:
+    if sys.argv[1]=="crash-recover":
+        assert lease.recover_endpoint()
+    q=Queue(path,scope,1)
     try:
-        stopping=False
-        def stop(*_):
-            global stopping
-            stopping=True
-        signal.signal(signal.SIGTERM,stop)
-        signal.signal(signal.SIGINT,stop)
-        print("ready",flush=True)
-        broker.serve_until(lambda:stopping)
-        print("stopped",flush=True)
-    finally:broker.close()
-finally:q.close()
+        broker=EnqueueBroker(q,root/"enqueue.sock",65534,1)
+        try:
+            stopping=False
+            def stop(*_):
+                global stopping
+                stopping=True
+            signal.signal(signal.SIGTERM,stop)
+            signal.signal(signal.SIGINT,stop)
+            print("ready",flush=True)
+            broker.serve_until(lambda:stopping)
+            print("stopped",flush=True)
+        finally:broker.close()
+    finally:q.close()
 """
 AUDIT=r"""
 import os,sys
@@ -112,7 +116,7 @@ def run():
         require(src.parent==Path("/tmp") and src.name.startswith("open-sync-service-src-"),
                 "unexpected source fixture path")
         src.chmod(0o755)
-        for name in ("queue_store.py","enqueue_broker.py"):
+        for name in ("queue_store.py","enqueue_broker.py","service_lease.py"):
             shutil.copyfile(Path(__file__).resolve().parent/name,src/name)
             (src/name).chmod(0o444)
         try:
@@ -125,7 +129,7 @@ def run():
             containers.append(name)
             docker(*base(name,0),"--cap-add","CHOWN","--mount",volume(data,"/data"),
                    "--mount",volume(ipc,"/ipc"),"--entrypoint","python3",IMAGE,"-I","-B","-c",SETUP)
-            for mode in ("provision","restart"):
+            for mode in ("provision","restart","crash-recover"):
                 name=prefix+"-"+mode
                 containers.append(name)
                 docker(*base(name,OWNER),"-d","--mount",volume(ipc,"/fixture"),
@@ -137,6 +141,16 @@ def run():
                     require(docker("inspect","--format","{{.State.Running}}",name).stdout.strip()=="true",
                             "service exited before readiness")
                     time.sleep(0.1)
+                if mode=="provision":
+                    contender=prefix+"-contender"
+                    containers.append(contender)
+                    result=docker(*base(contender,OWNER),"--mount",volume(ipc,"/fixture"),
+                                  "--mount",volume(data,"/fixture/owner"),"--mount",source(src),
+                                  "--entrypoint","python3",IMAGE,"-I","-B","-c",SERVICE,"crash-recover",
+                                  check=False)
+                    require(result.returncode!=0 and "BlockingIOError" in result.stderr,
+                            "second cooperative owner not denied")
+                    print("PASS concurrent owner refused before endpoint recovery")
                 # No data or source mount for clients, only read-only IPC volume.
                 for uid,client_mode in ((FOREIGN,"denied"),(CALLER,"initial" if mode=="provision" else "restart")):
                     cname=prefix+f"-{mode}-{uid}"
@@ -152,9 +166,25 @@ def run():
                             and len(mounts)==1 and mounts[0]["Destination"]=="/fixture"
                             and mounts[0]["Name"]==ipc and not mounts[0]["RW"],
                             "client not socket-only")
-                docker("stop","-t","10",name,timeout=20)
-                require(docker("wait",name).stdout.strip()=="0","service failed graceful stop")
-                require("stopped" in docker("logs",name).stdout.splitlines(),"stop callback not observed")
+                if mode=="restart":
+                    docker("kill","--signal","KILL",name)
+                    require(docker("wait",name).stdout.strip()=="137","abrupt exit not observed")
+                    require("stopped" not in docker("logs",name).stdout.splitlines(),
+                            "unexpected graceful stop")
+                    # Ordinary startup must not silently remove the stale socket.
+                    blocked=prefix+"-stale-normal"
+                    containers.append(blocked)
+                    result=docker(*base(blocked,OWNER),"--mount",volume(ipc,"/fixture"),
+                                  "--mount",volume(data,"/fixture/owner"),"--mount",source(src),
+                                  "--entrypoint","python3",IMAGE,"-I","-B","-c",SERVICE,"restart",
+                                  check=False)
+                    require(result.returncode!=0 and "Address already in use" in result.stderr,
+                            "ordinary startup did not refuse stale endpoint")
+                    print("PASS abrupt exit and ordinary stale-endpoint refusal")
+                else:
+                    docker("stop","-t","10",name,timeout=20)
+                    require(docker("wait",name).stdout.strip()=="0","service failed graceful stop")
+                    require("stopped" in docker("logs",name).stdout.splitlines(),"stop callback not observed")
                 observed=json.loads(docker("inspect",name).stdout)[0]
                 require(observed["Config"]["User"]==f"{OWNER}:{OWNER}"
                         and observed["HostConfig"]["ReadonlyRootfs"]
@@ -166,7 +196,7 @@ def run():
                         and mounts["/fixture"]["Name"]==ipc
                         and mounts["/fixture/owner"]["Name"]==data
                         and not mounts["/src"]["RW"],"unexpected owner mounts")
-                print(f"PASS dedicated owner {mode}: socket-only clients, graceful stop")
+                print(f"PASS dedicated owner {mode}: socket-only clients and verified lifecycle")
             name=prefix+"-audit"
             containers.append(name)
             result=docker(*base(name,OWNER),"--mount",volume(ipc,"/fixture"),

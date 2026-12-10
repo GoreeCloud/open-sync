@@ -65,3 +65,5 @@ Candidate broker admission budgets: constant-space monotonic request and body to
 Candidate bounded multiplexed local broker: up to eight active frames, incremental nonblocking socket reads, fixed deadlines, strict EOF and serialized owner-thread commits; full-slot refusal, stalled-peer isolation, slot reuse and controlled shutdown tested. Kernel backlog and synchronous storage latency remain availability boundaries.
 
 Candidate dedicated service identity fixture: distinct non-root storage UID, private data volume absent from read-only socket-only clients, actual runtime mount/identity inspection, signal-driven graceful shutdown, retained-volume restart and owner-only exact replay/dispatch audit. Reuses pinned Python fixture image; no production deployment.
+
+Candidate cooperative service lease and explicit stale-endpoint recovery: stable private flock, inode/owner checks, refusal of live or unsafe sockets, trusted supervisor recovery after actual abrupt container exit, exact retained-queue replay. Ordinary startup never auto-removes stale sockets. Not a distributed fence or automated production restart.
