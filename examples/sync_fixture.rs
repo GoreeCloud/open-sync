@@ -19,9 +19,9 @@ struct Fixture<B: StorageBackend> {
     ready: std::collections::BTreeSet<String>,
 }
 impl<B: StorageBackend> Fixture<B> {
-    fn new(backend: B, account: String) -> Self {
+    fn new(backend: B, account: String, floor: u64) -> Self {
         Self {
-            gateway: Gateway::new(backend, "fixture-instance", 0).unwrap(),
+            gateway: Gateway::new(backend, "fixture-instance", floor).unwrap(),
             account,
             collection: Collection {
                 app: "browser".into(),
@@ -35,12 +35,18 @@ impl<B: StorageBackend> Fixture<B> {
             ready: std::collections::BTreeSet::new(),
         }
     }
-    fn reconcile(&mut self, epoch: u64) -> Result<String, String> {
-        let grants = ["d1", "d2"]
+    fn reconcile(&mut self, epoch: u64, devices: &[&str]) -> Result<String, String> {
+        self.gateway.begin_recovery();
+        if devices.len() > 2
+            || devices.iter().any(|d| !matches!(*d, "d1" | "d2"))
+            || (devices.len() == 2 && devices[0] == devices[1])
+        {
+            return Err("invalid synthetic grant snapshot".into());
+        }
+        let grants = devices
             .iter()
             .map(|d| Principal::synthetic(&self.account, d, vec![self.collection.clone()]).unwrap())
             .collect();
-        self.gateway.begin_recovery();
         self.gateway
             .reconcile(epoch, grants)
             .map_err(|e| format!("{e:?}"))?;
@@ -48,7 +54,7 @@ impl<B: StorageBackend> Fixture<B> {
         self.cursors.clear();
         self.delta_cursors.clear();
         self.ready.clear();
-        for d in ["d1", "d2"] {
+        for &d in devices {
             let session = self
                 .gateway
                 .synthetic_session(&self.account, d)
@@ -90,7 +96,12 @@ impl<B: StorageBackend> Fixture<B> {
     }
     fn command(&mut self, words: &[&str]) -> Result<String, String> {
         match words {
-            ["recover", epoch] => self.reconcile(epoch.parse().map_err(|_| "invalid epoch")?),
+            ["recover", epoch] => {
+                self.reconcile(epoch.parse().map_err(|_| "invalid epoch")?, &["d1", "d2"])
+            }
+            ["recover-grants", epoch, devices @ ..] => {
+                self.reconcile(epoch.parse().map_err(|_| "invalid epoch")?, devices)
+            }
             ["page", device, mode] if *mode == "start" || *mode == "next" => {
                 let session = self.session(self.epoch, device)?;
                 if *mode == "start" {
@@ -261,8 +272,20 @@ fn run<B: StorageBackend>(mut f: Fixture<B>) -> io::Result<()> {
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
-        [] => run(Fixture::new(Engine::default(), "account".into())),
+    let (floor, backend_args) = match args.as_slice() {
+        [mode, value, rest @ ..] if mode == "--authority-floor" => (
+            value.parse::<u64>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid synthetic authority floor",
+                )
+            })?,
+            rest,
+        ),
+        rest => (0, rest),
+    };
+    match backend_args {
+        [] => run(Fixture::new(Engine::default(), "account".into(), floor)),
         [mode, cid, account]
             if mode == "--postgres-fixture"
                 && account.starts_with("pgref-")
@@ -274,6 +297,7 @@ fn main() -> io::Result<()> {
             run(Fixture::new(
                 FixtureBackend { cid: cid.clone() },
                 account.clone(),
+                floor,
             ))
         }
         _ => Err(io::Error::new(
