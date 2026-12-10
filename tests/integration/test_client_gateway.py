@@ -1,5 +1,6 @@
 """Cross-language synthetic integration tests. No sockets, credentials or real data."""
 import pathlib
+import secrets
 import select
 import subprocess
 import tempfile
@@ -10,6 +11,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/"storage"/"sqlite"))
 from queue_store import Queue
 from recovery_witness import WitnessedAuthority
+from recovery_admission import RecoveryAdmission, RecoveryIssuer
 
 def m(mid,base=0,record="r",payload="01",op="put"):
     return dict(id=mid,record=record,base=base,schema=1,op=op,payload=payload)
@@ -46,6 +48,8 @@ class Integration(unittest.TestCase):
         self.scope=("fixture-instance",self.account(),"d1","browser","default","settings")
         self.q=Queue(self.path,self.scope,1)
         self.q.claim_dispatch()
+        self.recovery_key=secrets.token_bytes(32)
+        self.issuer=RecoveryIssuer(self.recovery_key)
         self.proc=subprocess.Popen([str(ROOT/"target"/"debug"/"examples"/"sync_fixture"),*self.fixture_args()],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
         self.assertEqual(self.call("recover 1"),"ok")
     def tearDown(self):
@@ -62,8 +66,17 @@ class Integration(unittest.TestCase):
         self.proc.stdout.close()
     def restart_gateway(self,floor):
         self.stop_gateway()
+        self.admission=RecoveryAdmission(self.recovery_key,self.scope[0],floor)
         self.proc=subprocess.Popen([str(ROOT/"target"/"debug"/"examples"/"sync_fixture"),"--authority-floor",str(floor),*self.fixture_args()],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
-    def apply_authority(self,snapshot):
+    def apply_authority(self,authority,snapshot):
+        try:
+            envelope=self.issuer.issue(authority,self.admission.challenge())
+            self.assertEqual(envelope.snapshot,snapshot)
+        except BaseException:
+            self.stop_gateway()
+            raise
+        return self.admission.admit(authority,envelope,self._apply_snapshot,self.stop_gateway)
+    def _apply_snapshot(self,snapshot):
         self.assertEqual(snapshot.instance,self.scope[0])
         devices=[]
         for account,device,app,profile,collection in snapshot.grants:
@@ -330,13 +343,13 @@ class Integration(unittest.TestCase):
         try:
             self.restart_gateway(a.current().epoch)
             first=a.reserve(0)
-            self.apply_authority(first)
+            self.apply_authority(a,first)
             self.assertEqual(first.epoch,1)
             self.bootstrap()
             self.q.enqueue(1,m("old"))
             old=self.issue(1)
             current=a.replace_grants(1,[first.grants[0]])
-            self.apply_authority(current)
+            self.apply_authority(a,current)
             self.reopen(2);self.bootstrap(2)
             self.assertIn("StaleBatch",self.send(old,1))
             self.assertTrue(self.call("bootstrap d2").startswith("err "))
@@ -349,11 +362,11 @@ class Integration(unittest.TestCase):
             self.assertIn("StaleEpoch",self.call("recover-grants 2 d1 d2"))
             fresh=a.reserve(floor)
             self.assertEqual(fresh.grants,current.grants)
-            self.apply_authority(fresh)
+            self.apply_authority(a,fresh)
             self.reopen(3);self.bootstrap(3)
             self.assertTrue(self.call("bootstrap d2").startswith("err "))
             self.assertEqual(self.q.statuses(),[("old",1,"quarantined")])
-            self.apply_authority(a.replace_grants(3,[]))
+            self.apply_authority(a,a.replace_grants(3,[]))
             self.assertTrue(self.call("bootstrap d1").startswith("err "))
             self.assertTrue(self.call("bootstrap d2").startswith("err "))
         finally:
@@ -365,14 +378,14 @@ class Integration(unittest.TestCase):
         try:
             self.restart_gateway(a.current().epoch)
             first=a.reserve(0)
-            self.apply_authority(first)
+            self.apply_authority(a,first)
         finally:
             a.close()
         stale=ledger.read_bytes()
         a=WitnessedAuthority(*paths,self.scope[0])
         try:
             current=a.replace_grants(1,[first.grants[0]])
-            self.apply_authority(current)
+            self.apply_authority(a,current)
         finally:
             a.close()
         # Stop the old gateway, restore the actual older ledger bytes while
@@ -393,7 +406,25 @@ class Integration(unittest.TestCase):
         try:
             self.restart_gateway(a.current().epoch)
             fresh=a.reserve(current.epoch)
-            self.apply_authority(fresh)
+            self.apply_authority(a,fresh)
+            self.reopen(fresh.epoch);self.bootstrap(fresh.epoch)
+            self.assertTrue(self.call("bootstrap d2").startswith("err "))
+        finally:
+            a.close()
+
+    def test_admission_rejects_superseded_authenticated_snapshot(self):
+        paths,a=self.authority()
+        try:
+            self.restart_gateway(a.current().epoch)
+            a.reserve(0)
+            envelope=self.issuer.issue(a,self.admission.challenge())
+            current=a.replace_grants(1,[envelope.snapshot.grants[0]])
+            with self.assertRaisesRegex(ValueError,"no longer current"):
+                self.admission.admit(a,envelope,self._apply_snapshot,self.stop_gateway)
+            self.assertIsNotNone(self.proc.poll())
+            self.restart_gateway(current.epoch)
+            fresh=a.reserve(current.epoch)
+            self.apply_authority(a,fresh)
             self.reopen(fresh.epoch);self.bootstrap(fresh.epoch)
             self.assertTrue(self.call("bootstrap d2").startswith("err "))
         finally:
