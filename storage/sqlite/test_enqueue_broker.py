@@ -82,3 +82,12 @@ class LifecycleTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 broker.serve_until(Mock(side_effect=RuntimeError("synthetic stop failure")))
             self.assertFalse((root/"enqueue.sock").exists())
+
+    def test_invalid_connection_limits_refused(self):
+        from pathlib import Path
+        from unittest.mock import Mock
+        import os
+        uid=65534 if os.getuid()!=65534 else 65533
+        for n in (0,9,True,-1):
+            with self.assertRaises(ValueError):
+                EnqueueBroker(Mock(),Path("/unused/enqueue.sock"),uid,1,max_connections=n)

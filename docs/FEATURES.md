@@ -61,3 +61,5 @@ Candidate repeatable confinement qualification: isolated distinct-UID negative t
 Candidate enqueue-only local storage broker: bounded strict JSON over Linux Unix sockets, kernel peer UID admission, supervisor-pinned queue/epoch, generic insertion/replay/refusal results, separate process and client identity qualification, restart persistence and denial of direct storage access. Synthetic reference only; no deployed service identity, remote authorization or privileged dispatcher IPC.
 
 Candidate broker admission budgets: constant-space monotonic request and body token buckets, charge before parsing/receipt, bounded owner-supervised idle polling and endpoint cleanup; unit and separate-UID fixture evidence. Not durable or distributed limits, a complete DoS defense, or deployed service supervision.
+
+Candidate bounded multiplexed local broker: up to eight active frames, incremental nonblocking socket reads, fixed deadlines, strict EOF and serialized owner-thread commits; full-slot refusal, stalled-peer isolation, slot reuse and controlled shutdown tested. Kernel backlog and synchronous storage latency remain availability boundaries.

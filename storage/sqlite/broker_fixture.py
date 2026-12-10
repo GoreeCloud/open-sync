@@ -22,15 +22,16 @@ scope=("fixture-instance","account","device","browser","default","settings")
 q=Queue(root/"owner"/"queue.sqlite",scope,1)
 try:
     budget=None
-    if sys.argv[4]=="budget":
+    if sys.argv[3]=="budget":
         import json
         m=dict(id="one",record="r",base=0,schema=1,op="put",payload="01")
         size=len(json.dumps({"op":"enqueue","mutation":m}).encode())
         budget=AdmissionBudget(2,1,size,1,clock=lambda:0)
-    broker=EnqueueBroker(q,root/"enqueue.sock",65534,1,budget=budget)
+    broker=EnqueueBroker(q,root/"enqueue.sock",65534,1,budget=budget,max_connections=2 if sys.argv[3]=="multiplex" else 8)
     try:
         print("ready",flush=True)
-        for _ in range(int(sys.argv[3])):broker.serve_one()
+        import select
+        broker.serve_until(lambda:bool(select.select([sys.stdin],[],[],0)[0]))
     finally:broker.close()
 finally:q.close()
 """
@@ -59,6 +60,26 @@ else:
     except PermissionError:pass
     else:raise RuntimeError("endpoint removable")
     require(request(v)==(b"I" if sys.argv[2]=="initial" else b"R"))
+    if sys.argv[2]=="multiplex":
+        import select
+        fresh=json.dumps(v|{"mutation":m|{"id":"unissued"}}).encode()
+        def stalled():
+            s=socket.socket(socket.AF_UNIX)
+            s.settimeout(5)
+            s.connect("/fixture/enqueue.sock")
+            s.sendall(struct.pack("!I",len(fresh))+fresh)
+            return s
+        with stalled() as first:
+            # Replay completes while the incomplete request is still open.
+            require(request(v)==b"R")
+            require(not select.select([first],[],[],0)[0])
+            with stalled() as second:
+                require(request(denied=True)==b"N")
+                # Finish second with invalid trailing data; no enqueue.
+                second.sendall(b"x");second.shutdown(socket.SHUT_WR)
+                require(second.recv(1)==b"N")
+            require(request(v)==b"R")
+            require(first.recv(1)==b"N")
     if sys.argv[2]=="budget":
         # First replay consumed the full body budget. The second attempt
         # reserves a request credit but must be refused before body receipt.
@@ -107,18 +128,19 @@ def client(root,uid,mode):
         subprocess.run(["docker","rm","-f","-v",name],capture_output=True,timeout=15)
         raise
 
-def phase(root,mode,count):
+def phase(root,mode):
     import select
-    proc=subprocess.Popen([sys.executable,"-B","-c",SERVER,str(Path(__file__).resolve().parent),str(root),str(count),mode],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+    proc=subprocess.Popen([sys.executable,"-B","-c",SERVER,str(Path(__file__).resolve().parent),str(root),mode],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
     try:
         require(bool(select.select([proc.stdout],[],[],10)[0]),"broker readiness timeout")
         require(proc.stdout.readline()=="ready\n","broker failed to start")
         if mode in ("initial","budget"):client(root,65533,"denied")
         client(root,UID,mode)
+        proc.stdin.close()
         require(proc.wait(timeout=15)==0,"broker failed")
     finally:
         if proc.poll() is None:proc.kill();proc.wait(timeout=5)
-        proc.stdout.close();proc.stderr.close()
+        proc.stdin.close();proc.stdout.close();proc.stderr.close()
     require(not (root/"enqueue.sock").exists(),"endpoint cleanup failed")
 
 def run():
@@ -131,9 +153,10 @@ def run():
                 "unexpected synthetic fixture path")
         root.chmod(0o711)
         (root/"owner").mkdir(mode=0o700)
-        phase(root,"initial",12)
-        phase(root,"restart",1)
-        phase(root,"budget",4)
+        phase(root,"initial")
+        phase(root,"restart")
+        phase(root,"budget")
+        phase(root,"multiplex")
         q=Queue(root/"owner"/"queue.sqlite",SCOPE,1)
         try:
             require(q.statuses()==[("one",1,"pending")],"unexpected queued state")
@@ -142,7 +165,7 @@ def run():
             _,batch=q.issue_attempt(1)
             require(batch==[dict(id="one",record="r",base=0,schema=1,op="put",payload="01")],"unexpected mutation")
         finally:q.close()
-        print("PASS peer UID admission, enqueue-only IPC, malformed request refusal, durable replay, admission budgets and private storage")
+        print("PASS peer UID admission, enqueue-only IPC, malformed request refusal, durable replay, admission budgets, multiplexed admission and private storage")
     print("Storage broker synthetic fixture passed; disposable data removed")
 
 if __name__=="__main__":

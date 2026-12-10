@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import selectors
+from dataclasses import dataclass, field
 import stat
 import struct
 import time
@@ -22,6 +24,7 @@ REQUEST_RATE=8
 BYTE_BURST=4*MAX_FRAME
 BYTE_RATE=MAX_FRAME
 IDLE_POLL=0.25
+MAX_CONNECTIONS=8
 
 def unique_object(pairs):
     out={}
@@ -91,11 +94,20 @@ class AdmissionBudget:
             raise ValueError("invalid frame size")
         return self._take(1,size)
 
+@dataclass
+class PendingFrame:
+    deadline: float
+    data: bytearray=field(default_factory=bytearray)
+    size: int|None=None
+
 class EnqueueBroker:
-    """Sequential bounded local requests, peer UID checked by Linux kernel."""
-    def __init__(self,queue,endpoint,allowed_uid,epoch,*,budget=None):
+    """Bounded local request admission with serialized SQLite writes."""
+    def __init__(self,queue,endpoint,allowed_uid,epoch,*,budget=None,max_connections=MAX_CONNECTIONS):
         if not integer(epoch,1) or type(allowed_uid) is not int or not 0<allowed_uid<2**32-1 or allowed_uid==os.getuid():
             raise ValueError("distinct caller identity required")
+        if type(max_connections) is not int or not 1<=max_connections<=MAX_CONNECTIONS:
+            raise ValueError("invalid connection limit")
+        self.max_connections=max_connections
         self.queue=queue
         self.epoch=epoch
         self.uid=allowed_uid
@@ -128,21 +140,34 @@ class EnqueueBroker:
             self.close()
             raise
 
+    def _admit_peer(self,conn):
+        try:
+            _,uid,_=struct.unpack("iII",conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+        except OSError:
+            return False
+        return uid==self.uid and self.budget.request()
+
+    def _reserve_body(self,header):
+        size=struct.unpack("!I",header)[0]
+        if not 1<=size<=MAX_FRAME or not self.budget.body(size):
+            raise ValueError("invalid or over-budget body")
+        return size
+
+    def _commit(self,body):
+        value=decode(body)
+        return b"I" if self.queue.enqueue(self.epoch,value) else b"R"
+
     def serve_one(self):
+        """Single-request legacy fixture entry point; do not mix with serve_until."""
         conn,_=self.sock.accept()
         with conn:
             conn.settimeout(TIMEOUT)
             result=b"N"
             try:
-                _,uid,_=struct.unpack("iII",conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
-                if uid==self.uid and self.budget.request():
+                if self._admit_peer(conn):
                     deadline=time.monotonic()+TIMEOUT
-                    size=struct.unpack("!I",receive_exact(conn,4,deadline))[0]
-                    if not 1<=size<=MAX_FRAME:
-                        raise ValueError("invalid frame size")
-                    if not self.budget.body(size):
-                        raise ValueError("body budget exhausted")
-                    value=decode(receive_exact(conn,size,deadline))
+                    size=self._reserve_body(receive_exact(conn,4,deadline))
+                    body=receive_exact(conn,size,deadline)
                     remaining=deadline-time.monotonic()
                     if remaining<=0:
                         raise TimeoutError("request deadline")
@@ -151,7 +176,7 @@ class EnqueueBroker:
                     # accept an otherwise valid prefix of a malformed request.
                     if conn.recv(1):
                         raise ValueError("trailing frame data")
-                    result=b"I" if self.queue.enqueue(self.epoch,value) else b"R"
+                    result=self._commit(body)
             except (ValueError,UnicodeError,RecursionError,OSError):
                 # Never disclose queue metadata, contents, paths or diagnostics.
                 pass
@@ -162,21 +187,91 @@ class EnqueueBroker:
             except OSError:pass
 
     def serve_until(self,stop_requested):
-        """Trusted supervisor owns stop decision and serializes lifecycle.
+        """Multiplex at most max_connections incomplete frames on owner thread.
 
-        Finish at most the already accepted request, then close. Idle polling
-        is bounded; database transaction latency is separately governed by
-        SQLite. No automatic stale-endpoint removal or process restart.
+        No worker threads, unbounded read buffers or concurrent SQLite writes.
+        Stop drops incomplete requests; an already executing transaction may
+        finish. Kernel backlog and SQLite I/O remain availability boundaries.
         """
-        try:
-            self.sock.settimeout(IDLE_POLL)
-            while not stop_requested():
+        pending={}
+        with selectors.DefaultSelector() as selector:
+            def finish(conn,result=None):
+                if conn in pending:
+                    selector.unregister(conn)
+                    del pending[conn]
                 try:
-                    self.serve_one()
-                except socket.timeout:
-                    continue
-        finally:
-            self.close()
+                    if result is not None:
+                        conn.send(result)  # one byte, nonblocking, best effort
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+            def accept():
+                try:
+                    conn,_=self.sock.accept()
+                except BlockingIOError:
+                    return
+                try:
+                    conn.setblocking(False)
+                    if len(pending)>=self.max_connections or not self._admit_peer(conn):
+                        finish(conn,b"N")
+                        return
+                    selector.register(conn,selectors.EVENT_READ)
+                    pending[conn]=PendingFrame(time.monotonic()+TIMEOUT)
+                except BaseException:
+                    if conn in pending:
+                        pending.pop(conn)
+                    conn.close()
+                    raise
+
+            def step(conn):
+                state=pending[conn]
+                if time.monotonic()>=state.deadline:
+                    finish(conn,b"N")
+                    return
+                try:
+                    target=4 if state.size is None else state.size
+                    remaining=target-len(state.data)
+                    chunk=conn.recv(min(8192,remaining) if remaining else 1)
+                    if remaining:
+                        if not chunk:
+                            raise ValueError("truncated frame")
+                        state.data.extend(chunk)
+                        if state.size is None and len(state.data)==4:
+                            state.size=self._reserve_body(state.data)
+                            state.data.clear()
+                        return
+                    if chunk:
+                        raise ValueError("trailing frame data")
+                    if time.monotonic()>=state.deadline:
+                        raise ValueError("request deadline")
+                    result=self._commit(state.data)
+                except BlockingIOError:
+                    return
+                except (ValueError,UnicodeError,RecursionError,OSError):
+                    result=b"N"
+                finish(conn,result)
+
+            try:
+                self.sock.setblocking(False)
+                selector.register(self.sock,selectors.EVENT_READ)
+                while not stop_requested():
+                    now=time.monotonic()
+                    for conn,state in list(pending.items()):
+                        if now>=state.deadline:
+                            finish(conn,b"N")
+                    for key,_ in selector.select(IDLE_POLL):
+                        if stop_requested():
+                            break
+                        if key.fileobj is self.sock:
+                            accept()
+                        elif key.fileobj in pending:
+                            step(key.fileobj)
+            finally:
+                for conn in list(pending):
+                    finish(conn)
+                self.close()
 
     def close(self):
         self.sock.close()

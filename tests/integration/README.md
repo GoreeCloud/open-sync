@@ -38,3 +38,5 @@ The existing postgres-contract job also runs the isolated `storage/sqlite/broker
 Broker qualification also rejects a valid frame followed by trailing data or a peer that fails to half-close its write side before the deadline; neither may enqueue the proposed new mutation. The SQLite unit suite is run by the warning-sensitive check_resources.py runner in CI.
 
 Broker fixture adds a deterministic small-budget phase across actual separate UIDs: foreign UID denied, existing mutation replay admitted, next declared body exceeds credit and is refused before body read, then attempt budget exhausted. Owner confirms exact original queued mutation. Unit tests exercise refill and shutdown; no aggregate host-level flood guarantee.
+
+All broker fixture phases now exercise the selector-driven serve_until loop. A separate-UID two-slot phase verifies a complete replay succeeds while a peer remains incomplete, a full connection set refuses additional work, invalid trailing data releases a slot, and the stalled request expires without enqueue. Supervisor closes the loop via trusted stdin EOF, with endpoint cleanup checked.
