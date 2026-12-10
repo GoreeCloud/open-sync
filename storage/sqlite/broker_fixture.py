@@ -16,12 +16,18 @@ import sys
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
 from queue_store import Queue
-from enqueue_broker import EnqueueBroker
+from enqueue_broker import EnqueueBroker, AdmissionBudget
 root=Path(sys.argv[2])
 scope=("fixture-instance","account","device","browser","default","settings")
 q=Queue(root/"owner"/"queue.sqlite",scope,1)
 try:
-    broker=EnqueueBroker(q,root/"enqueue.sock",65534,1)
+    budget=None
+    if sys.argv[4]=="budget":
+        import json
+        m=dict(id="one",record="r",base=0,schema=1,op="put",payload="01")
+        size=len(json.dumps({"op":"enqueue","mutation":m}).encode())
+        budget=AdmissionBudget(2,1,size,1,clock=lambda:0)
+    broker=EnqueueBroker(q,root/"enqueue.sock",65534,1,budget=budget)
     try:
         print("ready",flush=True)
         for _ in range(int(sys.argv[3])):broker.serve_one()
@@ -53,6 +59,17 @@ else:
     except PermissionError:pass
     else:raise RuntimeError("endpoint removable")
     require(request(v)==(b"I" if sys.argv[2]=="initial" else b"R"))
+    if sys.argv[2]=="budget":
+        # First replay consumed the full body budget. The second attempt
+        # reserves a request credit but must be refused before body receipt.
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(5)
+            s.connect("/fixture/enqueue.sock")
+            body=json.dumps(v|{"mutation":m|{"id":"unissued"}}).encode()
+            s.sendall(struct.pack("!I",len(body)))
+            require(s.recv(1)==b"N")
+        # Both attempt credits are consumed; no further frame is admitted.
+        require(request(denied=True)==b"N")
     if sys.argv[2]=="initial":
         require(request(v)==b"R")
         require(request(v|{"op":"acknowledge"})==b"N")
@@ -92,11 +109,11 @@ def client(root,uid,mode):
 
 def phase(root,mode,count):
     import select
-    proc=subprocess.Popen([sys.executable,"-B","-c",SERVER,str(Path(__file__).resolve().parent),str(root),str(count)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+    proc=subprocess.Popen([sys.executable,"-B","-c",SERVER,str(Path(__file__).resolve().parent),str(root),str(count),mode],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
     try:
         require(bool(select.select([proc.stdout],[],[],10)[0]),"broker readiness timeout")
         require(proc.stdout.readline()=="ready\n","broker failed to start")
-        if mode=="initial":client(root,65533,"denied")
+        if mode in ("initial","budget"):client(root,65533,"denied")
         client(root,UID,mode)
         require(proc.wait(timeout=15)==0,"broker failed")
     finally:
@@ -116,6 +133,7 @@ def run():
         (root/"owner").mkdir(mode=0o700)
         phase(root,"initial",12)
         phase(root,"restart",1)
+        phase(root,"budget",4)
         q=Queue(root/"owner"/"queue.sqlite",SCOPE,1)
         try:
             require(q.statuses()==[("one",1,"pending")],"unexpected queued state")
@@ -124,7 +142,7 @@ def run():
             _,batch=q.issue_attempt(1)
             require(batch==[dict(id="one",record="r",base=0,schema=1,op="put",payload="01")],"unexpected mutation")
         finally:q.close()
-        print("PASS peer UID admission, enqueue-only IPC, malformed request refusal, durable replay and private storage")
+        print("PASS peer UID admission, enqueue-only IPC, malformed request refusal, durable replay, admission budgets and private storage")
     print("Storage broker synthetic fixture passed; disposable data removed")
 
 if __name__=="__main__":

@@ -17,6 +17,11 @@ from queue_store import MAX_PAYLOAD, integer, mutation, private_parent
 
 MAX_FRAME=2*MAX_PAYLOAD+1024
 TIMEOUT=3
+REQUEST_BURST=32
+REQUEST_RATE=8
+BYTE_BURST=4*MAX_FRAME
+BYTE_RATE=MAX_FRAME
+IDLE_POLL=0.25
 
 def unique_object(pairs):
     out={}
@@ -48,14 +53,55 @@ def receive_exact(conn,size,deadline):
         data.extend(chunk)
     return bytes(data)
 
+class AdmissionBudget:
+    """Constant-space token buckets for the one admitted identity.
+
+    Use monotonic nanosecond credits; denied reservations never become debt.
+    Malformed, replayed and interrupted attempts still consume admission
+    credits. Declared valid-length body bytes are charged before reading.
+    """
+    def __init__(self,request_burst=REQUEST_BURST,request_rate=REQUEST_RATE,
+                 byte_burst=BYTE_BURST,byte_rate=BYTE_RATE,*,clock=time.monotonic_ns):
+        values=(request_burst,request_rate,byte_burst,byte_rate)
+        if any(type(v) is not int or not 1<=v<=2**30 for v in values):
+            raise ValueError("invalid admission budget")
+        self._clock=clock
+        self._last=clock()
+        self._limits=(request_burst*10**9,byte_burst*10**9)
+        self._rates=(request_rate,byte_rate)
+        self._credits=list(self._limits)
+
+    def _take(self,index,amount):
+        now=self._clock()
+        elapsed=max(0,now-self._last)
+        self._last=max(now,self._last)
+        for i in (0,1):
+            self._credits[i]=min(self._limits[i],self._credits[i]+elapsed*self._rates[i])
+        cost=amount*10**9
+        if self._credits[index]<cost:
+            return False
+        self._credits[index]-=cost
+        return True
+
+    def request(self):
+        return self._take(0,1)
+
+    def body(self,size):
+        if type(size) is not int or not 1<=size<=MAX_FRAME:
+            raise ValueError("invalid frame size")
+        return self._take(1,size)
+
 class EnqueueBroker:
     """Sequential bounded local requests, peer UID checked by Linux kernel."""
-    def __init__(self,queue,endpoint,allowed_uid,epoch):
+    def __init__(self,queue,endpoint,allowed_uid,epoch,*,budget=None):
         if not integer(epoch,1) or type(allowed_uid) is not int or not 0<allowed_uid<2**32-1 or allowed_uid==os.getuid():
             raise ValueError("distinct caller identity required")
         self.queue=queue
         self.epoch=epoch
         self.uid=allowed_uid
+        self.budget=AdmissionBudget() if budget is None else budget
+        if not isinstance(self.budget,AdmissionBudget):
+            raise ValueError("invalid admission budget")
         # Validate ancestors using a private sibling directory. The socket
         # directory is trusted, traversable by the client, never writable by it.
         self.endpoint=Path(endpoint)
@@ -89,11 +135,13 @@ class EnqueueBroker:
             result=b"N"
             try:
                 _,uid,_=struct.unpack("iII",conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
-                if uid==self.uid:
+                if uid==self.uid and self.budget.request():
                     deadline=time.monotonic()+TIMEOUT
                     size=struct.unpack("!I",receive_exact(conn,4,deadline))[0]
                     if not 1<=size<=MAX_FRAME:
                         raise ValueError("invalid frame size")
+                    if not self.budget.body(size):
+                        raise ValueError("body budget exhausted")
                     value=decode(receive_exact(conn,size,deadline))
                     remaining=deadline-time.monotonic()
                     if remaining<=0:
@@ -112,6 +160,23 @@ class EnqueueBroker:
                 conn.settimeout(TIMEOUT)
                 conn.sendall(result)
             except OSError:pass
+
+    def serve_until(self,stop_requested):
+        """Trusted supervisor owns stop decision and serializes lifecycle.
+
+        Finish at most the already accepted request, then close. Idle polling
+        is bounded; database transaction latency is separately governed by
+        SQLite. No automatic stale-endpoint removal or process restart.
+        """
+        try:
+            self.sock.settimeout(IDLE_POLL)
+            while not stop_requested():
+                try:
+                    self.serve_one()
+                except socket.timeout:
+                    continue
+        finally:
+            self.close()
 
     def close(self):
         self.sock.close()
