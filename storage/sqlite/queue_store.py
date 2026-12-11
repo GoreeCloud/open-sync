@@ -663,5 +663,74 @@ class Queue:
             self._insert(epoch,body)
             self.db.execute("UPDATE queue SET status='superseded' WHERE id=?",(old_id,))
 
+    def continuity_snapshot(self, source_scope, epoch):
+        """Owner-side, one read transaction; no payload or identifier in output.
+
+        An already-open queue is required. This neither opens/provisions a
+        database nor admits dispatch. A settled queue is not proof of remote
+        durability or application-state recovery.
+        """
+        if self.db.in_transaction:
+            raise ValueError("continuity observation requires idle connection")
+        if not integer(epoch,1):
+            raise ValueError("invalid continuity epoch")
+        self.db.execute("BEGIN")
+        try:
+            self._require_source(source_scope)
+            self._validate_existing_schema(self._scope,epoch)
+            if self.db.execute("SELECT version,epoch FROM meta WHERE singleton=1").fetchone() != (5,epoch):
+                raise ValueError("current continuity epoch required")
+            current,ready=self._meta()
+            cp_epoch,pos,started,complete=self.db.execute(
+                "SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
+            if current!=epoch or cp_epoch!=epoch:
+                raise ValueError("continuity epoch mismatch")
+            counts=dict.fromkeys(("pending","conflict","quarantined","acked","superseded"),0)
+            total=0
+            for status,row_epoch,count in self.db.execute(
+                    "SELECT status,epoch,count(*) FROM queue GROUP BY status,epoch LIMIT ?",
+                    (MAX_ITEMS+1,)):
+                if (status not in counts or not integer(row_epoch,1) or row_epoch>epoch
+                        or not integer(count,1) or total+count>MAX_ITEMS
+                        or (status in ("pending","conflict") and row_epoch!=epoch)):
+                    raise ValueError("invalid continuity inventory")
+                counts[status]+=count
+                total+=count
+            frozen=self._dispatch_ids(epoch)
+            attempt=self.db.execute("SELECT completed FROM dispatch_attempt WHERE singleton=1").fetchone()
+            outstanding=0 if frozen is None else len(frozen)
+            if counts["conflict"] and outstanding:
+                raise ValueError("conflicting continuity state")
+            # Frozen work stays uncertain even if a previous dispatcher
+            # disappeared or bootstrap is restarted.
+            checkpoint_state=("acknowledged" if ready else "awaiting-acknowledgement" if complete
+                              else "partial" if started else "bootstrap-required")
+            if counts["conflict"] or counts["quarantined"]:
+                state="review-required"
+            elif outstanding:
+                state="receipt-unresolved"
+            elif not ready:
+                state="bootstrap-required"
+            elif counts["pending"]:
+                state="local-changes-pending"
+            else:
+                state="locally-settled"
+            return {
+                "schema_version":1,"kind":"open-sync-family-continuity",
+                "state":state,"epoch":epoch,"checkpoint_state":checkpoint_state,
+                "checkpoint_position":pos,"queue_counts":counts,
+                "frozen_mutations":outstanding,
+                "incomplete_attempt_observed":attempt==(0,),
+                "local_queue_settled":state=="locally-settled",
+                "synthetic_only":True,"remote_state_verified":False,
+                "application_state_verified":False,"backup_verified":False,
+                "restore_tested":False,"identity_authenticated":False,
+                "consent_verified":False,"dispatch_authorized":False,
+                "repair_authorized":False,"production_authorized":False,
+                "logical_writes_performed":False,
+            }
+        finally:
+            self.db.execute("ROLLBACK")
+
     def statuses(self):
         return self.db.execute("SELECT id,epoch,status FROM queue ORDER BY seq").fetchall()
