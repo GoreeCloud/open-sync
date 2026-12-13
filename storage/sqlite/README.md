@@ -203,3 +203,23 @@ nonmonotonic cursor order in mixed replay/new batches remain supported.
 This is reference protocol consistency, not authenticated receipt provenance
 or proof of convergence. Production history retention and cursor formats
 require a separately qualified contract.
+
+### Durable replica and staging shape validation
+
+Before reopening, publishing, dispatching, exposing a snapshot or advancing
+recovery state, the reference validates both record tables inside the same
+transaction. Record identifiers must be nonempty ASCII protocol identifiers;
+each live row must contain a nonempty BLOB of at most 65,536 bytes, and a
+tombstone must contain NULL. Revision counts remain bounded by the reference
+history; duplicate records, oversized aggregate payloads (8 MiB per table)
+and unexpected inactive staging rows fail closed. The previous complete
+replica may remain hidden during a new bootstrap, while only the active
+prefix must match the current checkpoint. Valid maximum-sized snapshots and
+tombstones remain supported.
+
+The checks use SQLite metadata, predicates and aggregates without returning
+payload contents to Python. A malformed retained row is not automatically
+deleted, repaired or published. Preserve the inconsistent file and use a
+reviewed recovery procedure. This validates structural consistency for the
+trusted private-file reference, not cryptographic content integrity,
+hostile-file containment, authenticated source provenance or convergence.
