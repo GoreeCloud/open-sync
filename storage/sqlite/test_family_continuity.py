@@ -104,3 +104,76 @@ class FamilyContinuityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.q.continuity_snapshot(SCOPE,1)
         self.assertFalse(self.q.db.in_transaction)
+
+    def test_missing_acknowledgement_metadata_is_not_settled(self):
+        self.ready()
+        self.q.enqueue(1,m())
+        token,_=self.q.issue_attempt(1)
+        self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=token)
+        self.assertTrue(self.receipt()["local_queue_settled"])
+        # Rebootstrap invalidates the completed attempt, but retained receipts
+        # must still be structurally consistent for a settled observation.
+        self.ready()
+        self.q.db.execute("UPDATE queue SET receipt_cursor=NULL WHERE id='one'")
+        before=self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.q.continuity_snapshot(SCOPE,1)
+        self.assertEqual(before,self.path.read_bytes())
+        self.assertFalse(self.q.db.in_transaction)
+
+    def test_malformed_receipts_fail_closed(self):
+        self.ready()
+        self.q.enqueue(1,m())
+        self.q.enqueue(1,m("two",record="another"))
+        token,_=self.q.issue_attempt(1)
+        self.q.acknowledge(SCOPE,1,[("one",1,1),("two",2,1)],attempt=token)
+        self.ready()
+        for sql,reset in (
+            ("UPDATE queue SET receipt_revision=2 WHERE id='one'",
+             "UPDATE queue SET receipt_revision=1 WHERE id='one'"),
+            ("UPDATE queue SET receipt_cursor=1 WHERE id='two'",
+             "UPDATE queue SET receipt_cursor=2 WHERE id='two'"),
+            ("UPDATE queue SET status='pending' WHERE id='two'",
+             "UPDATE queue SET status='acked' WHERE id='two'"),
+        ):
+            with self.subTest(sql=sql):
+                self.q.db.execute(sql)
+                before=self.path.read_bytes()
+                try:
+                    with self.assertRaises(ValueError):
+                        self.q.continuity_snapshot(SCOPE,1)
+                    self.assertEqual(before,self.path.read_bytes())
+                    self.assertFalse(self.q.db.in_transaction)
+                finally:
+                    self.q.db.execute(reset)
+        self.assertTrue(self.receipt()["local_queue_settled"])
+
+    def test_receipt_cursor_reuse_across_epochs_is_valid(self):
+        self.ready()
+        self.q.enqueue(1,m())
+        token,_=self.q.issue_attempt(1)
+        self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=token)
+        self.q.advance(2)
+        self.ready(2)
+        self.q.enqueue(2,m("two",record="another"))
+        token,_=self.q.issue_attempt(2)
+        self.q.acknowledge(SCOPE,2,[("two",1,1)],attempt=token)
+        self.assertTrue(self.receipt(2)["local_queue_settled"])
+        self.assertEqual(self.receipt(2)["queue_counts"]["acked"],2)
+
+    def test_retained_mutation_body_mismatch_fails_closed(self):
+        self.ready()
+        self.q.enqueue(1,m())
+        original=self.q.db.execute("SELECT body FROM queue").fetchone()[0]
+        for body in ("not-json", json.dumps(m("different-id"))):
+            with self.subTest(body=body):
+                self.q.db.execute("UPDATE queue SET body=?",(body,))
+                before=self.path.read_bytes()
+                try:
+                    with self.assertRaises(ValueError):
+                        self.q.continuity_snapshot(SCOPE,1)
+                    self.assertEqual(before,self.path.read_bytes())
+                    self.assertFalse(self.q.db.in_transaction)
+                finally:
+                    self.q.db.execute("UPDATE queue SET body=?",(original,))
+        self.assertEqual(self.receipt()["state"],"local-changes-pending")

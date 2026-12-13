@@ -696,6 +696,31 @@ class Queue:
                     raise ValueError("invalid continuity inventory")
                 counts[status]+=count
                 total+=count
+            # The status alone is not evidence of a consistent retained receipt.
+            # Bound the inventory before reading bodies, then validate the same
+            # canonical mutation and receipt invariants as the write path.
+            size=self.db.execute(
+                "SELECT coalesce(sum(length(CAST(body AS BLOB))),0) FROM queue"
+            ).fetchone()[0]
+            if not integer(size) or size>MAX_BYTES:
+                raise ValueError("invalid continuity inventory size")
+            receipt_positions=set()
+            for mid,row_epoch,body,status,cursor,revision in self.db.execute(
+                    "SELECT id,epoch,body,status,receipt_cursor,receipt_revision FROM queue"):
+                try:
+                    value=json.loads(body)
+                    if type(body) is not str or mutation(value)!=body or value["id"]!=mid:
+                        raise ValueError("invalid retained mutation")
+                except (ValueError, TypeError, RecursionError):
+                    raise ValueError("invalid continuity mutation") from None
+                if status=="acked":
+                    position=(row_epoch,cursor)
+                    if (not integer(cursor,1) or not integer(revision,1)
+                            or revision!=value["base"]+1 or position in receipt_positions):
+                        raise ValueError("invalid continuity receipt")
+                    receipt_positions.add(position)
+                elif cursor is not None or revision is not None:
+                    raise ValueError("unexpected continuity receipt")
             frozen=self._dispatch_ids(epoch)
             attempt=self.db.execute("SELECT completed FROM dispatch_attempt WHERE singleton=1").fetchone()
             outstanding=0 if frozen is None else len(frozen)

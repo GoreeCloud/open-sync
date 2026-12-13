@@ -148,3 +148,21 @@ custody or production authorization. Normal SQLite connection lifecycle
 and filesystem metadata effects are separate from logical read-only
 observation. Existing owner-private storage threat model and independent
 acceptance gates apply. No new dependency or schema migration.
+
+### Retained receipt consistency
+
+The snapshot rejects malformed retained mutation bodies, mismatched mutation
+identifiers, bodies exceeding the existing aggregate byte budget, missing or
+invalid acknowledged receipt metadata, duplicate receipt cursors within an
+epoch, and receipt fields attached to unacknowledged rows. Cursor reuse in a
+different recovery epoch remains legitimate. These checks run inside the same
+read transaction and never repair or erase an inconsistent queue. This is
+structural validation only, not authenticated receipts, cryptographic
+integrity, or proof of remote durability.
+
+Regression: the previous snapshot could report locally settled after a
+synthetic acknowledged row lost its receipt cursor. Tests also reproduce
+incorrect revision, duplicate cursor and status/receipt disagreement. The
+diagnostic now refuses those inventories without modifying the database.
+Preserve inconsistent files privately and investigate using the existing
+recovery authority; do not fabricate receipts.
