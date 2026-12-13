@@ -1,6 +1,8 @@
 from dataclasses import replace
 from pathlib import Path
 import secrets
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -95,3 +97,38 @@ class AdmissionTests(unittest.TestCase):
         with self.a.tx():self.a.db.execute("UPDATE witness SET digest=?",("0"*64,))
         with self.assertRaisesRegex(ValueError,"witness mismatch"):self.accept(envelope)
         self.assertEqual(self.applied,[])
+
+    def test_both_stores_locked_through_admission_callback(self):
+        root=Path(self.temp.name)
+        paths=[str(root/"authority"/"a.sqlite"),str(root/"witness"/"w.sqlite")]
+        # An independent process attempts to obtain a write transaction on
+        # each real synthetic store, without changing either database.
+        code="""import sqlite3,sys
+from contextlib import closing
+for path in sys.argv[1:]:
+    with closing(sqlite3.connect(path,timeout=0,isolation_level=None)) as db:
+        try:
+            db.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):
+                raise
+            print("locked")
+        else:
+            db.execute("ROLLBACK")
+            print("available")
+"""
+        def probe():
+            result=subprocess.run([sys.executable,"-B","-c",code,*paths],
+                                  check=True,capture_output=True,text=True,timeout=5)
+            return result.stdout.splitlines()
+        self.assertEqual(probe(),["available","available"])
+        envelope=self.envelope()
+        def apply(snapshot):
+            self.assertEqual(probe(),["locked","locked"])
+            self.applied.append(snapshot)
+        self.assertEqual(self.admission.admit(self.a,envelope,apply,self.close),envelope.snapshot)
+        self.assertEqual(probe(),["available","available"])
+        self.assertEqual(self.applied,[envelope.snapshot])
+        self.assertEqual(self.closed,0)
+        self.a.replace_grants(1,[D1])
+        self.assertEqual(self.accept(self.envelope()).grants,(D1,))

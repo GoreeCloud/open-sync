@@ -166,3 +166,26 @@ incorrect revision, duplicate cursor and status/receipt disagreement. The
 diagnostic now refuses those inventories without modifying the database.
 Preserve inconsistent files privately and investigate using the existing
 recovery authority; do not fabricate receipts.
+
+## Bounded recovery ledger admission and cross-process lock qualification
+
+RecoveryAuthority validates the SQLite storage type and serialized grant
+snapshot byte length (maximum 2 MiB) before returning it to the Python
+decoder, and fetches at most two singleton rows. Malformed JSON, excessive
+nesting and invalid grants are rejected using generic errors. The maximum
+valid 128-principal, 32-collection-per-principal inventory still round-trips
+with full-length identifiers. This bounds Python decoding input, not total
+SQLite engine I/O, disk size or hostile-file resource use.
+
+Regression evidence: oversized synthetic text and BLOB grant values reached
+the decoder in the earlier reference before being rejected. They now fail
+before decoding; failed reads leave both the damaged value and transaction
+state unchanged. Preserve such evidence and do not automatically reprovision.
+
+The recovery admission suite also uses an independent process to attempt
+BEGIN IMMEDIATE on each actual synthetic database. Both stores are writable
+before admission, reject competing write transactions while the trusted
+reconciliation callback is running, and allow writes after admission ends.
+A subsequent witnessed revocation is admitted using a fresh challenge.
+This qualifies local SQLite transaction exclusion, not a distributed writer
+fence, independent physical custody, or the lifetime of an external gateway.
