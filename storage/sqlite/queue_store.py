@@ -22,6 +22,11 @@ def ident(value):
 def integer(value, minimum=0):
     return type(value) is int and minimum <= value <= MAX_INT
 
+def receipt_position(cursor,revision):
+    """Reference history bounds shared by inbound and retained receipts."""
+    return (integer(cursor,1) and integer(revision,1)
+            and revision<=cursor<=MAX_EVENTS)
+
 def mutation(value):
     if not isinstance(value, dict) or set(value) != {"id","record","base","schema","op","payload"}:
         raise ValueError("invalid mutation")
@@ -558,7 +563,7 @@ class Queue:
         """Only an authenticated durable server ACK may call this in a future SDK.
         This reference accepts synthetic receipt tuples (mutation_id,cursor,revision).
         """
-        if not isinstance(receipts,list) or not 1<=len(receipts)<=32 or any(not isinstance(x,(tuple,list)) or len(x)!=3 or not ident(x[0]) or not integer(x[1],1) or not integer(x[2],1) for x in receipts):
+        if not isinstance(receipts,list) or not 1<=len(receipts)<=32 or any(not isinstance(x,(tuple,list)) or len(x)!=3 or not ident(x[0]) or not receipt_position(x[1],x[2]) for x in receipts):
             raise ValueError("invalid receipts")
         if len({x[0] for x in receipts})!=len(receipts):
             raise ValueError("duplicate receipts")
@@ -715,7 +720,7 @@ class Queue:
                     raise ValueError("invalid continuity mutation") from None
                 if status=="acked":
                     position=(row_epoch,cursor)
-                    if (not integer(cursor,1) or not integer(revision,1)
+                    if (not receipt_position(cursor,revision)
                             or revision!=value["base"]+1 or position in receipt_positions):
                         raise ValueError("invalid continuity receipt")
                     receipt_positions.add(position)

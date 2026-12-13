@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from queue_store import Queue, MAX_ITEMS
+from queue_store import Queue, MAX_ITEMS, MAX_EVENTS
 
 SCOPE=("fixture-instance","account","device","browser","default","settings")
 def m(mid="one",base=0,record="r",payload="01"):
@@ -607,5 +607,37 @@ sys.exit(0)
         finally:
             db.close()
         self.q=Queue(self.path,SCOPE,1);self.q.claim_dispatch()
+
+    def _receipt_bounds_fixture(self):
+        self.ready()
+        self.q.enqueue(1,m())
+        self.q.enqueue(1,m("two",base=2,record="other"))
+        token,_=self.q.issue_attempt(1)
+        return token
+
+    def _assert_invalid_receipts_preserve_batch(self,receipts):
+        token=self._receipt_bounds_fixture()
+        before=self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.q.acknowledge(SCOPE,1,receipts,attempt=token)
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertFalse(self.q.db.in_transaction)
+        self.assertEqual(self.q.statuses(),[("one",1,"pending"),("two",1,"pending")])
+        self.q.acknowledge(SCOPE,1,[("one",MAX_EVENTS,1),("two",3,3)],attempt=token)
+        self.assertEqual(self.q.statuses(),[("one",1,"acked"),("two",1,"acked")])
+
+    def test_receipt_cursor_above_reference_history_refused(self):
+        self._assert_invalid_receipts_preserve_batch([("one",MAX_EVENTS+1,1),("two",4,3)])
+
+    def test_receipt_revision_above_cursor_refused(self):
+        self._assert_invalid_receipts_preserve_batch([("one",2,1),("two",1,3)])
+
+    def test_receipt_replay_may_be_out_of_cursor_order(self):
+        token=self._receipt_bounds_fixture()
+        # A replay may follow a newer receipt in the same returned batch.
+        valid=[("one",MAX_EVENTS,1),("two",3,3)]
+        self.q.acknowledge(SCOPE,1,valid,attempt=token)
+        self.q.acknowledge(SCOPE,1,valid,attempt=token)
+        self.assertEqual(self.q.statuses(),[("one",1,"acked"),("two",1,"acked")])
 
 if __name__=="__main__":unittest.main()

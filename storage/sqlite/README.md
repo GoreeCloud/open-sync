@@ -189,3 +189,17 @@ reconciliation callback is running, and allow writes after admission ends.
 A subsequent witnessed revocation is admitted using a fresh challenge.
 This qualifies local SQLite transaction exclusion, not a distributed writer
 fence, independent physical custody, or the lifetime of an external gateway.
+
+### Receipt history bounds
+
+The synthetic Rust and PostgreSQL reference histories cap each collection at
+2,048 events. Each event increases exactly one record revision by one, so a
+valid receipt satisfies 1 <= revision <= cursor <= 2048. The SQLite ACK
+admission and continuity snapshot now share this check. A malformed batch is
+refused before receipt persistence; its exact pending dispatch remains
+available for retry. An impossible retained receipt prevents a locally-settled
+observation and is not repaired automatically. Exact duplicate ACKs and
+nonmonotonic cursor order in mixed replay/new batches remain supported.
+This is reference protocol consistency, not authenticated receipt provenance
+or proof of convergence. Production history retention and cursor formats
+require a separately qualified contract.
