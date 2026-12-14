@@ -1,7 +1,7 @@
 # GoreeCloud Open Sync
 
-**Internal document revision:** rev.1 (first controlled baseline)  
-**Last edited:** 2026-12-09T09:39:32-06:00
+**Internal document revision:** rev.2  
+**Last edited:** 2026-12-09T10:33:36-06:00
 
 Open Sync is the mandatory platform for cloud-based application-state synchronization across the GoreeCloud ecosystem. Effective December 8, 2026, it is officially the sixth Mandatory Integrated Platform System (MIPS), alongside GoreeCloud UI, GoreeCloud Mesh, GoreeCloud Identity, Wardveil, and GoreeShield. Applicable consumers must establish verified integration or document an evidence-backed non-applicability determination before Anchor eligibility; this designation does not certify production readiness. I am building it as a native, open-source, self-hostable service with a web control center, first-party SDKs, and a CLI.
 
@@ -47,3 +47,6 @@ The same SQLite client conformance harness now exercises the real PostgreSQL-bac
 
 
 **Instance-bound recovery candidate:** the synthetic Rust gateway requires an explicit trusted instance identifier and binds sessions, cursors and queued batches to it. SQLite queue scope now requires instance/account/device/app/profile/collection; existing five-field queues are rejected without automatic migration or deletion. A separate trusted backend per instance remains mandatory; shared storage, authenticated transport, restore provenance and real deployment remain unqualified. See [instance isolation](docs/INSTANCE-ISOLATION.md).
+
+
+**Inbound source-scope safeguard:** the SQLite reference requires explicit source scope on inbound pages, delta, bootstrap ACK, mutation receipts and conflict reports. Exact scope is checked inside the mutation transaction. Trusted authenticated source resolution remains a prerequisite, not supplied by this reference.
