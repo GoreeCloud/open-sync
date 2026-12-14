@@ -16,3 +16,9 @@ The v1 migration preserves queued rows but invalidates readiness, requiring a ne
 ## Incremental replica
 
 After current-epoch bootstrap acknowledgment, apply_delta validates the exact checkpoint and contiguous revisions, applies events directly to the replica, and advances its cursor in a single transaction. Pending work is not altered. A malformed page rolls back all changes. The replica is a committed prefix, not proof of full catch-up; incremental pages retain readiness, and stale outgoing mutations still require server revision checks. The local fixture supports retry from previously issued in-memory cursors while its process survives. Server restart, durable cursor tokens, authenticated pages, stable high-water marks, actual application state and encryption remain outside this synthetic contract.
+
+## Queue ancestor validation candidate
+
+The queue now walks the absolute directory ancestry with directory file descriptors and O_NOFOLLOW. It refuses parent traversal, symlink ancestors, ancestors owned by unrelated users, and group/world-writable ancestors other than root-owned sticky directories such as /tmp. The immediate parent must still be private and owner-controlled. Existing database and SQLite sidecar files must be private, regular, single-link files; legitimate rollback journals are retained for recovery. Regression tests cover ancestor aliases, writable ancestors, traversal and a legitimate private nested directory.
+
+This is Linux synthetic-reference hardening, not a confined SQLite VFS. SQLite still opens its database and journals by pathname after validation; same-UID/root concurrent replacement and hostile filesystem behavior are not qualified. The caller must exclusively control the private directory tree; these checks do not substitute for application sandboxing, separate OS identities, encryption, or production SDK qualification. Never claim concurrent path-swap protection from this validation.
