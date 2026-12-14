@@ -8,7 +8,7 @@ import unittest
 import uuid
 
 from test_client_gateway import Integration, m
-from recovery_authority import RecoveryAuthority
+from recovery_witness import WitnessedAuthority
 
 CID=sys.argv.pop(1)
 IMAGE="postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
@@ -118,7 +118,7 @@ class Persistent(Integration):
             self.stop_database();self.start_database()
         finally:
             a.close()
-        a=RecoveryAuthority(path,self.scope[0])
+        a=WitnessedAuthority(*path,self.scope[0])
         try:
             floor=a.current().epoch
             self.restart_gateway(floor)
