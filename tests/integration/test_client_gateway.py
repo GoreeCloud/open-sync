@@ -228,4 +228,24 @@ class Integration(unittest.TestCase):
         self.assertIn('current_revision: 1',response)
         self.assertIn('committed_revision: 1',response)
 
+    def test_lost_receipt_retry_excludes_newly_queued_work(self):
+        self.bootstrap()
+        self.q.enqueue(1,m("first"))
+        self.q.enqueue(1,m("second",1))
+        batch=self.q.next_batch(1)
+        receipts=self.send(batch)
+        self.assertEqual(receipts,[("first",1,1),("second",2,2)])
+        self.q.enqueue(1,m("later",2))
+        self.reopen()
+        self.assertEqual(self.q.next_batch(1),batch)
+        with self.assertRaises(ValueError):
+            self.q.acknowledge(self.scope,1,receipts[:1])
+        self.assertEqual(self.send(self.q.next_batch(1)),receipts)
+        self.q.acknowledge(self.scope,1,receipts)
+        later=self.q.next_batch(1)
+        self.assertEqual(later,[m("later",2)])
+        self.q.acknowledge(self.scope,1,self.send(later))
+        self.assertEqual(self.q.next_batch(1),[])
+        self.assertEqual(self.call("bootstrap d2"),"ok 3 3")
+
 if __name__=="__main__":unittest.main()

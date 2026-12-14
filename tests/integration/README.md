@@ -16,3 +16,7 @@ Ten tests now include three additional scenarios: cross-device incremental updat
 ## Persistent backend conformance
 
 Run from the reviewed checkout via cargo build --locked --offline --examples followed by OPEN_SYNC_GATEWAY_FIXTURE="$PWD/target/debug/examples/postgres_gateway" bash storage/postgres/test.sh. The harness runs the ten existing client scenarios against a fresh synthetic PostgreSQL account scope for each case, plus three persistent-specific cases. The generic Rust fixture shares one PostgreSQL adapter. Database crashes are limited to the harness-owned isolated container. The standard memory suite remains independent. No production endpoints or data.
+
+## Exact batch retry qualification
+
+The shared client scenario commits two mutations, withholds the receipt, enqueues another mutation, reopens SQLite, rejects a partial receipt and retries exactly the original two mutations. The new mutation is issued only after full acknowledgment. The memory and PostgreSQL backend suites both exercise this scenario.
