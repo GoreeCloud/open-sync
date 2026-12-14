@@ -58,36 +58,36 @@ class Persistent(Integration):
     def test_committed_lost_ack_survives_database_crash(self):
         self.bootstrap()
         self.q.enqueue(1,m("durable",payload="deadbeef"))
-        receipt=self.send(self.q.next_batch(1))
+        receipt=self.send(self.issue(1))
         self.assertEqual(receipt,[("durable",1,1)])
         # Do not acknowledge locally. Abruptly restart the same fixture database.
         self.stop_database()
         self.start_database()
         self.reopen()
-        self.assertEqual(self.q.next_batch(1),[m("durable",payload="deadbeef")])
-        retry=self.send(self.q.next_batch(1))
+        self.assertEqual(self.issue(1),[m("durable",payload="deadbeef")])
+        retry=self.send(self.issue(1))
         self.assertEqual(retry,receipt)
-        self.q.acknowledge(self.scope,1,retry)
+        self.ack(self.scope,1,retry)
         self.assertEqual(self.apply_delta_response(1,0,self.call("delta d1 0")),(1,False))
         self.reopen()
         self.assertEqual(self.q.replica_snapshot(1),(1,[("r",1,bytes.fromhex("deadbeef"),0)]))
-        self.assertEqual(self.q.next_batch(1),[])
+        self.assertEqual(self.issue(1),[])
 
     def test_unavailable_database_preserves_queue_and_checkpoint(self):
         self.bootstrap()
         self.q.enqueue(1,m("pending"))
         self.stop_database()
         try:
-            self.assertIn("BackendUncertain",self.send(self.q.next_batch(1)))
+            self.assertIn("BackendUncertain",self.send(self.issue(1)))
             self.assertIn("BackendUncertain",self.call("delta d1 0"))
             self.reopen()
-            self.assertEqual(self.q.next_batch(1),[m("pending")])
+            self.assertEqual(self.issue(1),[m("pending")])
             self.assertEqual(self.q.replica_snapshot(1),(0,[]))
         finally:
             self.start_database()
-        receipt=self.send(self.q.next_batch(1))
+        receipt=self.send(self.issue(1))
         self.assertEqual(receipt,[("pending",1,1)])
-        self.q.acknowledge(self.scope,1,receipt)
+        self.ack(self.scope,1,receipt)
         self.assertEqual(self.apply_delta_response(1,0,self.call("delta d1 0")),(1,False))
 
     def test_database_revocation_denies_even_with_local_gateway_grant(self):
@@ -95,10 +95,10 @@ class Persistent(Integration):
         self.q.enqueue(1,m("pending"))
         sql(f"""UPDATE open_sync.grants SET active=false WHERE device='d1'
         AND scope_id=(SELECT id FROM open_sync.scopes WHERE account='{self.synthetic_account}');""")
-        self.assertIn("Denied",self.send(self.q.next_batch(1)))
+        self.assertIn("Denied",self.send(self.issue(1)))
         self.assertIn("Denied",self.call("delta d1 0"))
         self.reopen()
-        self.assertEqual(self.q.next_batch(1),[m("pending")])
+        self.assertEqual(self.issue(1),[m("pending")])
         self.assertEqual(self.q.replica_snapshot(1),(0,[]))
 
 if __name__=="__main__":

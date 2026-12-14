@@ -230,11 +230,26 @@ fn run<B: StorageBackend>(mut f: Fixture<B>) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     for line in stdin.lock().lines() {
         let line = line?;
-        let result = if line.len() > 4_300_000 {
-            Err("fixture line too large".into())
+        let words = line.split_ascii_whitespace().collect::<Vec<_>>();
+        let (attempt, result) = if line.len() > 4_300_000 {
+            (None, Err("fixture line too large".into()))
+        } else if let ["attempt", token, command @ ..] = words.as_slice() {
+            if token.len() == 64
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && command.first() == Some(&"push")
+            {
+                (Some(*token), f.command(command))
+            } else {
+                (None, Err("invalid attempt envelope".into()))
+            }
         } else {
-            f.command(&line.split_ascii_whitespace().collect::<Vec<_>>())
+            (None, f.command(&words))
         };
+        if let Some(token) = attempt {
+            write!(stdout, "attempt {token} ")?;
+        }
         match result {
             Ok(s) => writeln!(stdout, "{s}")?,
             Err(e) => writeln!(stdout, "err {e}")?,
