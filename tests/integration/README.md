@@ -20,3 +20,5 @@ Run from the reviewed checkout via cargo build --locked --offline --examples fol
 ## Exact batch retry qualification
 
 The shared client scenario commits two mutations, withholds the receipt, enqueues another mutation, reopens SQLite, rejects a partial receipt and retries exactly the original two mutations. The new mutation is issued only after full acknowledgment. The memory and PostgreSQL backend suites both exercise this scenario.
+
+The synthetic fixture emits explicit structured Conflict fields (mutation ID, record, staged and pre-batch revision) instead of parsing Rust Debug output. Both backend suites verify a failure in the second mutation of an atomic batch is durably attributed to that mutation, not the first, and dependent work remains quarantined.
