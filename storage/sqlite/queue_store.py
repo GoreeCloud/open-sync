@@ -97,9 +97,11 @@ class Queue:
         # Do not delete it; refuse unsafe aliases before SQLite opens them.
         for suffix in ("-journal","-wal","-shm"):
             check_existing(Path(str(path)+suffix))
+        created=False
         try:
             fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
             os.close(fd)
+            created=True
         except FileExistsError:
             pass
         check_existing(path)
@@ -112,8 +114,13 @@ class Queue:
             self.db.execute("PRAGMA trusted_schema=OFF")
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA synchronous=FULL")
-            self.db.execute("PRAGMA journal_mode=DELETE")
+            if self.db.execute("PRAGMA journal_mode").fetchone()!=("delete",):
+                raise ValueError("unexpected queue journal mode")
             with self.tx():
+                # An existing file is never interpreted as a fresh queue.
+                # Validate before CREATE or INSERT can conceal missing state.
+                if not created:
+                    self._validate_existing_schema(scope,epoch)
                 self.db.execute("""CREATE TABLE IF NOT EXISTS meta (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     version INTEGER NOT NULL, scope TEXT NOT NULL,
@@ -165,9 +172,85 @@ class Queue:
                     self.db.execute("UPDATE meta SET version=5,ready=0 WHERE singleton=1")
                 if epoch > stored_epoch:
                     self._advance(epoch)
+                self._validate_existing_schema(scope,epoch)
         except BaseException:
             self.db.close()
             raise
+
+    def _validate_existing_schema(self,scope,requested_epoch):
+        """Structural recovery admission for a trusted private SQLite file.
+
+        No missing state is synthesized from caller metadata. This is not a
+        cryptographic integrity check or an arbitrary hostile-file validator.
+        """
+        if not integer(requested_epoch,1):
+            raise ValueError("invalid requested epoch")
+        versions={
+            1:{"meta","queue"},
+            2:{"meta","queue","replica","staging","checkpoint"},
+            3:{"meta","queue","replica","staging","checkpoint","dispatch"},
+            4:{"meta","queue","replica","staging","checkpoint","dispatch","conflict_detail"},
+            5:{"meta","queue","replica","staging","checkpoint","dispatch","conflict_detail","dispatch_attempt"},
+        }
+        tables={r[0] for r in self.db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")}
+        if "meta" not in tables or "queue" not in tables:
+            raise ValueError("missing queue metadata or storage")
+        if self.db.execute("SELECT 1 FROM sqlite_schema WHERE type IN ('trigger','view') LIMIT 1").fetchone():
+            raise ValueError("unexpected queue schema objects")
+        rows=self.db.execute("SELECT singleton,version,scope,epoch,ready FROM meta").fetchall()
+        if len(rows)!=1:
+            raise ValueError("missing or duplicate queue metadata")
+        singleton,version,stored_scope,epoch,ready=rows[0]
+        if (singleton!=1 or type(version) is not int or version not in versions
+                or tables!=versions[version] or stored_scope!=json.dumps(list(scope))
+                or not integer(epoch,1) or requested_epoch<epoch or ready not in (0,1)):
+            raise ValueError("queue schema, scope or epoch mismatch")
+        if version>=2:
+            checkpoint=self.db.execute("SELECT singleton,epoch,position,started,complete FROM checkpoint").fetchall()
+            if len(checkpoint)!=1:
+                raise ValueError("missing or duplicate checkpoint")
+            one,cp_epoch,pos,started,complete=checkpoint[0]
+            if (one!=1 or cp_epoch!=epoch or not integer(pos) or pos>MAX_EVENTS
+                    or started not in (0,1) or complete not in (0,1)
+                    or (not started and (pos or complete)) or (ready and not (started and complete))):
+                raise ValueError("inconsistent checkpoint")
+            if started:
+                # Each event contributes exactly one record revision, including
+                # tombstones. A completed replica or partial stage is a prefix.
+                table="replica" if complete else "staging"
+                count,total=self.db.execute("SELECT count(*),coalesce(sum(revision),0) FROM "+table).fetchone()
+                if count>pos or total!=pos or self.db.execute(
+                    "SELECT 1 FROM "+table+" WHERE typeof(revision)<>'integer' OR revision<1 OR revision>? LIMIT 1",
+                    (MAX_EVENTS,)).fetchone():
+                    raise ValueError("checkpoint and replica disagree")
+        if version>=3:
+            ids=self._dispatch_ids(epoch)
+            if ids is not None:
+                rows=self._pending_prefix(epoch,len(ids))
+                if [(mid,status) for mid,status,_ in rows]!=[(mid,"pending") for mid in ids]:
+                    raise ValueError("dispatch no longer matches pending queue")
+        if version>=4 and self.db.execute("PRAGMA foreign_key_check").fetchone():
+            raise ValueError("broken queue foreign key")
+        if version>=5:
+            attempts=self.db.execute("SELECT singleton,epoch,owner,token,ids,completed FROM dispatch_attempt").fetchall()
+            if len(attempts)>1:
+                raise ValueError("duplicate dispatch attempt")
+            if attempts:
+                one,attempt_epoch,owner,token,encoded,completed=attempts[0]
+                ids=json.loads(encoded)
+                if (one!=1 or attempt_epoch!=epoch or not ready
+                        or any(type(x) is not str or re.fullmatch(r"[0-9a-f]{64}",x) is None for x in (owner,token))
+                        or type(ids) is not list or not 1<=len(ids)<=32
+                        or not all(ident(mid) for mid in ids) or len(set(ids))!=len(ids)
+                        or completed not in (0,1)):
+                    raise ValueError("inconsistent attempt metadata")
+                frozen=self._dispatch_ids(epoch)
+                if not completed and frozen!=ids:
+                    raise ValueError("attempt lost its dispatch boundary")
+                if completed and (frozen is not None or any(
+                    self.db.execute("SELECT epoch,status FROM queue WHERE id=?",(mid,)).fetchone()!=(epoch,"acked")
+                    for mid in ids)):
+                    raise ValueError("completed attempt lost its receipts")
 
     @contextlib.contextmanager
     def tx(self):
@@ -284,6 +367,7 @@ class Queue:
 
     def advance(self,epoch):
         with self.tx():
+            self._validate_existing_schema(self._scope,epoch)
             if not integer(epoch,1) or epoch <= self._meta()[0]:
                 raise ValueError("non-increasing epoch")
             self._advance(epoch)
@@ -291,6 +375,7 @@ class Queue:
     def begin_bootstrap(self,epoch):
         """Start a fresh zero-origin snapshot; old queued mutations are preserved."""
         with self.tx():
+            self._validate_existing_schema(self._scope,epoch)
             if not integer(epoch,1) or epoch!=self._meta()[0]:
                 raise ValueError("stale bootstrap")
             self.db.execute("UPDATE meta SET ready=0 WHERE singleton=1")
@@ -332,6 +417,7 @@ class Queue:
         """Stage bootstrap pages and publish the complete snapshot atomically."""
         self._validate_page(epoch,after,events,next_cursor,has_more)
         with self.tx():
+            self._validate_existing_schema(self._scope,epoch)
             self._require_source(source_scope)
             checkpoint=self.db.execute("SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
             if self._meta()[0]!=epoch or checkpoint!=(epoch,after,1,0):
@@ -350,6 +436,7 @@ class Queue:
         """
         self._validate_page(epoch,after,events,next_cursor,has_more)
         with self.tx():
+            self._validate_existing_schema(self._scope,epoch)
             self._require_source(source_scope)
             checkpoint=self.db.execute("SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
             if self._meta()!=(epoch,1) or checkpoint!=(epoch,after,1,1):
@@ -360,6 +447,7 @@ class Queue:
     def acknowledge_bootstrap(self,source_scope,epoch,cursor):
         """Enable dispatch only after a complete local commit and synthetic server ACK."""
         with self.tx():
+            self._validate_existing_schema(self._scope,epoch)
             self._require_source(source_scope)
             if not integer(epoch,1) or not integer(cursor) or epoch!=self._meta()[0]:
                 raise ValueError("stale bootstrap")
@@ -371,6 +459,7 @@ class Queue:
     def replica_snapshot(self,epoch):
         """Return the fully committed synthetic snapshot; incomplete snapshots stay hidden."""
         with self.tx():
+            self._validate_existing_schema(self._scope,epoch)
             current,position,started,complete=self.db.execute("SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
             if not integer(epoch,1) or current!=epoch or self._meta()[0]!=epoch or not started or not complete:
                 raise ValueError("complete replica required")
@@ -392,6 +481,7 @@ class Queue:
     def enqueue(self,epoch,value):
         body=mutation(value)
         with self.tx():
+            self._validate_existing_schema(self._scope,epoch)
             if not integer(epoch,1) or epoch!=self._meta()[0]:
                 raise ValueError("stale enqueue")
             return self._insert(epoch,body)
@@ -418,6 +508,7 @@ class Queue:
             raise ValueError("batch limit")
         with self.tx():
             self._require_dispatch_owner()
+            self._validate_existing_schema(self._scope,epoch)
             self._require_source(self._scope)
             if not integer(epoch,1) or self._meta()!=(epoch,1):
                 raise ValueError("bootstrap required or stale epoch")
@@ -473,6 +564,7 @@ class Queue:
             raise ValueError("duplicate receipts")
         with self.tx():
             self._require_dispatch_owner()
+            self._validate_existing_schema(self._scope,epoch)
             self._require_source(source_scope)
             if not integer(epoch,1) or self._meta()!=(epoch,1):
                 raise ValueError("stale acknowledgment")
@@ -513,6 +605,7 @@ class Queue:
             raise ValueError("invalid conflict detail")
         with self.tx():
             self._require_dispatch_owner()
+            self._validate_existing_schema(self._scope,epoch)
             self._require_source(source_scope)
             if not integer(epoch,1) or self._meta()!=(epoch,1):
                 raise ValueError("stale conflict")
@@ -554,6 +647,7 @@ class Queue:
             raise ValueError("new mutation id required")
         with self.tx():
             self._require_dispatch_owner()
+            self._validate_existing_schema(self._scope,epoch)
             if not integer(epoch,1) or self._meta()!=(epoch,1):
                 raise ValueError("bootstrap required")
             if self._dispatch_ids(epoch) is not None:

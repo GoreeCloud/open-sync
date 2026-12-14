@@ -236,7 +236,7 @@ os._exit(17)
     def test_legacy_schema_migration_forces_bootstrap(self):
         self.q.enqueue(1,m());self.ready()
         with self.q.tx():
-            for table in ("replica","staging","checkpoint"):
+            for table in ("dispatch_attempt","conflict_detail","dispatch","replica","staging","checkpoint"):
                 self.q.db.execute("DROP TABLE "+table)
             self.q.db.execute("UPDATE meta SET version=1,ready=1")
         self.reopen()
@@ -338,7 +338,8 @@ os._exit(17)
     def test_v2_dispatch_migration_preserves_pending_ids(self):
         self.ready();self.q.enqueue(1,m())
         with self.q.tx():
-            self.q.db.execute("DROP TABLE dispatch")
+            for table in ("dispatch_attempt","conflict_detail","dispatch"):
+                self.q.db.execute("DROP TABLE "+table)
             self.q.db.execute("UPDATE meta SET version=2")
         self.reopen()
         with self.assertRaises(ValueError):self.issue(self.q,1)
@@ -387,7 +388,8 @@ os._exit(17)
         self.ready();self.q.enqueue(1,m("first"));self.issue(self.q,1)
         self.q.enqueue(1,m("later",1))
         with self.q.tx():
-            self.q.db.execute("DROP TABLE conflict_detail")
+            for table in ("dispatch_attempt","conflict_detail"):
+                self.q.db.execute("DROP TABLE "+table)
             self.q.db.execute("UPDATE meta SET version=3")
         self.reopen()
         self.assertEqual(self.issue(self.q,1),[m("first")])
@@ -517,5 +519,92 @@ sys.exit(0)
         self.assertEqual(batch,retry)
         self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=new)
         self.assertEqual(self.q.issue_attempt(1)[1],[m("later",1)])
+
+    def test_missing_existing_table_refuses_open_without_repair(self):
+        import sqlite3
+        self.ready();self.q.enqueue(1,m())
+        self.q.issue_attempt(1);self.q.close()
+        for table in ("meta","queue","checkpoint","replica","staging","dispatch","conflict_detail","dispatch_attempt"):
+            copy=self.path.parent/("missing-"+table+".sqlite")
+            copy.write_bytes(self.path.read_bytes());copy.chmod(0o600)
+            with sqlite3.connect(copy) as db:db.execute("DROP TABLE "+table)
+            before=copy.read_bytes()
+            with self.subTest(table=table):
+                with self.assertRaises((ValueError,sqlite3.DatabaseError)):Queue(copy,SCOPE,1)
+                self.assertEqual(copy.read_bytes(),before)
+        self.q=Queue(self.path,SCOPE,1);self.q.claim_dispatch()
+        self.assertEqual(self.q.issue_attempt(1)[1],[m()])
+
+    def test_missing_checkpoint_or_meta_row_refuses_open(self):
+        import sqlite3
+        self.ready();self.q.enqueue(1,m());self.q.close()
+        for table in ("meta","checkpoint"):
+            copy=self.path.parent/(table+"-row.sqlite")
+            copy.write_bytes(self.path.read_bytes());copy.chmod(0o600)
+            with sqlite3.connect(copy) as db:db.execute("DELETE FROM "+table)
+            before=copy.read_bytes()
+            with self.subTest(table=table):
+                with self.assertRaises(ValueError):Queue(copy,SCOPE,1)
+                self.assertEqual(copy.read_bytes(),before)
+        self.q=Queue(self.path,SCOPE,1);self.q.claim_dispatch()
+
+    def test_existing_empty_file_is_not_a_new_queue(self):
+        empty=self.path.parent/"empty.sqlite"
+        empty.touch(mode=0o600)
+        with self.assertRaises(ValueError):Queue(empty,SCOPE,1)
+        self.assertEqual(empty.read_bytes(),b"")
+
+    def test_lost_dispatch_boundary_rejected_before_reissue_or_reopen(self):
+        self.ready();self.q.enqueue(1,m())
+        old,batch=self.q.issue_attempt(1)
+        with self.q.tx():self.q.db.execute("DELETE FROM dispatch")
+        before=self.path.read_bytes()
+        with self.assertRaises(ValueError):self.q.issue_attempt(1)
+        with self.assertRaises(ValueError):self.q.acknowledge(SCOPE,1,[("one",1,1)],attempt=old)
+        with self.assertRaises(ValueError):Queue(self.path,SCOPE,2)
+        with self.assertRaises(ValueError):self.q.advance(2)
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(self.q.statuses(),[("one",1,"pending")])
+
+    def test_missing_applied_record_refuses_dispatch_and_reopen(self):
+        self.q.begin_bootstrap(1)
+        self.q.apply_page(SCOPE,1,0,[self.event(1,1)],1,False)
+        self.q.acknowledge_bootstrap(SCOPE,1,1)
+        self.q.enqueue(1,m("later",1))
+        with self.q.tx():self.q.db.execute("DELETE FROM replica")
+        before=self.path.read_bytes()
+        with self.assertRaises(ValueError):self.q.issue_attempt(1)
+        with self.assertRaises(ValueError):Queue(self.path,SCOPE,1)
+        with self.assertRaises(ValueError):self.q.replica_snapshot(1)
+        with self.assertRaises(ValueError):self.q.begin_bootstrap(1)
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_unexpected_schema_trigger_refused_before_update(self):
+        self.ready();self.q.enqueue(1,m())
+        with self.q.tx():
+            self.q.db.execute("CREATE TRIGGER unexpected AFTER UPDATE ON meta BEGIN DELETE FROM queue; END")
+        before=self.path.read_bytes()
+        with self.assertRaises(ValueError):Queue(self.path,SCOPE,2)
+        with self.assertRaises(ValueError):self.q.advance(2)
+        with self.assertRaises(ValueError):self.q.enqueue(1,m("later"))
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(self.q.statuses(),[("one",1,"pending")])
+
+    def test_unexpected_wal_mode_is_not_silently_changed(self):
+        import sqlite3
+        self.q.close()
+        db=sqlite3.connect(self.path)
+        try:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(),("wal",))
+        finally:
+            db.close()
+        with self.assertRaises(ValueError):Queue(self.path,SCOPE,1)
+        db=sqlite3.connect(self.path)
+        try:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(),("wal",))
+            db.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            db.close()
+        self.q=Queue(self.path,SCOPE,1);self.q.claim_dispatch()
 
 if __name__=="__main__":unittest.main()

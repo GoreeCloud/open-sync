@@ -47,3 +47,5 @@ Candidate precise conflict recovery: durable actual-failure diagnostics, conserv
 Candidate local dispatcher ownership: nonexpiring advisory lock, separate-process contention, ownership transfer preserving issued work, abrupt process-exit recovery and unsafe lock alias refusal.
 
 Candidate dispatch-attempt correlation: durable random attempt identifier, explicit original-response binding, stale-owner/retry/bootstrap rejection, preserved dispatch across schema migration, and synthetic end-to-end correlation regression tests.
+
+Candidate fail-closed queue recovery: validate existing schema/version, checkpoint/replica prefix, dispatch and attempt relationships before migration or synchronization; refuse missing state, unexpected schema objects and unsupported journal mode. No automatic repair or authenticated integrity claim.
