@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from queue_store import Queue, MAX_ITEMS
+from queue_store import Queue, MAX_ITEMS, MAX_EVENTS, MAX_PAYLOAD, MAX_BYTES
 
 SCOPE=("fixture-instance","account","device","browser","default","settings")
 def m(mid="one",base=0,record="r",payload="01"):
@@ -607,5 +607,118 @@ sys.exit(0)
         finally:
             db.close()
         self.q=Queue(self.path,SCOPE,1);self.q.claim_dispatch()
+
+    def _receipt_bounds_fixture(self):
+        self.ready()
+        self.q.enqueue(1,m())
+        self.q.enqueue(1,m("two",base=2,record="other"))
+        token,_=self.q.issue_attempt(1)
+        return token
+
+    def _assert_invalid_receipts_preserve_batch(self,receipts):
+        token=self._receipt_bounds_fixture()
+        before=self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.q.acknowledge(SCOPE,1,receipts,attempt=token)
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertFalse(self.q.db.in_transaction)
+        self.assertEqual(self.q.statuses(),[("one",1,"pending"),("two",1,"pending")])
+        self.q.acknowledge(SCOPE,1,[("one",MAX_EVENTS,1),("two",3,3)],attempt=token)
+        self.assertEqual(self.q.statuses(),[("one",1,"acked"),("two",1,"acked")])
+
+    def test_receipt_cursor_above_reference_history_refused(self):
+        self._assert_invalid_receipts_preserve_batch([("one",MAX_EVENTS+1,1),("two",4,3)])
+
+    def test_receipt_revision_above_cursor_refused(self):
+        self._assert_invalid_receipts_preserve_batch([("one",2,1),("two",1,3)])
+
+    def test_receipt_replay_may_be_out_of_cursor_order(self):
+        token=self._receipt_bounds_fixture()
+        # A replay may follow a newer receipt in the same returned batch.
+        valid=[("one",MAX_EVENTS,1),("two",3,3)]
+        self.q.acknowledge(SCOPE,1,valid,attempt=token)
+        self.q.acknowledge(SCOPE,1,valid,attempt=token)
+        self.assertEqual(self.q.statuses(),[("one",1,"acked"),("two",1,"acked")])
+
+
+    def test_corrupt_replica_rows_refuse_reopen_and_dispatch(self):
+        self.q.begin_bootstrap(1)
+        self.q.apply_page(SCOPE,1,0,[self.event(1,1)],1,False)
+        self.q.acknowledge_bootstrap(SCOPE,1,1)
+        self.q.enqueue(1,m("later",1))
+        for record,payload,deleted in (
+            ("r","text",0),("r",b"",0),("r",None,0),
+            ("r",b"x",1),("r",b"x"*(MAX_PAYLOAD+1),0),
+            ("bad record",b"x",0),("r\x00hidden",b"x",0),
+        ):
+            with self.subTest(record=record,kind=type(payload).__name__,deleted=deleted):
+                self.q.db.execute("UPDATE replica SET record=?,payload=?,deleted=?",(record,payload,deleted))
+                before=self.path.read_bytes()
+                try:
+                    for operation in (lambda:self.q.replica_snapshot(1),
+                                      lambda:self.q.issue_attempt(1),
+                                      lambda:self.q.continuity_snapshot(SCOPE,1),
+                                      lambda:self.q.advance(2)):
+                        with self.assertRaises(ValueError):
+                            operation()
+                        self.assertEqual(self.path.read_bytes(),before)
+                        self.assertFalse(self.q.db.in_transaction)
+                    with self.assertRaises(ValueError):
+                        with closing(Queue(self.path,SCOPE,1)):
+                            pass
+                    self.assertEqual(self.path.read_bytes(),before)
+                finally:
+                    self.q.db.execute("UPDATE replica SET record='r',payload=x'01',deleted=0")
+        self.assertEqual(self.q.replica_snapshot(1),(1,[("r",1,b"\x01",0)]))
+        self.assertEqual(self.q.issue_attempt(1)[1],[m("later",1)])
+
+    def test_corrupt_staging_cannot_be_published(self):
+        self.q.begin_bootstrap(1)
+        self.q.apply_page(SCOPE,1,0,[self.event(1,1)],1,True)
+        self.q.db.execute("UPDATE staging SET payload=NULL")
+        before=self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.q.apply_page(SCOPE,1,1,[],1,False)
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertFalse(self.q.db.in_transaction)
+        self.assertEqual(self.q.db.execute("SELECT count(*) FROM replica").fetchone(),(0,))
+
+    def test_replica_aggregate_budget_checked_before_snapshot(self):
+        self.ready()
+        events=[self.event(i,1,record=f"record{i}") for i in range(1,130)]
+        self.q.apply_delta(SCOPE,1,0,events[:100],100,True)
+        self.q.apply_delta(SCOPE,1,100,events[100:],129,False)
+        self.q.db.execute("UPDATE replica SET payload=zeroblob(?)",(MAX_PAYLOAD,))
+        before=self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.q.replica_snapshot(1)
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertFalse(self.q.db.in_transaction)
+
+    def test_exact_replica_budget_and_hidden_previous_snapshot(self):
+        self.ready()
+        count=MAX_BYTES//MAX_PAYLOAD
+        payload="ab"*MAX_PAYLOAD
+        events=[self.event(i,1,record=f"record{i}",payload=payload) for i in range(1,count+1)]
+        self.q.apply_delta(SCOPE,1,0,events[:100],100,True)
+        self.q.apply_delta(SCOPE,1,100,events[100:],count,False)
+        position,rows=self.q.replica_snapshot(1)
+        self.assertEqual(position,count)
+        self.assertEqual(sum(len(row[2]) for row in rows),MAX_BYTES)
+        self.q.begin_bootstrap(1)
+        self.reopen()
+        with self.assertRaises(ValueError):
+            self.q.replica_snapshot(1)
+        self.q.apply_page(SCOPE,1,0,[self.event(1,1,payload=None,op="delete")],1,False)
+        self.assertEqual(self.q.replica_snapshot(1),(1,[("r",1,None,1)]))
+
+    def test_inactive_stage_must_not_be_ignored(self):
+        self.ready()
+        self.q.db.execute("INSERT INTO staging VALUES('unexpected',1,x'01',0)")
+        before=self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.q.continuity_snapshot(SCOPE,1)
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertFalse(self.q.db.in_transaction)
 
 if __name__=="__main__":unittest.main()

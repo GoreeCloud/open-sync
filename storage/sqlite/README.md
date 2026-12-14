@@ -1,6 +1,7 @@
 # Synthetic SQLite offline mutation queue
 
-**Internal document revision:** rev.1 (first controlled baseline)  
+**Internal document revision:** rev.1 (first controlled baseline)
+
 **Last edited:** 2026-12-09T10:33:36-06:00
 
 This dependency-free Python 3 standard-library reference implements the planned client queue semantics using SQLite. One private database per instance/account/device/app/profile/collection. It retains original mutation identifiers, content and epochs; reopening preserves pending work. SQLite immediate transactions and FULL synchronous mode protect state transitions. A new epoch atomically quarantines old pending/conflict entries and clears bootstrap readiness. Only a current-epoch acknowledged bootstrap admits batches. Receipt handling checks the ordered pending prefix, mutation identity, revision, cursor uniqueness and exact duplicate acknowledgments. Conflicts block later writes; explicit reviewed replacements require a fresh mutation ID and matching record and quarantine other pending work rather than silently reordering dependencies.
@@ -166,3 +167,60 @@ incorrect revision, duplicate cursor and status/receipt disagreement. The
 diagnostic now refuses those inventories without modifying the database.
 Preserve inconsistent files privately and investigate using the existing
 recovery authority; do not fabricate receipts.
+
+## Bounded recovery ledger admission and cross-process lock qualification
+
+RecoveryAuthority validates the SQLite storage type and serialized grant
+snapshot byte length (maximum 2 MiB) before returning it to the Python
+decoder, and fetches at most two singleton rows. Malformed JSON, excessive
+nesting and invalid grants are rejected using generic errors. The maximum
+valid 128-principal, 32-collection-per-principal inventory still round-trips
+with full-length identifiers. This bounds Python decoding input, not total
+SQLite engine I/O, disk size or hostile-file resource use.
+
+Regression evidence: oversized synthetic text and BLOB grant values reached
+the decoder in the earlier reference before being rejected. They now fail
+before decoding; failed reads leave both the damaged value and transaction
+state unchanged. Preserve such evidence and do not automatically reprovision.
+
+The recovery admission suite also uses an independent process to attempt
+BEGIN IMMEDIATE on each actual synthetic database. Both stores are writable
+before admission, reject competing write transactions while the trusted
+reconciliation callback is running, and allow writes after admission ends.
+A subsequent witnessed revocation is admitted using a fresh challenge.
+This qualifies local SQLite transaction exclusion, not a distributed writer
+fence, independent physical custody, or the lifetime of an external gateway.
+
+### Receipt history bounds
+
+The synthetic Rust and PostgreSQL reference histories cap each collection at
+2,048 events. Each event increases exactly one record revision by one, so a
+valid receipt satisfies 1 <= revision <= cursor <= 2048. The SQLite ACK
+admission and continuity snapshot now share this check. A malformed batch is
+refused before receipt persistence; its exact pending dispatch remains
+available for retry. An impossible retained receipt prevents a locally-settled
+observation and is not repaired automatically. Exact duplicate ACKs and
+nonmonotonic cursor order in mixed replay/new batches remain supported.
+This is reference protocol consistency, not authenticated receipt provenance
+or proof of convergence. Production history retention and cursor formats
+require a separately qualified contract.
+
+### Durable replica and staging shape validation
+
+Before reopening, publishing, dispatching, exposing a snapshot or advancing
+recovery state, the reference validates both record tables inside the same
+transaction. Record identifiers must be nonempty ASCII protocol identifiers;
+each live row must contain a nonempty BLOB of at most 65,536 bytes, and a
+tombstone must contain NULL. Revision counts remain bounded by the reference
+history; duplicate records, oversized aggregate payloads (8 MiB per table)
+and unexpected inactive staging rows fail closed. The previous complete
+replica may remain hidden during a new bootstrap, while only the active
+prefix must match the current checkpoint. Valid maximum-sized snapshots and
+tombstones remain supported.
+
+The checks use SQLite metadata, predicates and aggregates without returning
+payload contents to Python. A malformed retained row is not automatically
+deleted, repaired or published. Preserve the inconsistent file and use a
+reviewed recovery procedure. This validates structural consistency for the
+trusted private-file reference, not cryptographic content integrity,
+hostile-file containment, authenticated source provenance or convergence.

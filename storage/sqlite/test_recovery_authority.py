@@ -6,8 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from recovery_authority import RecoveryAuthority, MAX_INT
+from recovery_authority import RecoveryAuthority, MAX_INT, MAX_GRANT_BYTES
 
 D1=("account","d1","browser","default","settings")
 D2=("account","d2","browser","default","settings")
@@ -118,3 +119,40 @@ finally:
             for p in children:
                 if p.poll() is None:p.kill();p.wait(timeout=5)
         self.assertEqual(self.a.current().epoch,1)
+
+    def test_oversized_or_nontext_grants_not_decoded(self):
+        # Only synthetic damaged on-disk values; never modify a real ledger.
+        original=self.a.db.execute("SELECT grants FROM authority").fetchone()[0]
+        for encoded in (" "*(MAX_GRANT_BYTES+1), b"[]"):
+            with self.subTest(kind=type(encoded).__name__):
+                with self.a.tx():
+                    self.a.db.execute("UPDATE authority SET grants=?",(encoded,))
+                before=self.path.read_bytes()
+                try:
+                    with patch("recovery_authority.json.loads",side_effect=AssertionError("invalid value reached decoder")):
+                        with self.assertRaises(ValueError):
+                            self.a.current()
+                    self.assertEqual(self.path.read_bytes(),before)
+                    self.assertFalse(self.a.db.in_transaction)
+                finally:
+                    with self.a.tx():
+                        self.a.db.execute("UPDATE authority SET grants=?",(original,))
+        self.assertEqual(self.a.current().grants,(D1,D2))
+
+    def test_deeply_nested_grants_denied_without_decoder_exception(self):
+        with self.a.tx():
+            self.a.db.execute("UPDATE authority SET grants=?",("["*2000+"]"*2000,))
+        before=self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.a.current()
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertFalse(self.a.db.in_transaction)
+
+    def test_maximum_valid_grant_snapshot_round_trip(self):
+        def ident(prefix,n):
+            return (prefix+str(n)).ljust(96,"x")
+        grants=[(ident("account",i),ident("device",0),ident("app",0),
+                 ident("profile",0),ident("collection",j))
+                for i in range(128) for j in range(32)]
+        self.assertEqual(self.a.replace_grants(0,grants).grants,tuple(sorted(grants)))
+        self.assertEqual(self.a.current().grants,tuple(sorted(grants)))

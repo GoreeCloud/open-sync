@@ -15,6 +15,8 @@ from queue_store import ident, integer, private_parent, MAX_INT
 
 MAX_PRINCIPALS=128
 MAX_COLLECTIONS=32
+# 4096 grants of five 96-byte ASCII identifiers fit within this bound.
+MAX_GRANT_BYTES=2*1024*1024
 
 @dataclass(frozen=True)
 class Snapshot:
@@ -138,13 +140,24 @@ class RecoveryAuthority:
         objects=self.db.execute("SELECT type,name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'").fetchall()
         if objects!=[("table","authority")]:
             raise ValueError("invalid authority schema")
-        rows=self.db.execute("SELECT singleton,version,instance,epoch,grants FROM authority").fetchall()
+        # Filter storage type and serialized size in SQLite before transferring
+        # a damaged value to Python's JSON decoder. Limit the singleton read
+        # as well; a malformed table must not cause an unbounded row fetch.
+        rows=self.db.execute("""SELECT singleton,version,instance,epoch,
+            CASE WHEN typeof(grants)='text' AND
+                length(CAST(grants AS BLOB)) BETWEEN 2 AND ? THEN grants END
+            FROM authority LIMIT 2""",(MAX_GRANT_BYTES,)).fetchall()
         if len(rows)!=1:
-            raise ValueError("missing authority state")
+            raise ValueError("missing or duplicate authority state")
         one,version,instance,epoch,encoded=rows[0]
         if (one,version,instance)!=(1,1,self.instance) or not integer(epoch):
             raise ValueError("authority instance or epoch mismatch")
-        grants=canonical_grants(json.loads(encoded))
+        if type(encoded) is not str:
+            raise ValueError("invalid authority snapshot storage")
+        try:
+            grants=canonical_grants(json.loads(encoded))
+        except (ValueError,TypeError,RecursionError):
+            raise ValueError("invalid authority snapshot") from None
         if encoded!=json.dumps(grants,separators=(",",":")):
             raise ValueError("noncanonical authority snapshot")
         return Snapshot(instance,epoch,grants)
