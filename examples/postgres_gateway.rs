@@ -24,7 +24,7 @@ fn main() {
     };
     let p = Principal::synthetic("bridge", "d1", vec![c.clone()]).unwrap();
     let q = Principal::synthetic("bridge", "d2", vec![c.clone()]).unwrap();
-    let mut g = Gateway::new(FixtureBackend { cid: cid.clone() }, 0);
+    let mut g = Gateway::new(FixtureBackend { cid: cid.clone() }, "fixture-instance", 0).unwrap();
     g.reconcile(1, vec![p.clone(), q.clone()]).unwrap();
     let s = g.synthetic_session("bridge", "d1").unwrap();
     let old = QueuedBatch::synthetic(&s, &c, vec![m("one", 0, Operation::Put(vec![1]))]).unwrap();
@@ -70,7 +70,7 @@ fn main() {
     );
     // Recreate the gateway, preserving the actual PostgreSQL database.
     drop(g);
-    let mut g = Gateway::new(FixtureBackend { cid }, 1);
+    let mut g = Gateway::new(FixtureBackend { cid }, "fixture-instance", 1).unwrap();
     g.reconcile(2, vec![p, q]).unwrap();
     let fresh = g.synthetic_session("bridge", "d1").unwrap();
     assert_eq!(g.push(&fresh, &c, &old), Err(GatewayError::StaleBatch));

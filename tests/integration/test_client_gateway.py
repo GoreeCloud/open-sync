@@ -23,7 +23,7 @@ class Integration(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
         self.path=pathlib.Path(self.temp.name)/"queue.sqlite"
-        self.scope=(self.account(),"d1","browser","default","settings")
+        self.scope=("fixture-instance",self.account(),"d1","browser","default","settings")
         self.q=Queue(self.path,self.scope,1)
         self.proc=subprocess.Popen([str(ROOT/"target"/"debug"/"examples"/"sync_fixture"),*self.fixture_args()],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
         self.assertEqual(self.call("recover 1"),"ok")

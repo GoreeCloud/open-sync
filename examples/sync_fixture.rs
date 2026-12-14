@@ -21,7 +21,7 @@ struct Fixture<B: StorageBackend> {
 impl<B: StorageBackend> Fixture<B> {
     fn new(backend: B, account: String) -> Self {
         Self {
-            gateway: Gateway::new(backend, 0),
+            gateway: Gateway::new(backend, "fixture-instance", 0).unwrap(),
             account,
             collection: Collection {
                 app: "browser".into(),
