@@ -25,6 +25,7 @@ class Integration(unittest.TestCase):
         self.path=pathlib.Path(self.temp.name)/"queue.sqlite"
         self.scope=("fixture-instance",self.account(),"d1","browser","default","settings")
         self.q=Queue(self.path,self.scope,1)
+        self.q.claim_dispatch()
         self.proc=subprocess.Popen([str(ROOT/"target"/"debug"/"examples"/"sync_fixture"),*self.fixture_args()],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
         self.assertEqual(self.call("recover 1"),"ok")
     def tearDown(self):
@@ -89,6 +90,7 @@ class Integration(unittest.TestCase):
     def reopen(self,epoch=1):
         self.q.close()
         self.q=Queue(self.path,self.scope,epoch)
+        self.q.claim_dispatch()
     def test_lost_ack_retry_and_reopen(self):
         self.q.enqueue(1,m("one"))
         self.assertIn("BootstrapRequired",self.send([m("one")]))

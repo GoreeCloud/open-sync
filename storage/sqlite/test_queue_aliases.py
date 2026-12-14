@@ -55,7 +55,7 @@ class QueueAliasTests(unittest.TestCase):
         Queue(self.path,SCOPE,1).close()
 
     def test_reserved_sidecar_database_names_rejected(self):
-        for suffix in ("-journal", "-wal", "-shm"):
+        for suffix in ("-journal", "-wal", "-shm", "-dispatch-lock"):
             candidate=Path(str(self.path)+suffix)
             with self.assertRaises(ValueError):
                 Queue(candidate,SCOPE,1)

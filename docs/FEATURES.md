@@ -43,3 +43,5 @@ Candidate queue hardening validates the directory ancestor chain without followi
 Candidate durable dispatch fencing: exact ordered issuance persists across reopen and new enqueue, full-batch receipt admission, explicit conflict release, epoch quarantine and migration preserving mutation identifiers. Shared memory and PostgreSQL conformance exercises lost-receipt retry with new queued work. No exclusive lease or authenticated delivery proof.
 
 Candidate precise conflict recovery: durable actual-failure diagnostics, conservative dependent-work quarantine, invalid-report rollback, conflict-first review gate and migration preserving outstanding dispatch.
+
+Candidate local dispatcher ownership: nonexpiring advisory lock, separate-process contention, ownership transfer preserving issued work, abrupt process-exit recovery and unsafe lock alias refusal.
