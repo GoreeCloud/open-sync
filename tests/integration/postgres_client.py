@@ -8,6 +8,7 @@ import unittest
 import uuid
 
 from test_client_gateway import Integration, m
+from recovery_authority import RecoveryAuthority
 
 CID=sys.argv.pop(1)
 IMAGE="postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
@@ -100,6 +101,40 @@ class Persistent(Integration):
         self.reopen()
         self.assertEqual(self.issue(1),[m("pending")])
         self.assertEqual(self.q.replica_snapshot(1),(0,[]))
+
+    def test_authority_survives_database_restart_with_stale_database_grants(self):
+        path,a=self.authority()
+        try:
+            self.restart_gateway(a.current().epoch)
+            first=a.reserve(0)
+            self.apply_authority(first)
+            self.bootstrap()
+            self.assertEqual(self.call("bootstrap d2"),"ok 0 0")
+            self.assertEqual(self.send([m("persisted")],device="d2"),[("persisted",1,1)])
+            # Independent revocation is committed before recovery. The database
+            # intentionally retains the old d2 grant and previously committed data.
+            updated=a.replace_grants(1,[first.grants[0]])
+            self.apply_authority(updated)
+            self.stop_database();self.start_database()
+        finally:
+            a.close()
+        a=RecoveryAuthority(path,self.scope[0])
+        try:
+            floor=a.current().epoch
+            self.restart_gateway(floor)
+            self.assertIn("StaleEpoch",self.call("recover-grants 2 d1 d2"))
+            fresh=a.reserve(floor)
+            self.apply_authority(fresh)
+            self.assertEqual(fresh.grants,updated.grants)
+            self.reopen(fresh.epoch)
+            self.assertEqual(self.bootstrap(fresh.epoch),(1,1))
+            self.assertEqual(self.q.replica_snapshot(fresh.epoch),(1,[("r",1,b"\x01",0)]))
+            self.assertTrue(self.call("bootstrap d2").startswith("err "))
+            self.assertEqual(sql(f"""SELECT active FROM open_sync.grants
+                WHERE device='d2' AND scope_id=(SELECT id FROM open_sync.scopes
+                WHERE account='{self.synthetic_account}');"""),"t")
+        finally:
+            a.close()
 
 if __name__=="__main__":
     verify()

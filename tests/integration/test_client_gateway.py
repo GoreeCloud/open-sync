@@ -9,6 +9,7 @@ import sys
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/"storage"/"sqlite"))
 from queue_store import Queue
+from recovery_authority import RecoveryAuthority
 
 def m(mid,base=0,record="r",payload="01",op="put"):
     return dict(id=mid,record=record,base=base,schema=1,op=op,payload=payload)
@@ -49,6 +50,9 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.call("recover 1"),"ok")
     def tearDown(self):
         self.q.close()
+        self.stop_gateway()
+        self.temp.cleanup()
+    def stop_gateway(self):
         self.proc.stdin.close()
         try:
             self.proc.wait(timeout=5)
@@ -56,7 +60,21 @@ class Integration(unittest.TestCase):
             self.proc.kill()
             self.proc.wait(timeout=5)
         self.proc.stdout.close()
-        self.temp.cleanup()
+    def restart_gateway(self,floor):
+        self.stop_gateway()
+        self.proc=subprocess.Popen([str(ROOT/"target"/"debug"/"examples"/"sync_fixture"),"--authority-floor",str(floor),*self.fixture_args()],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
+    def apply_authority(self,snapshot):
+        self.assertEqual(snapshot.instance,self.scope[0])
+        devices=[]
+        for account,device,app,profile,collection in snapshot.grants:
+            self.assertEqual((account,app,profile,collection),(self.account(),*self.scope[3:]))
+            self.assertIn(device,("d1","d2"))
+            devices.append(device)
+        self.assertEqual(self.call(" ".join(["recover-grants",str(snapshot.epoch),*devices])),"ok")
+    def authority(self):
+        path=pathlib.Path(self.temp.name)/"authority.sqlite"
+        grants=[(self.account(),d,*self.scope[3:]) for d in ("d1","d2")]
+        return path,RecoveryAuthority.provision(path,self.scope[0],grants)
     def call(self,cmd):
         self.proc.stdin.write(cmd+"\n")
         self.proc.stdin.flush()
@@ -303,5 +321,39 @@ class Integration(unittest.TestCase):
         self.assertEqual(fresh,delayed)
         self.ack(self.scope,1,fresh)
         self.assertEqual(self.issue(1),[m("later",1)])
+
+    def test_independent_authority_reserves_epochs_and_preserves_revocation(self):
+        path,a=self.authority()
+        try:
+            self.restart_gateway(a.current().epoch)
+            first=a.reserve(0)
+            self.apply_authority(first)
+            self.assertEqual(first.epoch,1)
+            self.bootstrap()
+            self.q.enqueue(1,m("old"))
+            old=self.issue(1)
+            current=a.replace_grants(1,[first.grants[0]])
+            self.apply_authority(current)
+            self.reopen(2);self.bootstrap(2)
+            self.assertIn("StaleBatch",self.send(old,1))
+            self.assertTrue(self.call("bootstrap d2").startswith("err "))
+        finally:
+            a.close()
+        a=RecoveryAuthority(path,self.scope[0])
+        try:
+            floor=a.current().epoch
+            self.restart_gateway(floor)
+            self.assertIn("StaleEpoch",self.call("recover-grants 2 d1 d2"))
+            fresh=a.reserve(floor)
+            self.assertEqual(fresh.grants,current.grants)
+            self.apply_authority(fresh)
+            self.reopen(3);self.bootstrap(3)
+            self.assertTrue(self.call("bootstrap d2").startswith("err "))
+            self.assertEqual(self.q.statuses(),[("old",1,"quarantined")])
+            self.apply_authority(a.replace_grants(3,[]))
+            self.assertTrue(self.call("bootstrap d1").startswith("err "))
+            self.assertTrue(self.call("bootstrap d2").startswith("err "))
+        finally:
+            a.close()
 
 if __name__=="__main__":unittest.main()

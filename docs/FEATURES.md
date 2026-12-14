@@ -49,3 +49,5 @@ Candidate local dispatcher ownership: nonexpiring advisory lock, separate-proces
 Candidate dispatch-attempt correlation: durable random attempt identifier, explicit original-response binding, stale-owner/retry/bootstrap rejection, preserved dispatch across schema migration, and synthetic end-to-end correlation regression tests.
 
 Candidate fail-closed queue recovery: validate existing schema/version, checkpoint/replica prefix, dispatch and attempt relationships before migration or synchronization; refuse missing state, unexpected schema objects and unsupported journal mode. No automatic repair or authenticated integrity claim.
+
+Candidate independent recovery ledger: explicitly provisioned instance-bound epoch and complete scoped grant snapshot, transactional compare-and-swap reservation, explicit reviewed grant replacement, restart/abrupt-exit persistence and concurrent reservation denial. Synthetic gateway receives independent minimum floor and explicit current grants; no production authority, distributed fencing or protection from rollback of the ledger itself.
