@@ -1,6 +1,7 @@
 # Synthetic SQLite offline mutation queue
 
-**Internal document revision:** rev.1 (first controlled baseline)  
+**Internal document revision:** rev.1 (first controlled baseline)
+
 **Last edited:** 2026-12-09T10:33:36-06:00
 
 This dependency-free Python 3 standard-library reference implements the planned client queue semantics using SQLite. One private database per instance/account/device/app/profile/collection. It retains original mutation identifiers, content and epochs; reopening preserves pending work. SQLite immediate transactions and FULL synchronous mode protect state transitions. A new epoch atomically quarantines old pending/conflict entries and clears bootstrap readiness. Only a current-epoch acknowledged bootstrap admits batches. Receipt handling checks the ordered pending prefix, mutation identity, revision, cursor uniqueness and exact duplicate acknowledgments. Conflicts block later writes; explicit reviewed replacements require a fresh mutation ID and matching record and quarantine other pending work rather than silently reordering dependencies.
