@@ -122,11 +122,18 @@ class WitnessedAuthority:
                 or epoch!=snapshot.epoch or digest!=fingerprint(snapshot)):
             raise ValueError("recovery witness mismatch")
 
-    def current(self):
+    @contextlib.contextmanager
+    def locked_snapshot(self):
+        # Trusted bounded local admission callbacks only. Never call back
+        # into the authority while these transactions are held.
         with self.authority.tx():
             snapshot=self.authority._read()
             with self.tx():
                 self._match(snapshot)
+                yield snapshot
+
+    def current(self):
+        with self.locked_snapshot() as snapshot:
             return snapshot
 
     def reserve(self,expected_epoch):

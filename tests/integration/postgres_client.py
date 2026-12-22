@@ -107,14 +107,14 @@ class Persistent(Integration):
         try:
             self.restart_gateway(a.current().epoch)
             first=a.reserve(0)
-            self.apply_authority(first)
+            self.apply_authority(a,first)
             self.bootstrap()
             self.assertEqual(self.call("bootstrap d2"),"ok 0 0")
             self.assertEqual(self.send([m("persisted")],device="d2"),[("persisted",1,1)])
             # Independent revocation is committed before recovery. The database
             # intentionally retains the old d2 grant and previously committed data.
             updated=a.replace_grants(1,[first.grants[0]])
-            self.apply_authority(updated)
+            self.apply_authority(a,updated)
             self.stop_database();self.start_database()
         finally:
             a.close()
@@ -124,7 +124,7 @@ class Persistent(Integration):
             self.restart_gateway(floor)
             self.assertIn("StaleEpoch",self.call("recover-grants 2 d1 d2"))
             fresh=a.reserve(floor)
-            self.apply_authority(fresh)
+            self.apply_authority(a,fresh)
             self.assertEqual(fresh.grants,updated.grants)
             self.reopen(fresh.epoch)
             self.assertEqual(self.bootstrap(fresh.epoch),(1,1))
