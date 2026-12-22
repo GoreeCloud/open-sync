@@ -127,3 +127,42 @@ The dedicated container reference uses `service_lease.ServiceLease` around the c
 Ordinary startup never removes an existing endpoint. After the trusted supervisor confirms the previous process is stopped, explicit recovery under the held lease accepts only an owner-owned single-link socket, requires a bounded connection probe returning ECONNREFUSED (not a timeout, arbitrary connection error or live listener), rechecks the lease and endpoint inode, and removes that specific stale socket before bind. Non-socket files, aliases, live listeners and replaced lease paths are refused. The reference assumes a trusted host/daemon, dedicated storage identity and local filesystem; noncooperating same-UID processes may still race pathname checks. Do not expose recovery as application IPC or automatically unlink after a failed bind. A missing queue is not recreated by restart.
 
 The existing dedicated service fixture now tests a competing cooperative owner while the first service is live, actual SIGKILL after durable replay, ordinary startup refusing the retained stale endpoint, explicit recovery and exact replay against the retained private data volume. The recovered service stops gracefully, and the owner-only audit verifies the original mutation. No production service, automatic orchestration or host account changes. The separate hot-journal fixture continues to qualify interrupted transactions; the dedicated service kill occurs after a known committed mutation, not during an unknown commit.
+
+## GoreeCloud signature capability — Family Continuity Snapshot
+
+Owner-side synthetic diagnostic on an existing Queue connection:
+continuity_snapshot(source_scope, epoch). Reuses scope, schema and epoch
+checks in a single SQLite read transaction. No constructor, migration,
+enqueue, dispatch, acknowledgement, recovery reservation or repair is
+performed by the method. Reports bounded aggregate queue status counts,
+bootstrap checkpoint state, frozen mutation count and incomplete attempt
+presence. Explicit review (conflict or quarantine) takes precedence over
+unresolved receipts, incomplete bootstrap and pending local changes.
+Locally settled means an acknowledged local checkpoint and no unresolved
+local queued work, not remote convergence. No mutation IDs, record IDs,
+payloads, attempt tokens, scope identifiers or paths in the receipt.
+The owner must not expose this method as application IPC or infer consent
+from a receipt. No per-family aggregate, authenticated Identity or privacy
+policy, remote durability, actual application restoration, cryptographic
+custody or production authorization. Normal SQLite connection lifecycle
+and filesystem metadata effects are separate from logical read-only
+observation. Existing owner-private storage threat model and independent
+acceptance gates apply. No new dependency or schema migration.
+
+### Retained receipt consistency
+
+The snapshot rejects malformed retained mutation bodies, mismatched mutation
+identifiers, bodies exceeding the existing aggregate byte budget, missing or
+invalid acknowledged receipt metadata, duplicate receipt cursors within an
+epoch, and receipt fields attached to unacknowledged rows. Cursor reuse in a
+different recovery epoch remains legitimate. These checks run inside the same
+read transaction and never repair or erase an inconsistent queue. This is
+structural validation only, not authenticated receipts, cryptographic
+integrity, or proof of remote durability.
+
+Regression: the previous snapshot could report locally settled after a
+synthetic acknowledged row lost its receipt cursor. Tests also reproduce
+incorrect revision, duplicate cursor and status/receipt disagreement. The
+diagnostic now refuses those inventories without modifying the database.
+Preserve inconsistent files privately and investigate using the existing
+recovery authority; do not fabricate receipts.
