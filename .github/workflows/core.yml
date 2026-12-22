@@ -10,6 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: No generated files tracked
+        run: |
+          tracked=$(git ls-files -ci --exclude-standard)
+          test -z "$tracked" || { echo "$tracked"; exit 1; }
       - run: rustup toolchain install 1.85.0 --profile minimal --component rustfmt,clippy
       - run: cargo +1.85.0 fmt --check
       - run: cargo +1.85.0 clippy --locked --offline --all-targets -- -D warnings
