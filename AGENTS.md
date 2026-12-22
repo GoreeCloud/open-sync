@@ -13,11 +13,16 @@ private governance, infrastructure or credentials.
 
 - `src/lib.rs`: synthetic in-memory reference semantics.
 - `src/gateway.rs`: scoped recovery, bootstrap, session and storage contract.
+- `src/auth.rs`: authenticated front door; every call is authenticated before
+  the gateway sees it. Never expose the inner gateway or a session through it.
 - `storage/postgres/`, `examples/support/postgres.rs`: disposable PostgreSQL
   contract and test-only process bridge; not a native production driver.
 - `adapters/postgres/`: experimental native PostgreSQL adapter over a private
   local socket and the `open-sync-fence` recovery program, with their own
   toolchain pin and lockfile. Do not add their dependencies to the core crate.
+- `adapters/identity/`: experimental GoreeCloud Identity token and device checks,
+  with their own toolchain pin and lockfile. Keep the claim rules aligned with
+  Identity's service access-token profile.
 - `storage/sqlite/`: private offline queue, replica, recovery authority/witness,
   continuity observation, broker and local ownership reference.
 - `tests/integration/`: synthetic cross-language client/gateway conformance.
@@ -72,6 +77,7 @@ OPEN_SYNC_GATEWAY_FIXTURE="$PWD/target/debug/examples/postgres_gateway" bash sto
 ```
 
 For the native adapter, follow [its test instructions](adapters/postgres/README.md#test).
+For the Identity adapter, follow [its test instructions](adapters/identity/README.md#test).
 
 ## Review and definition of done
 

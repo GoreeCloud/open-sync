@@ -1,0 +1,90 @@
+//! Synthetic Identity: throwaway keys, tokens and answers made per test run.
+#![allow(dead_code)]
+use aws_lc_rs::rsa::KeySize;
+use aws_lc_rs::signature::{KeyPair, RsaKeyPair, RSA_PKCS1_SHA256};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use open_sync_identity::{DeviceSecret, Enrollment, Policy};
+use serde_json::{json, Value};
+use std::sync::OnceLock;
+
+pub const NOW: i64 = 1_800_000_000;
+pub const ISSUER: &str = "https://identity.example.invalid/realms/personal";
+pub const AUDIENCE: &str = "opensync-api";
+pub const READ: &str = "opensync.state.read";
+pub const WRITE: &str = "opensync.state.write";
+pub const CLIENT: &str = "sync-desktop";
+
+pub fn key(index: usize) -> &'static RsaKeyPair {
+    static KEYS: OnceLock<Vec<RsaKeyPair>> = OnceLock::new();
+    &KEYS.get_or_init(|| {
+        (0..2)
+            .map(|_| RsaKeyPair::generate(KeySize::Rsa2048).unwrap())
+            .collect()
+    })[index]
+}
+pub fn b64(bytes: impl AsRef<[u8]>) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+pub fn jwk(index: usize, kid: &str) -> Value {
+    let public = key(index).public_key();
+    json!({
+        "kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256",
+        "n": b64(public.modulus().big_endian_without_leading_zero()),
+        "e": b64(public.exponent().big_endian_without_leading_zero()),
+    })
+}
+pub fn header() -> Value {
+    json!({"alg": "RS256", "typ": "at+jwt", "kid": "current"})
+}
+pub fn claims(issuer: &str, now: i64) -> Value {
+    json!({
+        "iss": issuer, "aud": AUDIENCE, "sub": "subject-1",
+        "client_id": CLIENT, "azp": CLIENT, "jti": "token-1",
+        "scope": format!("openid {READ} {WRITE}"),
+        "iat": now, "exp": now + 300, "auth_time": now - 60,
+    })
+}
+/// Sets a field, or removes it when the value is null.
+pub fn with(mut base: Value, name: &str, value: Value) -> Value {
+    let map = base.as_object_mut().unwrap();
+    if value.is_null() {
+        map.remove(name);
+    } else {
+        map.insert(name.into(), value);
+    }
+    base
+}
+pub fn sign(index: usize, header: &Value, claims: &Value) -> String {
+    let message = format!("{}.{}", b64(header.to_string()), b64(claims.to_string()));
+    let pair = key(index);
+    let mut signature = vec![0; pair.public_modulus_len()];
+    let random = aws_lc_rs::rand::SystemRandom::new();
+    pair.sign(
+        &RSA_PKCS1_SHA256,
+        &random,
+        message.as_bytes(),
+        &mut signature,
+    )
+    .unwrap();
+    format!("{message}.{}", b64(signature))
+}
+pub fn live(claims: &Value) -> Value {
+    json!({
+        "active": true, "iss": claims["iss"], "sub": claims["sub"],
+        "client_id": claims["client_id"], "jti": claims["jti"], "scope": claims["scope"],
+    })
+}
+pub fn policy(issuer: &str) -> Policy {
+    Policy::new(issuer, AUDIENCE, READ, WRITE, &[CLIENT]).unwrap()
+}
+pub fn secret(byte: u8) -> DeviceSecret {
+    DeviceSecret::from_bytes([byte; 32])
+}
+pub fn enrollment(subject: &str, account: &str, device: &str, byte: u8) -> Enrollment {
+    Enrollment {
+        subject: subject.into(),
+        account: account.into(),
+        device: device.into(),
+        digest: secret(byte).digest(),
+    }
+}

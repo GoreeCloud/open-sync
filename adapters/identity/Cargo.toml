@@ -1,0 +1,24 @@
+[package]
+name = "open-sync-identity"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Experimental GoreeCloud Identity access-token checks for the Open Sync gateway"
+publish = false
+
+# Standalone on purpose, like the PostgreSQL adapter: the core crate keeps its
+# own Rust 1.85 baseline, its empty dependency list and its offline build.
+[workspace]
+
+[dependencies]
+aws-lc-rs = "1"
+base64 = "0.23"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
+open-sync-core = { path = "../.." }
+serde_json = "1.0.157"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }

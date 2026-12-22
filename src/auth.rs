@@ -1,0 +1,289 @@
+//! Authenticated front door for a recovery gateway.
+//!
+//! [`AuthenticatedGateway`] owns the gateway, so no caller can reach storage or
+//! the synthetic session API except through a method that authenticates that
+//! one call first. Authentication only says who is calling: the gateway's grant
+//! snapshot, epoch and bootstrap rules still decide what the caller may do.
+use crate::gateway::{
+    Cursor, Gateway, GatewayError, QueuedBatch, ScopedPage, Session, StorageBackend,
+};
+use crate::{Collection, Mutation, Principal, Receipt};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+/// One authenticated device of one account.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Caller {
+    pub account: String,
+    pub device: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuthError {
+    /// Not a live, acceptable credential for a known device.
+    Rejected,
+    /// The caller is known but was not allowed to ask for this kind of access.
+    InsufficientScope,
+    /// The answer could not be checked. Never treat this as acceptance.
+    Unavailable,
+}
+
+/// Decides who is calling, for one operation at a time. Implementations must
+/// check liveness on every call and never log or retain credentials.
+pub trait Authenticator {
+    type Credentials;
+    fn authenticate(
+        &mut self,
+        credentials: &Self::Credentials,
+        access: Access,
+    ) -> Result<Caller, AuthError>;
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum RequestError {
+    Unauthenticated,
+    InsufficientScope,
+    IdentityUnavailable,
+    Gateway(GatewayError),
+}
+impl From<AuthError> for RequestError {
+    fn from(e: AuthError) -> Self {
+        match e {
+            AuthError::Rejected => Self::Unauthenticated,
+            AuthError::InsufficientScope => Self::InsufficientScope,
+            AuthError::Unavailable => Self::IdentityUnavailable,
+        }
+    }
+}
+impl From<GatewayError> for RequestError {
+    fn from(e: GatewayError) -> Self {
+        Self::Gateway(e)
+    }
+}
+
+pub struct AuthenticatedGateway<B: StorageBackend, A: Authenticator> {
+    gateway: Gateway<B>,
+    authenticator: A,
+}
+impl<B: StorageBackend, A: Authenticator> AuthenticatedGateway<B, A> {
+    pub fn new(gateway: Gateway<B>, authenticator: A) -> Self {
+        Self {
+            gateway,
+            authenticator,
+        }
+    }
+
+    // --- Trusted supervisor -------------------------------------------------
+    pub fn begin_recovery(&mut self) {
+        self.gateway.begin_recovery();
+    }
+    pub fn reconcile(
+        &mut self,
+        epoch: u64,
+        principals: Vec<Principal>,
+    ) -> Result<(), GatewayError> {
+        self.gateway.reconcile(epoch, principals)
+    }
+    pub fn revoke(&mut self, account: &str, device: &str) -> Result<(), GatewayError> {
+        self.gateway.revoke(account, device)
+    }
+    /// For replacing enrollments or reading the last refusal reason.
+    pub fn authenticator_mut(&mut self) -> &mut A {
+        &mut self.authenticator
+    }
+
+    // --- Callers ------------------------------------------------------------
+    /// The epoch a client must tag new offline work with.
+    pub fn epoch(&mut self, credentials: &A::Credentials) -> Result<u64, RequestError> {
+        Ok(self.session(credentials, Access::Read)?.epoch())
+    }
+    pub fn begin_bootstrap(
+        &mut self,
+        credentials: &A::Credentials,
+        c: &Collection,
+    ) -> Result<(), RequestError> {
+        let s = self.session(credentials, Access::Read)?;
+        Ok(self.gateway.begin_bootstrap(&s, c)?)
+    }
+    pub fn acknowledge_bootstrap(
+        &mut self,
+        credentials: &A::Credentials,
+        c: &Collection,
+        cursor: &Cursor,
+    ) -> Result<(), RequestError> {
+        let s = self.session(credentials, Access::Read)?;
+        Ok(self.gateway.acknowledge_bootstrap(&s, c, cursor)?)
+    }
+    pub fn pull(
+        &mut self,
+        credentials: &A::Credentials,
+        c: &Collection,
+        cursor: Option<&Cursor>,
+        limit: usize,
+    ) -> Result<ScopedPage, RequestError> {
+        let s = self.session(credentials, Access::Read)?;
+        Ok(self.gateway.pull(&s, c, cursor, limit)?)
+    }
+    /// `epoch` is the one the work was queued under, not the current one.
+    pub fn push(
+        &mut self,
+        credentials: &A::Credentials,
+        epoch: u64,
+        c: &Collection,
+        mutations: Vec<Mutation>,
+    ) -> Result<Vec<Receipt>, RequestError> {
+        let s = self.session(credentials, Access::Write)?;
+        let batch = QueuedBatch::for_epoch(&s, epoch, c, mutations)?;
+        Ok(self.gateway.push(&s, c, &batch)?)
+    }
+
+    /// Never returned or stored: a session lasts for exactly one call.
+    fn session(
+        &mut self,
+        credentials: &A::Credentials,
+        access: Access,
+    ) -> Result<Session, RequestError> {
+        let caller = self.authenticator.authenticate(credentials, access)?;
+        Ok(self
+            .gateway
+            .synthetic_session(&caller.account, &caller.device)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Engine, Error, Operation};
+
+    /// Credentials are "account/device"; everything else is scripted.
+    #[derive(Default)]
+    struct Script {
+        fail: Option<AuthError>,
+        asked: Vec<Access>,
+    }
+    impl Authenticator for Script {
+        type Credentials = &'static str;
+        fn authenticate(&mut self, c: &&'static str, access: Access) -> Result<Caller, AuthError> {
+            self.asked.push(access);
+            if let Some(e) = self.fail {
+                return Err(e);
+            }
+            let (account, device) = c.split_once('/').ok_or(AuthError::Rejected)?;
+            Ok(Caller {
+                account: account.into(),
+                device: device.into(),
+            })
+        }
+    }
+    fn c() -> Collection {
+        Collection {
+            app: "browser".into(),
+            profile: "default".into(),
+            name: "settings".into(),
+        }
+    }
+    fn m(id: &str, base: u64) -> Mutation {
+        Mutation {
+            id: id.into(),
+            record: "r".into(),
+            base_revision: base,
+            schema_version: 1,
+            operation: Operation::Put(vec![1]),
+        }
+    }
+    fn open(devices: &[&str]) -> AuthenticatedGateway<Engine, Script> {
+        let gateway = Gateway::new(Engine::default(), "fixture-instance", 0).unwrap();
+        let mut g = AuthenticatedGateway::new(gateway, Script::default());
+        let grants = devices
+            .iter()
+            .map(|d| Principal::synthetic("a", d, vec![c()]).unwrap())
+            .collect();
+        g.reconcile(1, grants).unwrap();
+        g
+    }
+    fn ready(g: &mut AuthenticatedGateway<Engine, Script>, who: &'static str) {
+        let page = g.pull(&who, &c(), None, 10).unwrap();
+        g.acknowledge_bootstrap(&who, &c(), &page.next).unwrap();
+    }
+
+    #[test]
+    fn every_call_is_authenticated_with_the_right_access() {
+        let mut g = open(&["d1"]);
+        let who = "a/d1";
+        assert_eq!(g.epoch(&who).unwrap(), 1);
+        g.begin_bootstrap(&who, &c()).unwrap();
+        ready(&mut g, who);
+        assert_eq!(g.push(&who, 1, &c(), vec![m("one", 0)]).unwrap().len(), 1);
+        let mut expected = vec![Access::Read; 4];
+        expected.push(Access::Write);
+        assert_eq!(g.authenticator_mut().asked, expected);
+    }
+
+    #[test]
+    fn a_refusal_or_outage_stops_every_operation_and_changes_nothing() {
+        let mut g = open(&["d1"]);
+        let who = "a/d1";
+        ready(&mut g, who);
+        let cursor = g.pull(&who, &c(), None, 10).unwrap().next;
+        for (cause, seen) in [
+            (AuthError::Rejected, RequestError::Unauthenticated),
+            (
+                AuthError::InsufficientScope,
+                RequestError::InsufficientScope,
+            ),
+            (AuthError::Unavailable, RequestError::IdentityUnavailable),
+        ] {
+            g.authenticator_mut().fail = Some(cause);
+            assert_eq!(g.epoch(&who).as_ref(), Err(&seen));
+            assert_eq!(g.begin_bootstrap(&who, &c()).as_ref(), Err(&seen));
+            assert_eq!(
+                g.acknowledge_bootstrap(&who, &c(), &cursor).as_ref(),
+                Err(&seen)
+            );
+            assert_eq!(g.pull(&who, &c(), None, 1).as_ref(), Err(&seen));
+            assert_eq!(
+                g.push(&who, 1, &c(), vec![m("one", 0)]).as_ref(),
+                Err(&seen)
+            );
+        }
+        // Still bootstrapped, and nothing was written.
+        g.authenticator_mut().fail = None;
+        assert_eq!(
+            g.push(&who, 1, &c(), vec![m("two", 0)]).unwrap()[0].cursor,
+            1
+        );
+    }
+
+    #[test]
+    fn authentication_does_not_replace_grants_epochs_or_recovery() {
+        let mut g = open(&["d1", "d2"]);
+        ready(&mut g, "a/d1");
+        ready(&mut g, "a/d2");
+        let denied = |e| RequestError::Gateway(e);
+        // Known to Identity, but not granted here.
+        for who in ["a/d3", "b/d1"] {
+            assert_eq!(g.epoch(&who), Err(denied(GatewayError::Denied)));
+        }
+        assert_eq!(
+            g.push(&"a/d1", 0, &c(), vec![m("old", 0)]),
+            Err(denied(GatewayError::StaleBatch))
+        );
+        assert_eq!(
+            g.push(&"a/d1", 1, &c(), vec![]),
+            Err(denied(GatewayError::Backend(Error::Invalid)))
+        );
+        let other = g.pull(&"a/d2", &c(), None, 1).unwrap().next;
+        assert_eq!(
+            g.pull(&"a/d1", &c(), Some(&other), 1),
+            Err(denied(GatewayError::InvalidCursor))
+        );
+        g.revoke("a", "d2").unwrap();
+        assert_eq!(g.epoch(&"a/d2"), Err(denied(GatewayError::Denied)));
+        g.begin_recovery();
+        assert_eq!(g.epoch(&"a/d1"), Err(denied(GatewayError::Closed)));
+    }
+}
