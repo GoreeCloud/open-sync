@@ -24,7 +24,14 @@ fn main() {
     };
     let p = Principal::synthetic("bridge", "d1", vec![c.clone()]).unwrap();
     let q = Principal::synthetic("bridge", "d2", vec![c.clone()]).unwrap();
-    let mut g = Gateway::new(FixtureBackend { cid: cid.clone() }, "fixture-instance", 0).unwrap();
+    let authority = FixtureBackend::new(cid.clone());
+    let mut g = Gateway::new(FixtureBackend::new(cid.clone()), "fixture-instance", 0).unwrap();
+    // The database starts closed: the gateway cannot open itself.
+    assert_eq!(
+        g.reconcile(1, vec![p.clone(), q.clone()]),
+        Err(GatewayError::Backend(Error::StaleEpoch))
+    );
+    authority.advance_fixture_fence(1);
     g.reconcile(1, vec![p.clone(), q.clone()]).unwrap();
     let s = g.synthetic_session("bridge", "d1").unwrap();
     let old = QueuedBatch::synthetic(&s, &c, vec![m("one", 0, Operation::Put(vec![1]))]).unwrap();
@@ -68,10 +75,20 @@ fn main() {
         g.push(&s, &c, &changed),
         Err(GatewayError::Backend(Error::ReplayMismatch))
     );
-    // Recreate the gateway, preserving the actual PostgreSQL database.
-    drop(g);
-    let mut g = Gateway::new(FixtureBackend { cid }, "fixture-instance", 1).unwrap();
+    // Recover into a second gateway while the first one is still running.
+    let mut superseded = g;
+    authority.advance_fixture_fence(2);
+    let mut g = Gateway::new(FixtureBackend::new(cid), "fixture-instance", 1).unwrap();
     g.reconcile(2, vec![p, q]).unwrap();
+    // Even an exact replay, which would not change data, is refused.
+    assert_eq!(
+        superseded.push(&s, &c, &old),
+        Err(GatewayError::Backend(Error::StaleEpoch))
+    );
+    assert_eq!(
+        superseded.pull(&s, &c, Some(&empty.next), 1),
+        Err(GatewayError::Closed)
+    );
     let fresh = g.synthetic_session("bridge", "d1").unwrap();
     assert_eq!(g.push(&fresh, &c, &old), Err(GatewayError::StaleBatch));
     let page = g.pull(&fresh, &c, None, 1).unwrap();
@@ -90,5 +107,5 @@ fn main() {
     let d2 = g.synthetic_session("bridge", "d2").unwrap();
     g.revoke("bridge", "d2").unwrap();
     assert_eq!(g.pull(&d2, &c, None, 1), Err(GatewayError::Denied));
-    println!("PASS: Rust gateway over PostgreSQL, durable commit/retry, exact conflicts, rollback, restart, stale epoch, tombstone and revocation");
+    println!("PASS: Rust gateway over PostgreSQL, durable commit/retry, exact conflicts, rollback, recovery fence, superseded gateway, stale epoch, tombstone and revocation");
 }

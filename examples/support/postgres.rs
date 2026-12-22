@@ -9,7 +9,8 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 
 pub struct FixtureBackend {
-    pub cid: String,
+    cid: String,
+    epoch: Option<u64>,
 }
 
 fn valid_id(s: &str) -> bool {
@@ -58,6 +59,7 @@ fn error(lines: &[&str]) -> Error {
         ["replay"] => Error::ReplayMismatch,
         ["capacity"] => Error::Capacity,
         ["retry"] => Error::RetryTransaction,
+        ["stale"] => Error::StaleEpoch,
         [line] => {
             let fields: Vec<_> = line.split('|').collect();
             match fields.as_slice() {
@@ -206,7 +208,27 @@ fn page(text: &str, after: u64, limit: usize) -> Result<Page, Error> {
     })
 }
 impl FixtureBackend {
+    pub fn new(cid: String) -> Self {
+        Self { cid, epoch: None }
+    }
+    /// Acts as the separate recovery authority, never as the gateway.
+    #[allow(dead_code)]
+    pub fn advance_fixture_fence(&self, epoch: u64) {
+        let out = self
+            .query_as(
+                "open_sync_recovery",
+                &format!("SELECT open_sync.advance_recovery_epoch({epoch});"),
+            )
+            .expect("fixture fence");
+        assert_eq!(out.trim(), epoch.to_string());
+    }
+    fn bound(&self) -> Result<u64, Error> {
+        self.epoch.ok_or(Error::StaleEpoch)
+    }
     fn query(&self, sql: &str) -> Result<String, Error> {
+        self.query_as("open_sync_gateway", sql)
+    }
+    fn query_as(&self, role: &str, sql: &str) -> Result<String, Error> {
         // Only a harness-created container ID, no user connection string, shell or credentials.
         if self.cid.len() != 64
             || !self
@@ -238,7 +260,7 @@ impl FixtureBackend {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| Error::BackendUncertain)?;
-        let input = format!("SET ROLE open_sync_gateway; SET statement_timeout='15s';\n{sql}\n");
+        let input = format!("SET ROLE {role}; SET statement_timeout='15s';\n{sql}\n");
         let result = child
             .stdin
             .take()
@@ -260,6 +282,18 @@ impl FixtureBackend {
     }
 }
 impl StorageBackend for FixtureBackend {
+    fn bind_epoch(&mut self, epoch: u64) -> Result<(), Error> {
+        self.epoch = None;
+        let value = i64::try_from(epoch).map_err(|_| Error::Invalid)?;
+        let text = self.query(&format!("SELECT * FROM fixture_bridge.bind({value});"))?;
+        match text.lines().collect::<Vec<_>>().as_slice() {
+            ["ok"] => {
+                self.epoch = Some(epoch);
+                Ok(())
+            }
+            lines => Err(error(lines)),
+        }
+    }
     fn push(
         &mut self,
         p: &Principal,
@@ -268,9 +302,10 @@ impl StorageBackend for FixtureBackend {
     ) -> Result<Vec<Receipt>, Error> {
         let s = scope(p, c)?;
         let json = batch_json(batch)?;
+        let e = self.bound()?;
         receipts(
             &self.query(&format!(
-                "SELECT * FROM fixture_bridge.push({s},'{json}'::jsonb);"
+                "SELECT * FROM fixture_bridge.push({e},{s},'{json}'::jsonb);"
             ))?,
             batch,
         )
@@ -289,9 +324,10 @@ impl StorageBackend for FixtureBackend {
         if after > MAX_COLLECTION_EVENTS as u64 {
             return Err(Error::InvalidCursor);
         }
+        let e = self.bound()?;
         page(
             &self.query(&format!(
-                "SELECT * FROM fixture_bridge.pull({s},{after},{limit});"
+                "SELECT * FROM fixture_bridge.pull({e},{s},{after},{limit});"
             ))?,
             after,
             limit,
@@ -315,6 +351,7 @@ mod tests {
         assert_eq!(error(&["conflict|bad!|r|1|0"]), Error::BackendUncertain);
         assert_eq!(error(&["conflict|m|r|1|2"]), Error::BackendUncertain);
         assert_eq!(error(&["retry"]), Error::RetryTransaction);
+        assert_eq!(error(&["stale"]), Error::StaleEpoch);
         assert_eq!(
             page("page|2|false\ne|2|r|1|1|put|01", 0, 1),
             Err(Error::BackendUncertain)

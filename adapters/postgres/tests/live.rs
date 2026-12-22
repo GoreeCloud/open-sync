@@ -5,7 +5,7 @@ use open_sync_core::{Collection, Error, Mutation, Operation, Principal, Receipt,
 use open_sync_postgres::{AdmissionError, Config, PostgresBackend};
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -26,28 +26,46 @@ impl Fixture {
         assert!(cid.len() == 64 && cid.bytes().all(|b| b.is_ascii_hexdigit()));
         let name = docker(&["inspect", "-f", "{{.Name}}", &cid]);
         assert!(name.starts_with("/open-sync-fixture-"), "not a fixture");
-        Self {
+        let fixture = Self {
             cid,
             socket: std::env::var_os("OPEN_SYNC_NATIVE_SOCKET")
                 .expect("run through test.sh")
                 .into(),
             _lock: lock,
-        }
+        };
+        fixture.sql("UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL;");
+        fixture.advance(1);
+        fixture
+    }
+    fn advance_sql(epoch: u64) -> String {
+        format!("SET ROLE open_sync_recovery; SELECT open_sync.advance_recovery_epoch({epoch});")
+    }
+    /// Acts as the separate recovery authority.
+    fn advance(&self, epoch: u64) {
+        assert_eq!(self.sql(&Self::advance_sql(epoch)), epoch.to_string());
     }
     fn config(&self, login: &str, deadline: u64) -> Config {
         Config::new(&self.socket, 5432, DB, login, Duration::from_secs(deadline)).unwrap()
     }
     fn backend(&self) -> PostgresBackend {
-        PostgresBackend::connect(self.config(LOGIN, 10)).unwrap()
+        self.bound(10, 1)
     }
-    fn sql(&self, query: &str) -> String {
-        let mut child = Command::new("docker")
+    fn bound(&self, deadline: u64, epoch: u64) -> PostgresBackend {
+        let mut b = PostgresBackend::connect(self.config(LOGIN, deadline)).unwrap();
+        b.bind_epoch(epoch).unwrap();
+        b
+    }
+    fn psql(&self) -> Child {
+        Command::new("docker")
             .args(["exec", "-i", &self.cid, "psql", "-X", "-qAt"])
             .args(["-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", DB])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .unwrap();
+            .unwrap()
+    }
+    fn sql(&self, query: &str) -> String {
+        let mut child = self.psql();
         child
             .stdin
             .take()
@@ -79,6 +97,28 @@ impl Fixture {
             "SELECT count(*) FROM open_sync.events e JOIN open_sync.scopes s
              ON s.id=e.scope_id WHERE s.account='{name}';"
         ))
+    }
+    /// Keep an account's scope row locked until the returned input is released.
+    fn hold_scope(&self, name: &str) -> (Child, ChildStdin) {
+        let mut holder = self.psql();
+        let mut input = holder.stdin.take().unwrap();
+        writeln!(
+            input,
+            "BEGIN; SELECT id FROM open_sync.scopes WHERE account='{name}' FOR UPDATE;"
+        )
+        .unwrap();
+        self.wait_for("state='idle in transaction'");
+        (holder, input)
+    }
+    fn wait_for(&self, condition: &str) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while self.sql(&format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE {condition};"
+        )) != "1"
+        {
+            assert!(Instant::now() < limit, "never observed: {condition}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     fn start(&self) {
         docker(&["start", &self.cid]);
@@ -226,10 +266,17 @@ fn over_privileged_or_unknown_logins_are_refused() {
          GRANT open_sync_gateway, open_sync_owner TO native_owner;
          CREATE ROLE native_admin LOGIN NOINHERIT CREATEROLE;
          GRANT open_sync_gateway TO native_admin;
+         CREATE ROLE native_recovery LOGIN NOINHERIT;
+         GRANT open_sync_gateway, open_sync_recovery TO native_recovery;
          CREATE ROLE native_stranger LOGIN;",
     );
     let refused = |login| PostgresBackend::connect(f.config(login, 10)).err();
-    for login in ["postgres", "native_owner", "native_admin"] {
+    for login in [
+        "postgres",
+        "native_owner",
+        "native_admin",
+        "native_recovery",
+    ] {
         assert_eq!(refused(login), Some(AdmissionError::PrivilegedLogin));
     }
     // No gateway membership: SET ROLE itself is refused.
@@ -322,7 +369,7 @@ fn server_crash_is_uncertain_and_exact_retry_is_idempotent() {
 fn frozen_server_hits_one_overall_deadline() {
     let f = Fixture::new();
     let (p, _, c) = f.account("native-frozen");
-    let mut b = PostgresBackend::connect(f.config(LOGIN, 2)).unwrap();
+    let mut b = f.bound(2, 1);
     let batch = [put("one", 0, 1)];
     docker(&["pause", &f.cid]);
     let started = Instant::now();
@@ -340,25 +387,8 @@ fn frozen_server_hits_one_overall_deadline() {
 fn commit_after_the_deadline_is_resolved_by_exact_retry() {
     let f = Fixture::new();
     let (p, _, c) = f.account("native-blocked");
-    let mut b = PostgresBackend::connect(f.config(LOGIN, 2)).unwrap();
-    let mut holder = Command::new("docker")
-        .args(["exec", "-i", &f.cid, "psql", "-X", "-qAt"])
-        .args(["-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", DB])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut input = holder.stdin.take().unwrap();
-    input
-        .write_all(
-            b"BEGIN; SELECT id FROM open_sync.scopes WHERE account='native-blocked' FOR UPDATE;\n",
-        )
-        .unwrap();
-    let limit = Instant::now() + Duration::from_secs(10);
-    while f.sql("SELECT count(*) FROM pg_stat_activity WHERE state='idle in transaction';") != "1" {
-        assert!(Instant::now() < limit, "lock holder did not start");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let mut b = f.bound(2, 1);
+    let (mut holder, mut input) = f.hold_scope("native-blocked");
     assert_eq!(
         b.push(&p, &c, &[put("one", 0, 1)]),
         Err(Error::BackendUncertain)
@@ -379,4 +409,77 @@ fn commit_after_the_deadline_is_resolved_by_exact_retry() {
         vec![receipt(1, 1)]
     );
     assert_eq!(f.events("native-blocked"), "1");
+}
+
+#[test]
+#[ignore = "needs the disposable database from test.sh"]
+fn superseded_backend_cannot_read_write_or_rebind() {
+    let f = Fixture::new();
+    let (p, _, c) = f.account("native-fence");
+    let one = [put("one", 0, 1)];
+    // Connected is not enough: an unbound backend has no epoch to present.
+    let mut unbound = PostgresBackend::connect(f.config(LOGIN, 10)).unwrap();
+    assert_eq!(unbound.push(&p, &c, &one), Err(Error::StaleEpoch));
+    assert_eq!(unbound.pull(&p, &c, 0, 1), Err(Error::StaleEpoch));
+    for wrong in [0, 2] {
+        assert_eq!(unbound.bind_epoch(wrong), Err(Error::StaleEpoch));
+    }
+    assert_eq!(unbound.bind_epoch(u64::MAX), Err(Error::Invalid));
+
+    let mut old = f.backend();
+    assert_eq!(old.push(&p, &c, &one).unwrap(), vec![receipt(1, 1)]);
+    f.advance(2);
+    let mut new = f.bound(10, 2);
+    // Reads, new writes and harmless replays are all refused.
+    assert_eq!(old.pull(&p, &c, 0, 1), Err(Error::StaleEpoch));
+    assert_eq!(
+        old.push(&p, &c, &[put("two", 1, 2)]),
+        Err(Error::StaleEpoch)
+    );
+    assert_eq!(old.push(&p, &c, &one), Err(Error::StaleEpoch));
+    assert_eq!(new.push(&p, &c, &one).unwrap(), vec![receipt(1, 1)]);
+    // Neither reconnection nor a database crash forgets the fence.
+    docker(&["kill", "--signal", "KILL", &f.cid]);
+    f.start();
+    assert_eq!(old.push(&p, &c, &one), Err(Error::StaleEpoch));
+    assert_eq!(new.pull(&p, &c, 0, 1).unwrap().next_cursor, 1);
+    // A failed rebind leaves the backend unbound rather than at its old epoch.
+    assert_eq!(new.bind_epoch(1), Err(Error::StaleEpoch));
+    assert_eq!(new.pull(&p, &c, 0, 1), Err(Error::StaleEpoch));
+    assert_eq!(f.events("native-fence"), "1");
+}
+
+#[test]
+#[ignore = "needs the disposable database from test.sh"]
+fn advancing_the_fence_settles_abandoned_writes_first() {
+    let f = Fixture::new();
+    let (p, _, c) = f.account("native-settle");
+    let mut old = f.bound(2, 1);
+    let (mut holder, mut input) = f.hold_scope("native-settle");
+    let batch = [put("one", 0, 1)];
+    assert_eq!(old.push(&p, &c, &batch), Err(Error::BackendUncertain));
+    // The client gave up, but the server may still be running that write.
+    let mut authority = f.psql();
+    authority
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(Fixture::advance_sql(2).as_bytes())
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    input.write_all(b"ROLLBACK;\n").unwrap();
+    drop(input);
+    assert!(holder.wait().unwrap().success());
+    let out = authority.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "2");
+    // It either committed before the fence moved or never will.
+    let settled = f.events("native-settle");
+    assert_eq!(old.push(&p, &c, &batch), Err(Error::StaleEpoch));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(f.events("native-settle"), settled);
+    // The new owner resolves the uncertainty with the exact original request.
+    let mut new = f.bound(10, 2);
+    assert_eq!(new.push(&p, &c, &batch).unwrap(), vec![receipt(1, 1)]);
+    assert_eq!(f.events("native-settle"), "1");
 }

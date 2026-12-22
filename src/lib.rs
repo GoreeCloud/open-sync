@@ -119,6 +119,8 @@ pub enum Error {
     },
     InvalidCursor,
     Capacity,
+    /// A newer recovery epoch owns the storage. Never retry from this gateway.
+    StaleEpoch,
     /// Transaction rolled back; retry only the exact original request.
     RetryTransaction,
     /// Backend unavailable or malformed response; a write outcome may be unknown.
@@ -132,6 +134,7 @@ struct State {
 }
 #[derive(Default)]
 pub struct Engine {
+    epoch: u64,
     scopes: BTreeMap<(String, Collection), State>,
 }
 impl Engine {

@@ -10,6 +10,10 @@ pub const MAX_PRINCIPALS: usize = 128;
 /// Implementations receive only the current, gateway-validated principal.
 /// This is an internal contract, not a production database driver.
 pub trait StorageBackend {
+    /// Confirm that storage is open at exactly this recovery epoch and use it
+    /// for every later call. Storage that already moved on must refuse, here
+    /// and on each push and pull, with [`Error::StaleEpoch`].
+    fn bind_epoch(&mut self, epoch: u64) -> Result<(), Error>;
     fn push(
         &mut self,
         principal: &Principal,
@@ -25,6 +29,14 @@ pub trait StorageBackend {
     ) -> Result<Page, Error>;
 }
 impl StorageBackend for Engine {
+    /// The gateway owns this memory exclusively, so only ordering can be wrong.
+    fn bind_epoch(&mut self, epoch: u64) -> Result<(), Error> {
+        if epoch < self.epoch {
+            return Err(Error::StaleEpoch);
+        }
+        self.epoch = epoch;
+        Ok(())
+    }
     fn push(
         &mut self,
         p: &Principal,
@@ -186,6 +198,10 @@ impl<B: StorageBackend> Gateway<B> {
                 return Err(GatewayError::InvalidGrants);
             }
         }
+        // Stay closed unless storage itself is open at this exact epoch.
+        self.backend
+            .bind_epoch(epoch)
+            .map_err(GatewayError::Backend)?;
         self.grants = grants;
         self.floor = epoch;
         self.active = true;
@@ -244,6 +260,14 @@ impl<B: StorageBackend> Gateway<B> {
         // Pass a collection-specific principal rather than the caller's original snapshot.
         Principal::synthetic(p.account_id(), p.device_id(), vec![c.clone()])
             .map_err(GatewayError::Backend)
+    }
+
+    /// Storage that refuses this epoch belongs to a newer gateway for good.
+    fn backend_error(&mut self, e: Error) -> GatewayError {
+        if e == Error::StaleEpoch {
+            self.begin_recovery();
+        }
+        GatewayError::Backend(e)
     }
 
     fn key(s: &Session, c: &Collection) -> BootstrapKey {
@@ -318,7 +342,7 @@ impl<B: StorageBackend> Gateway<B> {
         }
         self.backend
             .push(&p, c, &batch.mutations)
-            .map_err(GatewayError::Backend)
+            .map_err(|e| self.backend_error(e))
     }
 
     pub fn pull(
@@ -370,7 +394,7 @@ impl<B: StorageBackend> Gateway<B> {
         let page = self
             .backend
             .pull(&p, c, after, limit)
-            .map_err(GatewayError::Backend)?;
+            .map_err(|e| self.backend_error(e))?;
         // A faulty backend must not manufacture readiness or skip history.
         let expected = after
             .checked_add(page.events.len() as u64)
@@ -564,8 +588,14 @@ mod tests {
     #[derive(Default)]
     struct Spy {
         calls: usize,
+        bound: Vec<u64>,
+        fail: Option<Error>,
     }
     impl StorageBackend for Spy {
+        fn bind_epoch(&mut self, epoch: u64) -> Result<(), Error> {
+            self.bound.push(epoch);
+            self.fail.clone().map_or(Ok(()), Err)
+        }
         fn push(
             &mut self,
             _: &Principal,
@@ -573,12 +603,67 @@ mod tests {
             _: &[Mutation],
         ) -> Result<Vec<Receipt>, Error> {
             self.calls += 1;
-            Err(Error::Capacity)
+            Err(self.fail.clone().unwrap_or(Error::Capacity))
         }
         fn pull(&mut self, _: &Principal, _: &Collection, _: u64, _: usize) -> Result<Page, Error> {
             self.calls += 1;
-            Err(Error::Capacity)
+            Err(self.fail.clone().unwrap_or(Error::Capacity))
         }
+    }
+
+    #[test]
+    fn storage_must_confirm_the_epoch_before_the_gateway_opens() {
+        let principal = p("a", "d", vec![c("browser")]);
+        let mut g = Gateway::new(Spy::default(), "fixture-instance", 1).unwrap();
+        // A locally invalid recovery must not reach storage at all.
+        assert_eq!(g.reconcile(1, vec![]), Err(GatewayError::StaleEpoch));
+        assert!(g.backend.bound.is_empty());
+        for e in [Error::StaleEpoch, Error::BackendUncertain] {
+            g.backend.fail = Some(e.clone());
+            assert_eq!(
+                g.reconcile(2, vec![principal.clone()]),
+                Err(GatewayError::Backend(e))
+            );
+            assert!(matches!(
+                g.synthetic_session("a", "d"),
+                Err(GatewayError::Closed)
+            ));
+        }
+        // An unresolved attempt did not consume the epoch.
+        g.backend.fail = None;
+        g.reconcile(2, vec![principal]).unwrap();
+        assert_eq!(g.backend.bound, [2, 2, 2]);
+    }
+
+    #[test]
+    fn superseded_gateway_closes_itself_but_other_errors_do_not() {
+        let c = c("browser");
+        let mut g = Gateway::new(Spy::default(), "fixture-instance", 0).unwrap();
+        g.reconcile(1, vec![p("a", "d", vec![c.clone()])]).unwrap();
+        let s = g.synthetic_session("a", "d").unwrap();
+        assert_eq!(
+            g.pull(&s, &c, None, 1),
+            Err(GatewayError::Backend(Error::Capacity))
+        );
+        g.backend.fail = Some(Error::StaleEpoch);
+        assert_eq!(
+            g.pull(&s, &c, None, 1),
+            Err(GatewayError::Backend(Error::StaleEpoch))
+        );
+        g.backend.fail = None;
+        assert_eq!(g.pull(&s, &c, None, 1), Err(GatewayError::Closed));
+        assert_eq!(g.backend.calls, 2);
+    }
+
+    #[test]
+    fn in_memory_storage_never_returns_to_an_older_epoch() {
+        let mut engine = Engine::default();
+        StorageBackend::bind_epoch(&mut engine, 3).unwrap();
+        StorageBackend::bind_epoch(&mut engine, 3).unwrap();
+        assert_eq!(
+            StorageBackend::bind_epoch(&mut engine, 2),
+            Err(Error::StaleEpoch)
+        );
     }
 
     #[test]
