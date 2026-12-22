@@ -2,6 +2,7 @@
 //! No authentication, encryption, durable storage, network API or production guarantee.
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod auth;
 pub mod gateway;
 
 pub const MAX_BATCH: usize = 32;

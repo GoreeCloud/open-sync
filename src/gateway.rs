@@ -112,6 +112,15 @@ impl QueuedBatch {
         collection: &Collection,
         mutations: Vec<Mutation>,
     ) -> Result<Self, GatewayError> {
+        Self::for_epoch(session, session.epoch, collection, mutations)
+    }
+    /// The epoch comes from the client's own queue and is checked on push.
+    pub(crate) fn for_epoch(
+        session: &Session,
+        epoch: u64,
+        collection: &Collection,
+        mutations: Vec<Mutation>,
+    ) -> Result<Self, GatewayError> {
         if mutations.is_empty()
             || mutations.len() > MAX_BATCH
             || mutations.iter().any(|m| !m.valid())
@@ -120,12 +129,18 @@ impl QueuedBatch {
         }
         Ok(Self {
             instance: session.instance.clone(),
-            epoch: session.epoch,
+            epoch,
             account: session.account.clone(),
             device: session.device.clone(),
             collection: collection.clone(),
             mutations,
         })
+    }
+}
+
+impl Session {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
     }
 }
 
