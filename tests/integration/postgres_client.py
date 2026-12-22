@@ -1,4 +1,8 @@
-"""Run only from storage/postgres/test.sh, with its disposable container ID."""
+"""Run only from storage/postgres/test.sh or adapters/postgres/test.sh.
+
+Arguments: disposable container ID, then the private socket directory when the
+native adapter is under test.
+"""
 import json
 import pathlib
 import subprocess
@@ -11,13 +15,14 @@ from test_client_gateway import Integration, m
 from recovery_witness import WitnessedAuthority
 
 CID=sys.argv.pop(1)
+SOCKET=sys.argv.pop(1) if len(sys.argv)>1 else None
 IMAGE="postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
 def verify():
     if len(CID)!=64 or any(c not in "0123456789abcdef" for c in CID):
         raise RuntimeError("fixture ID required")
     info=json.loads(subprocess.check_output(["docker","inspect",CID],timeout=10))[0]
     if not (info["Name"].startswith("/open-sync-fixture-") and info["Config"]["Image"]==IMAGE
-            and info["HostConfig"]["NetworkMode"]=="none" and not info["HostConfig"]["Binds"]
+            and info["HostConfig"]["NetworkMode"]=="none" and (info["HostConfig"]["Binds"] or [])==([f"{SOCKET}:/var/run/postgresql"] if SOCKET else [])
             and not info["HostConfig"]["PortBindings"]):
         raise RuntimeError("not an isolated Open Sync fixture")
 def docker(*args):
@@ -29,6 +34,8 @@ class Persistent(Integration):
     def account(self):
         return self.synthetic_account
     def fixture_args(self):
+        if SOCKET:
+            return ["--postgres-native",SOCKET,self.synthetic_account]
         return ["--postgres-fixture",CID,self.synthetic_account]
     def setUp(self):
         verify()

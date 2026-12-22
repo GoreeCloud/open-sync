@@ -15,6 +15,9 @@ private governance, infrastructure or credentials.
 - `src/gateway.rs`: scoped recovery, bootstrap, session and storage contract.
 - `storage/postgres/`, `examples/support/postgres.rs`: disposable PostgreSQL
   contract and test-only process bridge; not a native production driver.
+- `adapters/postgres/`: experimental native PostgreSQL adapter over a private
+  local socket, with its own toolchain pin and lockfile. Do not add its
+  dependencies to the core crate.
 - `storage/sqlite/`: private offline queue, replica, recovery authority/witness,
   continuity observation, broker and local ownership reference.
 - `tests/integration/`: synthetic cross-language client/gateway conformance.
@@ -67,6 +70,8 @@ python3 -B storage/sqlite/dedicated_service_fixture.py
 cargo +1.85.0 build --locked --offline --examples
 OPEN_SYNC_GATEWAY_FIXTURE="$PWD/target/debug/examples/postgres_gateway" bash storage/postgres/test.sh
 ```
+
+For the native adapter, follow [its test instructions](adapters/postgres/README.md#test).
 
 ## Review and definition of done
 

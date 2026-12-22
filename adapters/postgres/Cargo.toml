@@ -1,0 +1,18 @@
+[package]
+name = "open-sync-postgres"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Experimental native PostgreSQL storage adapter for GoreeCloud Open Sync"
+publish = false
+
+# Standalone on purpose: the core crate keeps its own Rust 1.85 baseline, its
+# empty dependency list and its offline build.
+[workspace]
+
+[dependencies]
+open-sync-core = { path = "../.." }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+tokio = { version = "1.55.0", default-features = false, features = ["net", "rt", "time"] }
+tokio-postgres = { version = "=0.7.19", default-features = false, features = ["runtime"] }

@@ -1,4 +1,5 @@
 """Cross-language synthetic integration tests. No sockets, credentials or real data."""
+import os
 import pathlib
 import secrets
 import select
@@ -8,6 +9,8 @@ import unittest
 import sys
 
 ROOT=pathlib.Path(__file__).resolve().parents[2]
+# Reviewed harness override only: the same scenarios over another local backend.
+FIXTURE=os.environ.get("OPEN_SYNC_CLIENT_FIXTURE") or str(ROOT/"target"/"debug"/"examples"/"sync_fixture")
 sys.path.insert(0,str(ROOT/"storage"/"sqlite"))
 from queue_store import Queue
 from recovery_witness import WitnessedAuthority
@@ -50,7 +53,7 @@ class Integration(unittest.TestCase):
         self.q.claim_dispatch()
         self.recovery_key=secrets.token_bytes(32)
         self.issuer=RecoveryIssuer(self.recovery_key)
-        self.proc=subprocess.Popen([str(ROOT/"target"/"debug"/"examples"/"sync_fixture"),*self.fixture_args()],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
+        self.proc=subprocess.Popen([FIXTURE,*self.fixture_args()],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
         self.assertEqual(self.call("recover 1"),"ok")
     def tearDown(self):
         self.q.close()
@@ -67,7 +70,7 @@ class Integration(unittest.TestCase):
     def restart_gateway(self,floor):
         self.stop_gateway()
         self.admission=RecoveryAdmission(self.recovery_key,self.scope[0],floor)
-        self.proc=subprocess.Popen([str(ROOT/"target"/"debug"/"examples"/"sync_fixture"),"--authority-floor",str(floor),*self.fixture_args()],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
+        self.proc=subprocess.Popen([FIXTURE,"--authority-floor",str(floor),*self.fixture_args()],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
     def apply_authority(self,authority,snapshot):
         try:
             envelope=self.issuer.issue(authority,self.admission.challenge())
