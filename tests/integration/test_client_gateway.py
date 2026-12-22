@@ -9,7 +9,7 @@ import sys
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/"storage"/"sqlite"))
 from queue_store import Queue
-from recovery_authority import RecoveryAuthority
+from recovery_witness import WitnessedAuthority
 
 def m(mid,base=0,record="r",payload="01",op="put"):
     return dict(id=mid,record=record,base=base,schema=1,op=op,payload=payload)
@@ -72,9 +72,12 @@ class Integration(unittest.TestCase):
             devices.append(device)
         self.assertEqual(self.call(" ".join(["recover-grants",str(snapshot.epoch),*devices])),"ok")
     def authority(self):
-        path=pathlib.Path(self.temp.name)/"authority.sqlite"
+        root=pathlib.Path(self.temp.name)
+        for d in ("authority","witness"):
+            (root/d).mkdir(mode=0o700)
+        paths=(root/"authority"/"ledger.sqlite",root/"witness"/"witness.sqlite")
         grants=[(self.account(),d,*self.scope[3:]) for d in ("d1","d2")]
-        return path,RecoveryAuthority.provision(path,self.scope[0],grants)
+        return paths,WitnessedAuthority.provision(*paths,self.scope[0],grants)
     def call(self,cmd):
         self.proc.stdin.write(cmd+"\n")
         self.proc.stdin.flush()
@@ -339,7 +342,7 @@ class Integration(unittest.TestCase):
             self.assertTrue(self.call("bootstrap d2").startswith("err "))
         finally:
             a.close()
-        a=RecoveryAuthority(path,self.scope[0])
+        a=WitnessedAuthority(*path,self.scope[0])
         try:
             floor=a.current().epoch
             self.restart_gateway(floor)
@@ -352,6 +355,46 @@ class Integration(unittest.TestCase):
             self.assertEqual(self.q.statuses(),[("old",1,"quarantined")])
             self.apply_authority(a.replace_grants(3,[]))
             self.assertTrue(self.call("bootstrap d1").startswith("err "))
+            self.assertTrue(self.call("bootstrap d2").startswith("err "))
+        finally:
+            a.close()
+
+    def test_witness_blocks_rolled_back_authority_before_gateway_reopen(self):
+        paths,a=self.authority()
+        ledger,witness=paths
+        try:
+            self.restart_gateway(a.current().epoch)
+            first=a.reserve(0)
+            self.apply_authority(first)
+        finally:
+            a.close()
+        stale=ledger.read_bytes()
+        a=WitnessedAuthority(*paths,self.scope[0])
+        try:
+            current=a.replace_grants(1,[first.grants[0]])
+            self.apply_authority(current)
+        finally:
+            a.close()
+        # Stop the old gateway, restore the actual older ledger bytes while
+        # retaining the current witness, then refuse to open the authority.
+        self.stop_gateway()
+        latest=ledger.read_bytes()
+        retained=witness.read_bytes()
+        ledger.write_bytes(stale)
+        with self.assertRaisesRegex(ValueError,"witness mismatch"):
+            WitnessedAuthority(*paths,self.scope[0])
+        self.assertEqual(ledger.read_bytes(),stale)
+        self.assertEqual(witness.read_bytes(),retained)
+        self.assertIsNotNone(self.proc.poll())
+        # Synthetic test-only restoration of the known current copy, not
+        # automatic repair. Only a verified pair may admit a fresh epoch.
+        ledger.write_bytes(latest)
+        a=WitnessedAuthority(*paths,self.scope[0])
+        try:
+            self.restart_gateway(a.current().epoch)
+            fresh=a.reserve(current.epoch)
+            self.apply_authority(fresh)
+            self.reopen(fresh.epoch);self.bootstrap(fresh.epoch)
             self.assertTrue(self.call("bootstrap d2").startswith("err "))
         finally:
             a.close()
