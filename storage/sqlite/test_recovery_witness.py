@@ -1,3 +1,4 @@
+from contextlib import closing
 import os
 import pathlib
 import sqlite3
@@ -71,7 +72,7 @@ class WitnessTests(unittest.TestCase):
         a=self.provision()
         a.replace_grants(0,[D1]);a.close()
         import json
-        with sqlite3.connect(self.ledger) as db:
+        with closing(sqlite3.connect(self.ledger)) as db, db:
             db.execute("UPDATE authority SET grants=?",(json.dumps([D1,D2],separators=(",",":")),))
         with self.assertRaisesRegex(ValueError,"witness mismatch"):self.reopen()
 
@@ -107,9 +108,9 @@ a.reserve(1)
         args=[sys.executable,"-B","-c",code,str(self.ledger),str(self.witness),str(pathlib.Path(__file__).parent)]
         self.assertEqual(subprocess.run(args,timeout=10).returncode,17)
         with self.assertRaisesRegex(ValueError,"witness mismatch"):self.reopen()
-        with sqlite3.connect(self.ledger) as db:
+        with closing(sqlite3.connect(self.ledger)) as db, db:
             self.assertEqual(db.execute("SELECT epoch FROM authority").fetchone(),(1,))
-        with sqlite3.connect(self.witness) as db:
+        with closing(sqlite3.connect(self.witness)) as db, db:
             self.assertEqual(db.execute("SELECT epoch FROM witness").fetchone(),(2,))
 
     def test_competing_reservations_do_not_split_stores(self):

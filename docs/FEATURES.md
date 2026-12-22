@@ -57,3 +57,13 @@ Candidate independent recovery witness: distinct store for epoch and canonical s
 Candidate challenge-bound recovery admission: fresh instance/floor/nonce, authenticated canonical snapshot, one-use correlation, current witnessed-state verification and fail-closed supervisor reconciliation. Synthetic shared in-memory key only; no production signing authority or remote protocol.
 
 Candidate repeatable confinement qualification: isolated distinct-UID negative tests for queue, lock, hot rollback journal and private SQLite backup; abrupt transaction interruption, exact frozen-batch recovery, old-attempt refusal and recovery-epoch quarantine. Integrated into existing PostgreSQL contract CI. Synthetic test evidence only, not an independently admitted production storage boundary.
+
+Candidate enqueue-only local storage broker: bounded strict JSON over Linux Unix sockets, kernel peer UID admission, supervisor-pinned queue/epoch, generic insertion/replay/refusal results, separate process and client identity qualification, restart persistence and denial of direct storage access. Synthetic reference only; no deployed service identity, remote authorization or privileged dispatcher IPC.
+
+Candidate broker admission budgets: constant-space monotonic request and body token buckets, charge before parsing/receipt, bounded owner-supervised idle polling and endpoint cleanup; unit and separate-UID fixture evidence. Not durable or distributed limits, a complete DoS defense, or deployed service supervision.
+
+Candidate bounded multiplexed local broker: up to eight active frames, incremental nonblocking socket reads, fixed deadlines, strict EOF and serialized owner-thread commits; full-slot refusal, stalled-peer isolation, slot reuse and controlled shutdown tested. Kernel backlog and synchronous storage latency remain availability boundaries.
+
+Candidate dedicated service identity fixture: distinct non-root storage UID, private data volume absent from read-only socket-only clients, actual runtime mount/identity inspection, signal-driven graceful shutdown, retained-volume restart and owner-only exact replay/dispatch audit. Reuses pinned Python fixture image; no production deployment.
+
+Candidate cooperative service lease and explicit stale-endpoint recovery: stable private flock, inode/owner checks, refusal of live or unsafe sockets, trusted supervisor recovery after actual abrupt container exit, exact retained-queue replay. Ordinary startup never auto-removes stale sockets. Not a distributed fence or automated production restart.

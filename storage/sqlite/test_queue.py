@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 import os
 import subprocess
@@ -53,7 +54,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(),before)
         # Restore only this synthetic fixture for normal teardown.
         import sqlite3
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE meta SET scope=?", (json.dumps(list(SCOPE)),))
         self.q=Queue(self.path,SCOPE,1)
         self.q.claim_dispatch()
@@ -527,7 +528,7 @@ sys.exit(0)
         for table in ("meta","queue","checkpoint","replica","staging","dispatch","conflict_detail","dispatch_attempt"):
             copy=self.path.parent/("missing-"+table+".sqlite")
             copy.write_bytes(self.path.read_bytes());copy.chmod(0o600)
-            with sqlite3.connect(copy) as db:db.execute("DROP TABLE "+table)
+            with closing(sqlite3.connect(copy)) as db, db:db.execute("DROP TABLE "+table)
             before=copy.read_bytes()
             with self.subTest(table=table):
                 with self.assertRaises((ValueError,sqlite3.DatabaseError)):Queue(copy,SCOPE,1)
@@ -541,7 +542,7 @@ sys.exit(0)
         for table in ("meta","checkpoint"):
             copy=self.path.parent/(table+"-row.sqlite")
             copy.write_bytes(self.path.read_bytes());copy.chmod(0o600)
-            with sqlite3.connect(copy) as db:db.execute("DELETE FROM "+table)
+            with closing(sqlite3.connect(copy)) as db, db:db.execute("DELETE FROM "+table)
             before=copy.read_bytes()
             with self.subTest(table=table):
                 with self.assertRaises(ValueError):Queue(copy,SCOPE,1)
