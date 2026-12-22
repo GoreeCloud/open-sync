@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from queue_store import Queue
+from queue_store import Queue, MAX_EVENTS
 from test_queue import SCOPE, m
 
 
@@ -177,3 +177,22 @@ class FamilyContinuityTests(unittest.TestCase):
                 finally:
                     self.q.db.execute("UPDATE queue SET body=?",(original,))
         self.assertEqual(self.receipt()["state"],"local-changes-pending")
+
+    def test_impossible_retained_receipt_not_reported_settled(self):
+        self.ready()
+        self.q.enqueue(1,m(base=2))
+        token,_=self.q.issue_attempt(1)
+        self.q.acknowledge(SCOPE,1,[("one",3,3)],attempt=token)
+        self.ready()
+        for cursor in (2,MAX_EVENTS+1):
+            with self.subTest(cursor=cursor):
+                self.q.db.execute("UPDATE queue SET receipt_cursor=?",(cursor,))
+                before=self.path.read_bytes()
+                try:
+                    with self.assertRaises(ValueError):
+                        self.q.continuity_snapshot(SCOPE,1)
+                    self.assertEqual(before,self.path.read_bytes())
+                    self.assertFalse(self.q.db.in_transaction)
+                finally:
+                    self.q.db.execute("UPDATE queue SET receipt_cursor=3")
+        self.assertTrue(self.receipt()["local_queue_settled"])

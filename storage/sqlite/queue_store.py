@@ -22,6 +22,11 @@ def ident(value):
 def integer(value, minimum=0):
     return type(value) is int and minimum <= value <= MAX_INT
 
+def receipt_position(cursor,revision):
+    """Reference history bounds shared by inbound and retained receipts."""
+    return (integer(cursor,1) and integer(revision,1)
+            and revision<=cursor<=MAX_EVENTS)
+
 def mutation(value):
     if not isinstance(value, dict) or set(value) != {"id","record","base","schema","op","payload"}:
         raise ValueError("invalid mutation")
@@ -214,15 +219,10 @@ class Queue:
                     or started not in (0,1) or complete not in (0,1)
                     or (not started and (pos or complete)) or (ready and not (started and complete))):
                 raise ValueError("inconsistent checkpoint")
-            if started:
-                # Each event contributes exactly one record revision, including
-                # tombstones. A completed replica or partial stage is a prefix.
-                table="replica" if complete else "staging"
-                count,total=self.db.execute("SELECT count(*),coalesce(sum(revision),0) FROM "+table).fetchone()
-                if count>pos or total!=pos or self.db.execute(
-                    "SELECT 1 FROM "+table+" WHERE typeof(revision)<>'integer' OR revision<1 OR revision>? LIMIT 1",
-                    (MAX_EVENTS,)).fetchone():
-                    raise ValueError("checkpoint and replica disagree")
+            # A prior complete replica may remain hidden during rebootstrap.
+            # Validate both stores, but bind only the active prefix to pos.
+            self._validate_replica_rows("replica",pos if complete else None if started else 0)
+            self._validate_replica_rows("staging",pos if started and not complete else 0)
         if version>=3:
             ids=self._dispatch_ids(epoch)
             if ids is not None:
@@ -251,6 +251,33 @@ class Queue:
                     self.db.execute("SELECT epoch,status FROM queue WHERE id=?",(mid,)).fetchone()!=(epoch,"acked")
                     for mid in ids)):
                     raise ValueError("completed attempt lost its receipts")
+
+    def _validate_replica_rows(self,table,position):
+        """Validate stored record shapes and byte limits without loading payloads."""
+        assert table in ("replica","staging")
+        # Limit arithmetic to valid bounded rows before aggregating. SQLite
+        # length(BLOB) measures bytes, unlike length(TEXT), and no payload
+        # contents are returned to Python on this path.
+        count=self.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        if count>MAX_EVENTS or (position is not None and count>position):
+            raise ValueError("invalid replica inventory")
+        if self.db.execute(f"""SELECT 1 FROM {table} WHERE
+                typeof(record)<>'text' OR length(record) NOT BETWEEN 1 AND 96
+                OR length(CAST(record AS BLOB))<>length(record)
+                OR record GLOB '*[^A-Za-z0-9_.-]*'
+                OR typeof(revision)<>'integer' OR revision NOT BETWEEN 1 AND ?
+                OR typeof(deleted)<>'integer' OR deleted NOT IN (0,1)
+                OR (deleted=1 AND payload IS NOT NULL)
+                OR (deleted=0 AND (typeof(payload)<>'blob'
+                    OR length(payload) NOT BETWEEN 1 AND ?))
+                LIMIT 1""",(MAX_EVENTS,MAX_PAYLOAD)).fetchone():
+            raise ValueError("invalid replica record")
+        distinct,total,size=self.db.execute(f"""SELECT count(DISTINCT record),
+            coalesce(sum(revision),0),coalesce(sum(length(payload)),0)
+            FROM {table}""").fetchone()
+        if (distinct!=count or total>MAX_EVENTS or size>MAX_BYTES
+                or (position is not None and total!=position)):
+            raise ValueError("checkpoint and replica disagree")
 
     @contextlib.contextmanager
     def tx(self):
@@ -558,7 +585,7 @@ class Queue:
         """Only an authenticated durable server ACK may call this in a future SDK.
         This reference accepts synthetic receipt tuples (mutation_id,cursor,revision).
         """
-        if not isinstance(receipts,list) or not 1<=len(receipts)<=32 or any(not isinstance(x,(tuple,list)) or len(x)!=3 or not ident(x[0]) or not integer(x[1],1) or not integer(x[2],1) for x in receipts):
+        if not isinstance(receipts,list) or not 1<=len(receipts)<=32 or any(not isinstance(x,(tuple,list)) or len(x)!=3 or not ident(x[0]) or not receipt_position(x[1],x[2]) for x in receipts):
             raise ValueError("invalid receipts")
         if len({x[0] for x in receipts})!=len(receipts):
             raise ValueError("duplicate receipts")
@@ -715,7 +742,7 @@ class Queue:
                     raise ValueError("invalid continuity mutation") from None
                 if status=="acked":
                     position=(row_epoch,cursor)
-                    if (not integer(cursor,1) or not integer(revision,1)
+                    if (not receipt_position(cursor,revision)
                             or revision!=value["base"]+1 or position in receipt_positions):
                         raise ValueError("invalid continuity receipt")
                     receipt_positions.add(position)
