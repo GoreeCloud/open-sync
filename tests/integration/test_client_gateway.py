@@ -53,12 +53,14 @@ class Integration(unittest.TestCase):
         self.q.claim_dispatch()
         self.recovery_key=secrets.token_bytes(32)
         self.issuer=RecoveryIssuer(self.recovery_key)
-        self.proc=subprocess.Popen([FIXTURE,*self.fixture_args()],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
+        self.proc=self.start_gateway(0)
         self.assertEqual(self.call("recover 1"),"ok")
     def tearDown(self):
         self.q.close()
         self.stop_gateway()
         self.temp.cleanup()
+    def start_gateway(self,floor):
+        return subprocess.Popen([FIXTURE,"--authority-floor",str(floor),*self.fixture_args()],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
     def stop_gateway(self):
         self.proc.stdin.close()
         try:
@@ -70,7 +72,7 @@ class Integration(unittest.TestCase):
     def restart_gateway(self,floor):
         self.stop_gateway()
         self.admission=RecoveryAdmission(self.recovery_key,self.scope[0],floor)
-        self.proc=subprocess.Popen([FIXTURE,"--authority-floor",str(floor),*self.fixture_args()],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
+        self.proc=self.start_gateway(floor)
     def apply_authority(self,authority,snapshot):
         try:
             envelope=self.issuer.issue(authority,self.admission.challenge())

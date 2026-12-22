@@ -20,15 +20,17 @@ def mutation(mid, record, base, payload):
     return json.dumps([{"id": mid, "record": record, "base": base, "schema": 1,
                         "op": "put", "payload": payload}], separators=(",", ":"))
 
-def push(device, body):
-    # All parameters are fixed synthetic literals constructed here, not user input.
-    return f"SELECT open_sync.push('race','{device}','browser','default','settings','{body}'::jsonb);"
+EPOCH = 0
 
-def launch(query, name):
+def push(device, body, epoch=None):
+    # All parameters are fixed synthetic literals constructed here, not user input.
+    return f"SELECT open_sync.fenced_push({epoch or EPOCH},'race','{device}','browser','default','settings','{body}'::jsonb);"
+
+def launch(query, name, role="open_sync_gateway"):
     p = subprocess.Popen(BASE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True)
     p.stdin.write("\\set VERBOSITY verbose\nSET application_name='" + name + "';\n"
-                  "SET statement_timeout='15s';\nSET ROLE open_sync_gateway;\n" + query + "\n")
+                  "SET statement_timeout='15s';\nSET ROLE " + role + ";\n" + query + "\n")
     p.stdin.flush()
     return p
 
@@ -82,7 +84,43 @@ def race(first, second, name, expected, first_commit="COMMIT;"):
                 p.kill()
                 p.communicate(timeout=5)
 
+def fence_race():
+    """An admitted write finishes first; a later one from that epoch never starts."""
+    old, new = EPOCH, EPOCH + 1
+    held = advance = late = None
+    try:
+        held = launch("BEGIN;\n" + push("d1", mutation("f1", "r", 3, "07"), old), "fence-held")
+        deadline = time.monotonic() + 10
+        while sql("SELECT count(*) FROM pg_stat_activity WHERE application_name='fence-held'"
+                  " AND state='idle in transaction';") != "1":
+            assert held.poll() is None and time.monotonic() < deadline, "writer did not hold"
+            time.sleep(0.1)
+        advance = launch(f"SELECT open_sync.advance_recovery_epoch({new});\n\\q",
+                         "fence-advance", "open_sync_recovery")
+        wait_locked("fence-advance", advance)
+        # Without a fair lock this could keep overtaking the waiting authority.
+        late = launch(push("d1", mutation("f2", "r", 4, "08"), old) + "\n\\q", "fence-late")
+        wait_locked("fence-late", late)
+        first = finish(held, "COMMIT;\n\\q")
+        assert json.loads(first.splitlines()[0]) == [{"cursor": 4, "revision": 4}]
+        assert finish(advance) == str(new)
+        finish(late, expect="GC003")
+    finally:
+        for p in (held, advance, late):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.communicate(timeout=5)
+    assert sql("SELECT cursor FROM open_sync.scopes WHERE account='race';") == "4"
+    # Exact replay of a committed write is refused at the old epoch, kept at the new.
+    replay = mutation("f1", "r", 3, "07")
+    finish(launch(push("d1", replay, old) + "\n\\q", "fence-old"), expect="GC003")
+    out = finish(launch(push("d1", replay, new) + "\n\\q", "fence-new"))
+    assert json.loads(out) == [{"cursor": 4, "revision": 4}]
+
 def main():
+    global EPOCH
+    EPOCH = int(sql("SELECT epoch FROM open_sync.recovery_fence;"))
+    assert EPOCH > 0
     sql("""INSERT INTO open_sync.scopes(account,app,profile,collection)
            VALUES('race','browser','default','settings');
            INSERT INTO open_sync.grants(scope_id,device)
@@ -128,7 +166,8 @@ def main():
                 p.kill()
                 p.communicate(timeout=5)
     assert sql("SELECT cursor FROM open_sync.scopes WHERE account='race';") == "3"
-    print("PASS: observed lock contention, stale writer, concurrent exact retry, rollback handoff, revocation race")
+    fence_race()
+    print("PASS: observed lock contention, stale writer, concurrent exact retry, rollback handoff, revocation race, recovery fence race")
 
 if __name__ == "__main__":
     main()

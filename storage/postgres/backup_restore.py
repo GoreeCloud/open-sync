@@ -22,9 +22,10 @@ def sql(cid, query):
                "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", DB,
                data=query.encode()).decode().strip()
 
-def state(cid):
+def state(cid, fence=True):
     # Compare every logical row, including payload bytes and replay request bodies.
-    return sql(cid, """SELECT jsonb_build_object(
+    extra = "'fence',(SELECT to_jsonb(x) FROM open_sync.recovery_fence x)," if fence else ""
+    return sql(cid, "SELECT jsonb_build_object(" + extra + """
       'scopes',(SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM open_sync.scopes x),
       'grants',(SELECT jsonb_agg(to_jsonb(x) ORDER BY scope_id,device) FROM open_sync.grants x),
       'records',(SELECT jsonb_agg(to_jsonb(x) ORDER BY scope_id,record_id) FROM open_sync.records x),
@@ -66,31 +67,34 @@ def main(source):
             ready(target)
             assert sql(target,"SELECT count(*) FROM pg_namespace WHERE nspname='open_sync';") == "0"
             # pg_dump does not include cluster roles. Recreate only reviewed fixture roles.
-            sql(target,"CREATE ROLE open_sync_owner NOLOGIN; CREATE ROLE open_sync_gateway NOLOGIN;")
+            sql(target,"CREATE ROLE open_sync_owner NOLOGIN; CREATE ROLE open_sync_gateway NOLOGIN; CREATE ROLE open_sync_recovery NOLOGIN;")
             payload = archive.read_bytes()
             assert hashlib.sha256(payload).digest() == digest
             run("docker","exec","-i",target,"pg_restore","-U","postgres","-d",DB,
                 "--exit-on-error","--single-transaction",data=payload)
             assert state(target) == original, "logical restore mismatch"
-            # Reuse existing receipt/revocation and privilege checks against the fresh database.
+            data = state(target, fence=False)
+            # roles.sql first proves that the restored database refuses the epoch it
+            # was backed up with, then advances it as the recovery authority.
             for file in ("restart.sql","roles.sql"):
                 try:
                     run("docker","exec","-i",target,"psql","-X","-v","ON_ERROR_STOP=1",
                         "-U","postgres","-d",DB,data=pathlib.Path(file).read_bytes())
                 except subprocess.CalledProcessError as exc:
                     raise RuntimeError(f"synthetic {file} check failed: {exc.stderr.decode()[-1200:]}") from exc
-            assert state(target) == original, "post-restore replay changed data"
+            assert state(target, fence=False) == data, "post-restore replay changed data"
+            epoch = int(sql(target, "SELECT epoch FROM open_sync.recovery_fence;"))
+            assert epoch == json.loads(original)["fence"]["epoch"] + 1
             # Verify sequence allocation and continuing writes, only on the restore.
             assert sql(target,"""WITH s AS (INSERT INTO open_sync.scopes(account,app,profile,collection)
                       VALUES('restore-new','browser','default','settings') RETURNING id)
                       SELECT count(*) FROM s;""") == "1"
             sql(target,"INSERT INTO open_sync.grants(scope_id,device) SELECT id,'d' FROM open_sync.scopes WHERE account='restore-new';")
-            receipt = sql(target, """SET ROLE open_sync_gateway;
-            SELECT open_sync.push('restore-new','d','browser','default','settings',
+            receipt = sql(target, f"SET ROLE open_sync_gateway; SELECT open_sync.fenced_push({epoch}," + """'restore-new','d','browser','default','settings',
             '[{"id":"new","record":"r","base":0,"schema":1,"op":"put","payload":"01"}]'::jsonb);""")
             assert json.loads(receipt) == [{"cursor":1,"revision":1}]
             assert state(source) == original, "restore modified source"
-            print("PASS: fresh-container logical backup/restore, checksum gate, all five tables, persisted receipts/revocation, privileges, sequence, continuing writes, source unchanged")
+            print("PASS: fresh-container logical backup/restore, checksum gate, all six tables, restored fence closed, persisted receipts/revocation, privileges, sequence, continuing writes, source unchanged")
         finally:
             if target:
                 run("docker","rm","-f","-v",target)

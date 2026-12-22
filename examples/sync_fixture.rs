@@ -15,7 +15,7 @@ fn main() -> io::Result<()> {
     match backend_args {
         [] => run(Fixture::new(Engine::default(), "account".into(), floor)),
         [mode, cid, account] if mode == "--postgres-fixture" && synthetic_account(account) => run(
-            Fixture::new(FixtureBackend { cid: cid.clone() }, account.clone(), floor),
+            Fixture::new(FixtureBackend::new(cid.clone()), account.clone(), floor),
         ),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,

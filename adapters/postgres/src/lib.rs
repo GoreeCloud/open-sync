@@ -26,14 +26,16 @@ use tokio_postgres::{Client, NoTls, Row};
 /// The only role the adapter executes storage routines as.
 pub const GATEWAY_ROLE: &str = "open_sync_gateway";
 const OWNER_ROLE: &str = "open_sync_owner";
+const RECOVERY_ROLE: &str = "open_sync_recovery";
 const MIN_SERVER_VERSION: i32 = 160_000;
 const MAX_DEADLINE: Duration = Duration::from_secs(60);
 
+const BIND: &str = "SELECT open_sync.confirm_epoch($1)";
 const PUSH: &str = "SELECT (r.v->>'cursor')::bigint, (r.v->>'revision')::bigint \
-    FROM jsonb_array_elements(open_sync.push($1,$2,$3,$4,$5,$6::text::jsonb)) \
+    FROM jsonb_array_elements(open_sync.fenced_push($1,$2,$3,$4,$5,$6,$7::text::jsonb)) \
     WITH ORDINALITY AS r(v,n) ORDER BY r.n";
 const PULL: &str = "WITH p AS MATERIALIZED \
-    (SELECT open_sync.pull($1,$2,$3,$4,$5,$6,$7) AS v) \
+    (SELECT open_sync.fenced_pull($1,$2,$3,$4,$5,$6,$7,$8) AS v) \
     SELECT (p.v->>'next_cursor')::bigint, (p.v->>'has_more')::boolean, \
         (e.v->>'cursor')::bigint, e.v->>'record', (e.v->>'revision')::bigint, \
         (e.v->>'schema')::bigint, e.v->>'op', decode(e.v->>'payload','hex') \
@@ -41,7 +43,7 @@ const PULL: &str = "WITH p AS MATERIALIZED \
         WITH ORDINALITY AS e(v,n) ON true ORDER BY e.n";
 const ADMIT: &str = "SELECT current_user::text, \
         (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication), \
-        pg_has_role(session_user, $1, 'MEMBER'), \
+        pg_has_role(session_user, $1, 'MEMBER') OR pg_has_role(session_user, $2, 'MEMBER'), \
         current_setting('server_version_num')::integer, \
         current_setting('fsync')::boolean AND current_setting('full_page_writes')::boolean \
     FROM pg_roles r WHERE r.rolname = session_user";
@@ -53,7 +55,8 @@ pub enum AdmissionError {
     UnsafeSocketDirectory,
     Unavailable,
     /// The login is a superuser, holds an administrative attribute, or can
-    /// become the schema owner. Use a login that is only a gateway member.
+    /// become the schema owner or the recovery authority. Use a login that is
+    /// only a gateway member.
     PrivilegedLogin,
     /// Wrong effective role, unsupported version or non-durable server settings.
     UnqualifiedServer,
@@ -142,6 +145,7 @@ pub struct PostgresBackend {
     // Declared before the runtime so the session is dropped first.
     live: Option<Live>,
     runtime: Runtime,
+    epoch: Option<i64>,
 }
 impl PostgresBackend {
     /// Connect and qualify the server before any storage call is possible.
@@ -155,6 +159,7 @@ impl PostgresBackend {
             config,
             live: None,
             runtime,
+            epoch: None,
         };
         backend.ensure(Instant::now() + backend.config.deadline)?;
         Ok(backend)
@@ -245,14 +250,17 @@ async fn open(config: &Config) -> Result<Live, AdmissionError> {
         .map_err(|e| refused(&e))?;
     let row = live
         .client
-        .query_typed(ADMIT, &[(&OWNER_ROLE, Type::TEXT)])
+        .query_typed(
+            ADMIT,
+            &[(&OWNER_ROLE, Type::TEXT), (&RECOVERY_ROLE, Type::TEXT)],
+        )
         .await
         .map_err(|e| refused(&e))?
         .pop()
         .ok_or(AdmissionError::UnqualifiedServer)?;
     let admin: bool = fact(&row, 1)?;
-    let owner: bool = fact(&row, 2)?;
-    if admin || owner {
+    let controls: bool = fact(&row, 2)?;
+    if admin || controls {
         return Err(AdmissionError::PrivilegedLogin);
     }
     let role: String = fact(&row, 0)?;
@@ -298,6 +306,7 @@ fn history(value: i64) -> Result<u64, Error> {
 fn common_fault(code: &str) -> Error {
     match code {
         "42501" => Error::Denied,
+        "GC003" => Error::StaleEpoch,
         // serialization_failure, deadlock_detected, lock_not_available
         "40001" | "40P01" | "55P03" => Error::RetryTransaction,
         _ => Error::BackendUncertain,
@@ -461,6 +470,20 @@ fn page(rows: &[Row], after: u64, limit: usize) -> Result<Page, Error> {
 }
 
 impl StorageBackend for PostgresBackend {
+    /// Kept across reconnection: a new session still presents the same epoch,
+    /// and the database checks it again inside every statement.
+    fn bind_epoch(&mut self, epoch: u64) -> Result<(), Error> {
+        self.epoch = None;
+        let value = i64::try_from(epoch).map_err(|_| Error::Invalid)?;
+        let rows = self.query(BIND, &[(&value, Type::INT8)], |code, _| common_fault(code))?;
+        match rows.as_slice() {
+            [row] if cell::<i64>(row, 0)? == value => {
+                self.epoch = Some(value);
+                Ok(())
+            }
+            _ => Err(Error::BackendUncertain),
+        }
+    }
     fn push(
         &mut self,
         p: &Principal,
@@ -469,9 +492,11 @@ impl StorageBackend for PostgresBackend {
     ) -> Result<Vec<Receipt>, Error> {
         let [account, device, app, profile, name] = scope(p, c)?;
         let body = encode(batch)?;
+        let epoch = self.epoch.ok_or(Error::StaleEpoch)?;
         let rows = self.query(
             PUSH,
             &[
+                (&epoch, Type::INT8),
                 (&account, Type::TEXT),
                 (&device, Type::TEXT),
                 (&app, Type::TEXT),
@@ -503,9 +528,11 @@ impl StorageBackend for PostgresBackend {
         }
         let position = i64::try_from(after).map_err(|_| Error::InvalidCursor)?;
         let count = i32::try_from(limit).map_err(|_| Error::Invalid)?;
+        let epoch = self.epoch.ok_or(Error::StaleEpoch)?;
         let rows = self.query(
             PULL,
             &[
+                (&epoch, Type::INT8),
                 (&account, Type::TEXT),
                 (&device, Type::TEXT),
                 (&app, Type::TEXT),
@@ -549,6 +576,8 @@ mod tests {
         assert_eq!(push_fault("54000", None, &[]), Error::Capacity);
         assert_eq!(push_fault("GC002", None, &[]), Error::ReplayMismatch);
         assert_eq!(pull_fault("GC001"), Error::BackendUncertain);
+        assert_eq!(push_fault("GC003", None, &[]), Error::StaleEpoch);
+        assert_eq!(pull_fault("GC003"), Error::StaleEpoch);
         for code in ["40001", "40P01", "55P03"] {
             assert_eq!(push_fault(code, None, &[]), Error::RetryTransaction);
             assert_eq!(pull_fault(code), Error::RetryTransaction);

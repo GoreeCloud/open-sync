@@ -2,6 +2,7 @@
 BEGIN;
 CREATE ROLE open_sync_owner NOLOGIN;
 CREATE ROLE open_sync_gateway NOLOGIN;
+CREATE ROLE open_sync_recovery NOLOGIN;
 CREATE SCHEMA open_sync AUTHORIZATION open_sync_owner;
 SET LOCAL ROLE open_sync_owner;
 REVOKE ALL ON SCHEMA open_sync FROM PUBLIC;
@@ -50,6 +51,56 @@ CREATE TABLE receipts (
     FOREIGN KEY(scope_id, device) REFERENCES grants(scope_id, device),
     FOREIGN KEY(scope_id, cursor) REFERENCES events(scope_id, cursor)
 );
+
+-- Database-enforced recovery fence. Epoch 0 admits nobody, so a new database is
+-- closed until the recovery authority opens it at an independently reserved epoch.
+CREATE TABLE recovery_fence (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    epoch bigint NOT NULL CHECK (epoch >= 0),
+    origin text,
+    CHECK ((epoch = 0) = (origin IS NULL))
+);
+INSERT INTO recovery_fence(epoch) VALUES (0);
+
+-- Identifies this physical database. A logical restore into another cluster or
+-- database keeps the fence row but not this value, so it starts closed too.
+CREATE FUNCTION database_origin() RETURNS text
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT c.system_identifier::text || '/' || d.oid::text
+    FROM pg_control_system() c, pg_database d WHERE d.datname = current_database()
+$$;
+
+-- FOR SHARE is held to the end of the caller's transaction. Take it before any
+-- scope or grant lock so that lock order is always fence, scope, grant.
+CREATE FUNCTION require_epoch(p_epoch bigint) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, open_sync, pg_temp AS $$
+DECLARE f recovery_fence%ROWTYPE;
+BEGIN
+    SELECT * INTO f FROM recovery_fence FOR SHARE;
+    IF NOT FOUND OR p_epoch IS NULL OR p_epoch < 1 OR f.epoch IS DISTINCT FROM p_epoch
+        OR f.origin IS DISTINCT FROM database_origin() THEN
+        RAISE EXCEPTION 'stale epoch' USING ERRCODE='GC003';
+    END IF;
+END $$;
+
+-- Recovery authority only. The table lock waits for every admitted transaction
+-- and queues later ones behind it: once this commits, no older epoch can write.
+-- Repeating the current epoch is a harmless retry, except after a restore.
+CREATE FUNCTION advance_recovery_epoch(p_epoch bigint) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+DECLARE f recovery_fence%ROWTYPE; here text := database_origin();
+BEGIN
+    LOCK TABLE recovery_fence IN EXCLUSIVE MODE;
+    SELECT * INTO f FROM recovery_fence FOR UPDATE;
+    IF NOT FOUND OR here IS NULL OR p_epoch IS NULL OR p_epoch < 1 OR p_epoch < f.epoch
+        OR (p_epoch = f.epoch AND f.origin IS DISTINCT FROM here) THEN
+        RAISE EXCEPTION 'stale epoch' USING ERRCODE='GC003';
+    END IF;
+    IF p_epoch > f.epoch THEN
+        UPDATE recovery_fence SET epoch = p_epoch, origin = here;
+    END IF;
+    RETURN p_epoch;
+END $$;
 
 -- Account/device are trusted harness inputs, not proof of identity.
 -- Lock scope then grant to serialize writers and coordinate grant changes.
@@ -158,9 +209,33 @@ BEGIN
     FROM (SELECT * FROM events WHERE scope_id=s.id AND cursor>after_cursor ORDER BY cursor LIMIT page_limit) e;
     RETURN jsonb_build_object('events',page,'next_cursor',next_cursor,'has_more',next_cursor<s.cursor);
 END $$;
+-- The only routines a gateway may call. The unfenced ones stay owner-only.
+CREATE FUNCTION confirm_epoch(p_epoch bigint) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+BEGIN
+    PERFORM require_epoch(p_epoch);
+    RETURN p_epoch;
+END $$;
+CREATE FUNCTION fenced_push(p_epoch bigint, p_account text, p_device text, p_app text,
+                            p_profile text, p_collection text, batch jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+BEGIN
+    PERFORM require_epoch(p_epoch);
+    RETURN push(p_account, p_device, p_app, p_profile, p_collection, batch);
+END $$;
+CREATE FUNCTION fenced_pull(p_epoch bigint, p_account text, p_device text, p_app text,
+                            p_profile text, p_collection text, after_cursor bigint,
+                            page_limit integer) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+BEGIN
+    PERFORM require_epoch(p_epoch);
+    RETURN pull(p_account, p_device, p_app, p_profile, p_collection, after_cursor, page_limit);
+END $$;
 REVOKE ALL ON ALL TABLES IN SCHEMA open_sync FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA open_sync FROM PUBLIC;
-GRANT USAGE ON SCHEMA open_sync TO open_sync_gateway;
-GRANT EXECUTE ON FUNCTION push(text,text,text,text,text,jsonb) TO open_sync_gateway;
-GRANT EXECUTE ON FUNCTION pull(text,text,text,text,text,bigint,integer) TO open_sync_gateway;
+GRANT USAGE ON SCHEMA open_sync TO open_sync_gateway, open_sync_recovery;
+GRANT EXECUTE ON FUNCTION confirm_epoch(bigint) TO open_sync_gateway;
+GRANT EXECUTE ON FUNCTION fenced_push(bigint,text,text,text,text,text,jsonb) TO open_sync_gateway;
+GRANT EXECUTE ON FUNCTION fenced_pull(bigint,text,text,text,text,text,bigint,integer) TO open_sync_gateway;
+GRANT EXECUTE ON FUNCTION advance_recovery_epoch(bigint) TO open_sync_recovery;
 COMMIT;

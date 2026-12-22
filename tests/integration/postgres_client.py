@@ -37,8 +37,22 @@ class Persistent(Integration):
         if SOCKET:
             return ["--postgres-native",SOCKET,self.synthetic_account]
         return ["--postgres-fixture",CID,self.synthetic_account]
+    def fence(self,epoch):
+        """Advance the database as the separate recovery authority."""
+        try:
+            sql(f"SET ROLE open_sync_recovery; SELECT open_sync.advance_recovery_epoch({epoch});")
+        except subprocess.CalledProcessError as exc:
+            # The gateway under test must still see and refuse the stale epoch.
+            if "stale epoch" not in exc.stderr:
+                raise
+    def call(self,cmd):
+        words=cmd.split()
+        if words[0] in ("recover","recover-grants"):
+            self.fence(int(words[1]))
+        return super().call(cmd)
     def setUp(self):
         verify()
+        sql("UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL;")
         self.synthetic_account="pgref-"+uuid.uuid4().hex
         sql(f"""INSERT INTO open_sync.scopes(account,app,profile,collection)
         VALUES ('{self.synthetic_account}','browser','default','settings');
@@ -80,6 +94,29 @@ class Persistent(Integration):
         self.reopen()
         self.assertEqual(self.q.replica_snapshot(1),(1,[("r",1,bytes.fromhex("deadbeef"),0)]))
         self.assertEqual(self.issue(1),[])
+
+    def test_superseded_gateway_is_fenced_and_its_queue_survives(self):
+        self.bootstrap()
+        self.q.enqueue(1,m("old"))
+        old=new=self.proc
+        try:
+            # Recovery elsewhere, while the first gateway keeps running.
+            self.proc=self.start_gateway(1)
+            new=self.proc
+            self.assertEqual(self.call("recover 2"),"ok")
+            self.assertEqual(self.call("bootstrap d2"),"ok 0 0")
+            self.assertEqual(self.send([m("new")],epoch=2,device="d2"),[("new",1,1)])
+            self.proc=old
+            self.assertIn("StaleEpoch",self.send(self.issue(1)))
+            self.assertIn("Closed",self.call("delta d1 0"))
+            self.stop_gateway()
+        finally:
+            self.proc=new
+        self.assertEqual(self.issue(1),[m("old")])
+        self.assertEqual(self.q.replica_snapshot(1),(0,[]))
+        self.assertEqual(sql(f"""SELECT string_agg(mutation_id,',') FROM open_sync.receipts
+            WHERE scope_id=(SELECT id FROM open_sync.scopes
+            WHERE account='{self.synthetic_account}');"""),"new")
 
     def test_unavailable_database_preserves_queue_and_checkpoint(self):
         self.bootstrap()

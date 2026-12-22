@@ -1,17 +1,18 @@
 # Native PostgreSQL adapter
 
-**Internal document revision:** rev.1
+**Internal document revision:** rev.2
 
 **Last edited:** 2026-12-22
 
-Experimental native `StorageBackend` for the Open Sync recovery gateway. It speaks the PostgreSQL protocol through [tokio-postgres](https://github.com/rust-postgres/rust-postgres) and calls only the two reviewed routines in [`storage/postgres/schema.sql`](../../storage/postgres/schema.sql). It is tested with synthetic data against disposable databases. It is not deployed, and it is not an authentication, consent or encryption layer.
+Experimental native `StorageBackend` for the Open Sync recovery gateway. It speaks the PostgreSQL protocol through [tokio-postgres](https://github.com/rust-postgres/rust-postgres) and calls only the three fenced gateway routines in [`storage/postgres/schema.sql`](../../storage/postgres/schema.sql). It is tested with synthetic data against disposable databases. It is not deployed, and it is not an authentication, consent or encryption layer.
 
 ## Boundary
 
 - **Local socket only.** The endpoint is a private Unix-domain socket directory. There is no TCP, TLS, password or token option, so the adapter cannot send credentials or data across a network. Remote databases need a separately qualified TLS and credential design.
 - **No default endpoint.** Every operator supplies their own socket directory, database and login. Missing or ambiguous configuration is refused.
 - **Socket checks.** The directory must not be a symlink or world-writable, and the socket must belong to the directory owner. This stops another local user from planting a listener. It does not protect against the same user or root.
-- **Least privilege.** Every new session must be able to become `open_sync_gateway`. A superuser, a login with an administrative attribute, or a login that can become `open_sync_owner` is refused, as are servers older than PostgreSQL 16 or running with `fsync` or `full_page_writes` disabled. `synchronous_commit` is set on for the session.
+- **Least privilege.** Every new session must be able to become `open_sync_gateway`. A superuser, a login with an administrative attribute, or a login that can become `open_sync_owner` or `open_sync_recovery` is refused, as are servers older than PostgreSQL 16 or running with `fsync` or `full_page_writes` disabled. `synchronous_commit` is set on for the session.
+- **Recovery fence.** The backend must be bound to an epoch that the database confirms, and every statement presents it again. A superseded backend can neither read nor write. See the [fence rules](../../docs/RECOVERY-GATEWAY.md#database-recovery-fence).
 - **Trusted principals.** Account and device values come from the gateway. The database checks its own grants as well, but neither check proves who a caller is.
 
 Example login for an operator-controlled database:
@@ -28,6 +29,7 @@ GRANT open_sync_gateway TO open_sync_native;
 | Receipts | PostgreSQL confirmed the commit | Record the receipts |
 | `Conflict`, `ReplayMismatch`, `Denied`, `Invalid`, `InvalidCursor`, `Capacity` | The whole statement rolled back | Resolve; do not blindly retry |
 | `RetryTransaction` | Serialization failure, deadlock or lock timeout; rolled back | Retry the exact batch |
+| `StaleEpoch` | A newer recovery owns this database, or it is still closed | Stop this gateway; never retry from it |
 | `BackendUncertain` | Lost connection, expired deadline, or a response that failed validation | Retry the exact batch; it may already be committed |
 
 The adapter never retries a write. One deadline covers the liveness probe, any reconnection and the statement. When it expires the client drops the session, and the server cancels the abandoned statement about one second later. A commit can still land in between; retrying the same mutation IDs then returns the original receipts. Error values never carry server text, payloads or identifiers beyond the documented conflict fields.
@@ -60,8 +62,8 @@ cargo build --locked --examples
 bash test.sh
 ```
 
-`test.sh` runs the live adapter contract, then the same persistent client scenarios that qualify the process-bridge fixture, this time through the native driver. The live contract covers commit, replay, conflict and paging; the largest batch; database-side denial; refused logins; competing writers; a terminated session; a killed server; a frozen server; and a commit that lands after the client's deadline.
+`test.sh` runs the live adapter contract, then the same persistent client scenarios that qualify the process-bridge fixture, this time through the native driver. The live contract covers commit, replay, conflict and paging; the largest batch; database-side denial; refused logins; competing writers; a terminated session; a killed server; a frozen server; a commit that lands after the client's deadline; a superseded backend; and a fence advanced while an abandoned write is still running.
 
 ## Not qualified
 
-TLS or remote databases, production credentials, connection pooling, load, distributed writer fencing, encrypted payloads, schema migration, production backup and restore, and authenticated Identity or consent. These remain open release gates; see the [roadmap](../../docs/ROADMAP.md) and [issue #27](https://github.com/GoreeCloud/open-sync/issues/27).
+TLS or remote databases, production credentials, connection pooling, load, fencing across several databases, encrypted payloads, schema migration, production backup and restore, and authenticated Identity or consent. These remain open release gates; see the [roadmap](../../docs/ROADMAP.md) and [issue #27](https://github.com/GoreeCloud/open-sync/issues/27).
