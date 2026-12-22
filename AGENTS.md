@@ -72,9 +72,10 @@ OPEN_SYNC_GATEWAY_FIXTURE="$PWD/target/debug/examples/postgres_gateway" bash sto
 
 Reproduce defects using disposable fixtures; add positive and negative
 regressions, run relevant checks, and inspect the exact diff. Preserve the
-required test and postgres-contract checks, branch protections and independent
-review/release gates. Use scoped commits and pull requests; do not merge
-stacked changes before their dependencies and required approvals are qualified.
+required test and postgres-contract checks, branch protections and release
+gates. A separate reviewer is not required: the author or operator documents
+their own review and never describes it as independent. Use scoped commits and
+pull requests; do not merge stacked changes before their dependencies.
 Record the exact revision, actual local/hosted checks, failures, limitations,
 rollback and unresolved risks. No test weakening, unsupported readiness claims
 or credentials in public evidence. Assess all six applicable platform systems

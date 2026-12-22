@@ -11,6 +11,7 @@ from pathlib import Path
 import socket
 import selectors
 from dataclasses import dataclass, field
+import sqlite3
 import stat
 import struct
 import time
@@ -25,6 +26,7 @@ BYTE_BURST=4*MAX_FRAME
 BYTE_RATE=MAX_FRAME
 IDLE_POLL=0.25
 MAX_CONNECTIONS=8
+TRANSIENT_STORAGE=(sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED,sqlite3.SQLITE_FULL)
 
 def unique_object(pairs):
     out={}
@@ -155,7 +157,15 @@ class EnqueueBroker:
 
     def _commit(self,body):
         value=decode(body)
-        return b"I" if self.queue.enqueue(self.epoch,value) else b"R"
+        try:
+            inserted=self.queue.enqueue(self.epoch,value)
+        except sqlite3.OperationalError as exc:
+            # Contention or exhausted space rolls back and refuses this request
+            # only. Any other storage fault still stops the service for review.
+            if getattr(exc,"sqlite_errorcode",0)&0xff not in TRANSIENT_STORAGE:
+                raise
+            raise ValueError("queue storage temporarily unavailable") from None
+        return b"I" if inserted else b"R"
 
     def serve_one(self):
         """Single-request legacy fixture entry point; do not mix with serve_until."""
