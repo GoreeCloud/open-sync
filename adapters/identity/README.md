@@ -1,6 +1,6 @@
 # GoreeCloud Identity adapter
 
-**Internal document revision:** rev.1
+**Internal document revision:** rev.2
 
 **Last edited:** 2026-12-22
 
@@ -28,7 +28,7 @@ An outage is never treated as acceptance. While Identity is down nobody can sync
 
 There are no defaults. An operator supplies the issuer, the service's audience, one read and one write scope, the list of client applications, a client secret file and a certificate roots file.
 
-- The names used in the tests (`opensync-api`, `opensync.state.read`, `opensync.state.write`) are **proposed, not approved or registered**.
+- GoreeCloud's own names are audience `opensync-api` and scopes `opensync.state.read` and `opensync.state.write`, approved by the founder on December 22, 2026. No client is registered on a running Identity server yet.
 - The secret file must be a regular file that only its owner can read.
 - Only the certificates in the roots file are trusted. For a public certificate, point it at the system bundle.
 - Redirects, proxy environment variables, plain HTTP and endpoints outside the issuer are refused. Each request has a five-second limit and a 64 KiB answer limit.
