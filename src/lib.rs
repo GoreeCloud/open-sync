@@ -134,6 +134,7 @@ struct State {
 }
 #[derive(Default)]
 pub struct Engine {
+    instance: Option<String>,
     epoch: u64,
     scopes: BTreeMap<(String, Collection), State>,
 }

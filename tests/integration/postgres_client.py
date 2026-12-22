@@ -4,7 +4,9 @@ Arguments: disposable container ID, then the private socket directory when the
 native adapter is under test.
 """
 import json
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import time
@@ -13,6 +15,7 @@ import uuid
 
 from test_client_gateway import Integration, m
 from recovery_witness import WitnessedAuthority
+from recovery_supervisor import FenceCommand, RecoveryHalted, RecoverySupervisor
 
 CID=sys.argv.pop(1)
 SOCKET=sys.argv.pop(1) if len(sys.argv)>1 else None
@@ -30,7 +33,28 @@ def docker(*args):
 def sql(query):
     return subprocess.run(["docker","exec","-i",CID,"psql","-X","-qAt","-v","ON_ERROR_STOP=1","-U","postgres","-d","opensync_fixture"],input=query,check=True,capture_output=True,text=True,timeout=25).stdout.strip()
 
+LOGIN="open_sync_recoverer"
+CRASH="""import os,sys
+sys.path.insert(0,sys.argv[1])
+from recovery_supervisor import FenceCommand,RecoverySupervisor
+class Crash(RecoverySupervisor):
+    def _step(self,name):
+        if name==sys.argv[6]:os._exit(17)
+Crash(sys.argv[2],sys.argv[3],"fixture-instance",
+      FenceCommand(sys.argv[4],sys.argv[5],"opensync_fixture","open_sync_recoverer")).lock_out()
+"""
+class SupervisedGateway:
+    """Launches the fixture gateway for the supervisor under test."""
+    def __init__(self,test):
+        self.test=test
+    def open(self,snapshot):
+        self.test.proc=self.test.start_gateway(snapshot.epoch-1)
+        self.test._apply_snapshot(snapshot)
+    def close(self):
+        self.test.stop_gateway()
+
 class Persistent(Integration):
+    supervised=False
     def account(self):
         return self.synthetic_account
     def fixture_args(self):
@@ -40,19 +64,19 @@ class Persistent(Integration):
     def fence(self,epoch):
         """Advance the database as the separate recovery authority."""
         try:
-            sql(f"SET ROLE open_sync_recovery; SELECT open_sync.advance_recovery_epoch({epoch});")
+            sql(f"SET ROLE open_sync_recovery; SELECT open_sync.advance_recovery_epoch('fixture-instance',{epoch});")
         except subprocess.CalledProcessError as exc:
             # The gateway under test must still see and refuse the stale epoch.
             if "stale epoch" not in exc.stderr:
                 raise
     def call(self,cmd):
         words=cmd.split()
-        if words[0] in ("recover","recover-grants"):
+        if not self.supervised and words[0] in ("recover","recover-grants"):
             self.fence(int(words[1]))
         return super().call(cmd)
     def setUp(self):
         verify()
-        sql("UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL;")
+        sql("UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL,instance=NULL;")
         self.synthetic_account="pgref-"+uuid.uuid4().hex
         sql(f"""INSERT INTO open_sync.scopes(account,app,profile,collection)
         VALUES ('{self.synthetic_account}','browser','default','settings');
@@ -117,6 +141,94 @@ class Persistent(Integration):
         self.assertEqual(sql(f"""SELECT string_agg(mutation_id,',') FROM open_sync.receipts
             WHERE scope_id=(SELECT id FROM open_sync.scopes
             WHERE account='{self.synthetic_account}');"""),"new")
+
+    @unittest.skipUnless(SOCKET,"needs the native recovery client")
+    def test_supervised_recovery_end_to_end(self):
+        paths,a=self.authority()
+        a.reserve(0)
+        a.close()
+        self.bootstrap()
+        self.q.enqueue(1,m("old"))
+        # From here only the supervisor and its own login may move the fence.
+        self.supervised=True
+        program=os.environ["OPEN_SYNC_FENCE_PROGRAM"]
+        sup=RecoverySupervisor(*paths,self.scope[0],FenceCommand(program,SOCKET,"opensync_fixture",LOGIN))
+        storage=str(pathlib.Path(__file__).resolve().parents[2]/"storage"/"sqlite")
+        def crash(step):
+            self.assertEqual(subprocess.run([sys.executable,"-B","-c",CRASH,storage,*map(str,paths),
+                program,SOCKET,step],timeout=40).returncode,17)
+        def recover(**kw):
+            return sup.recover(self.issuer,self.recovery_key,SupervisedGateway(self),**kw)
+        old=self.proc
+        self.assertEqual(sup.assess().state,"open")
+        # Killed before the database moved: the old gateway is still the owner.
+        crash("reserved")
+        self.assertEqual(sup.assess().state,"interrupted-recovery")
+        self.assertEqual(self.call("delta d1 0"),"ok 0 0")
+        # Killed afterwards: nobody can use the database until recovery runs again.
+        crash("fenced")
+        self.assertIn("StaleEpoch",self.send(self.issue(1)))
+        report=recover()
+        new=self.proc
+        try:
+            self.assertEqual((report.state,report.authority_epoch,report.database_epoch),("open",4,4))
+            self.proc=old
+            self.assertIn("Closed",self.call("delta d1 0"))
+            self.stop_gateway()
+        finally:
+            self.proc=new
+        self.assertEqual(self.call("bootstrap d2"),"ok 0 0")
+        self.assertEqual(self.send([m("new")],epoch=4,device="d2"),[("new",1,1)])
+        # The offline client keeps its old work for review and rejoins.
+        self.reopen(4)
+        self.assertEqual(self.bootstrap(4),(1,1))
+        self.assertEqual([x[2] for x in self.q.statuses()],["quarantined"])
+        # Restore ledger and witness together, forgetting a revocation of d2.
+        saved=pathlib.Path(self.temp.name)/"saved"
+        saved.mkdir(mode=0o700)
+        for p in paths:shutil.copy2(p,saved/p.name)
+        previous=self.proc
+        grants=[(self.account(),"d1",*self.scope[3:])]
+        self.assertEqual(recover(grants=grants).authority_epoch,5)
+        current=self.proc
+        self.proc=previous
+        self.stop_gateway()
+        self.proc=current
+        for p in paths:shutil.copy2(saved/p.name,p)
+        with self.assertRaises(RecoveryHalted) as caught:recover()
+        self.assertEqual(caught.exception.report.state,"authority-behind")
+        self.assertIs(self.proc,current)
+        self.assertEqual(self.call("bootstrap d1"),"ok 1 1")
+        self.assertTrue(self.call("bootstrap d2").startswith("err "))
+
+    @unittest.skipUnless(SOCKET,"needs the native recovery client")
+    def test_lock_out_command_and_wrong_database(self):
+        paths,a=self.authority()
+        a.reserve(0)
+        a.close()
+        self.bootstrap()
+        script=pathlib.Path(__file__).resolve().parents[2]/"storage"/"sqlite"/"recovery_supervisor.py"
+        def run(command):
+            p=subprocess.run([sys.executable,"-B",str(script),command,"--ledger",str(paths[0]),
+                "--witness",str(paths[1]),"--instance",self.scope[0],"--fence-program",
+                os.environ["OPEN_SYNC_FENCE_PROGRAM"],"--socket",SOCKET,"--database","opensync_fixture",
+                "--login",LOGIN],capture_output=True,text=True,timeout=40)
+            return p.returncode,json.loads(p.stdout)["state"]
+        self.assertEqual(run("status"),(0,"open"))
+        self.assertEqual(run("lock-out"),(0,"locked-out"))
+        self.assertIn("StaleEpoch",self.call("delta d1 0"))
+        sql("UPDATE open_sync.recovery_fence SET instance='another-instance';")
+        self.assertEqual(run("status"),(1,"wrong-database"))
+        self.assertEqual(run("lock-out"),(1,"wrong-database"))
+        self.assertEqual(sql("SELECT epoch FROM open_sync.recovery_fence;"),"2")
+        # Stopped database: refused before the ledger consumes an epoch.
+        sql("UPDATE open_sync.recovery_fence SET instance='fixture-instance';")
+        self.stop_database()
+        try:
+            self.assertEqual(run("lock-out"),(1,"database-unavailable"))
+        finally:
+            self.start_database()
+        self.assertEqual(run("status"),(0,"open"))
 
     def test_unavailable_database_preserves_queue_and_checkpoint(self):
         self.bootstrap()

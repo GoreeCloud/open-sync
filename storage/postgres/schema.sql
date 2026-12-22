@@ -58,7 +58,8 @@ CREATE TABLE recovery_fence (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     epoch bigint NOT NULL CHECK (epoch >= 0),
     origin text,
-    CHECK ((epoch = 0) = (origin IS NULL))
+    instance text CHECK (instance ~ '^[A-Za-z0-9_.-]{1,96}$'),
+    CHECK ((epoch = 0) = (origin IS NULL) AND (epoch = 0) = (instance IS NULL))
 );
 INSERT INTO recovery_fence(epoch) VALUES (0);
 
@@ -86,18 +87,26 @@ END $$;
 -- Recovery authority only. The table lock waits for every admitted transaction
 -- and queues later ones behind it: once this commits, no older epoch can write.
 -- Repeating the current epoch is a harmless retry, except after a restore.
-CREATE FUNCTION advance_recovery_epoch(p_epoch bigint) RETURNS bigint
+-- The first advance claims the database for one Open Sync instance for good, so
+-- a recovery aimed at the wrong database cannot lock out its gateways.
+CREATE FUNCTION advance_recovery_epoch(p_instance text, p_epoch bigint) RETURNS bigint
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
 DECLARE f recovery_fence%ROWTYPE; here text := database_origin();
 BEGIN
     LOCK TABLE recovery_fence IN EXCLUSIVE MODE;
     SELECT * INTO f FROM recovery_fence FOR UPDATE;
+    IF p_instance IS NULL OR p_instance !~ '^[A-Za-z0-9_.-]{1,96}$' THEN
+        RAISE EXCEPTION 'invalid instance' USING ERRCODE='22023';
+    END IF;
+    IF f.instance <> p_instance THEN
+        RAISE EXCEPTION 'wrong instance' USING ERRCODE='GC004';
+    END IF;
     IF NOT FOUND OR here IS NULL OR p_epoch IS NULL OR p_epoch < 1 OR p_epoch < f.epoch
         OR (p_epoch = f.epoch AND f.origin IS DISTINCT FROM here) THEN
         RAISE EXCEPTION 'stale epoch' USING ERRCODE='GC003';
     END IF;
     IF p_epoch > f.epoch THEN
-        UPDATE recovery_fence SET epoch = p_epoch, origin = here;
+        UPDATE recovery_fence SET epoch = p_epoch, origin = here, instance = p_instance;
     END IF;
     RETURN p_epoch;
 END $$;
@@ -209,10 +218,19 @@ BEGIN
     FROM (SELECT * FROM events WHERE scope_id=s.id AND cursor>after_cursor ORDER BY cursor LIMIT page_limit) e;
     RETURN jsonb_build_object('events',page,'next_cursor',next_cursor,'has_more',next_cursor<s.cursor);
 END $$;
+-- Recovery authority only; takes no lock and reveals no synchronized data.
+CREATE FUNCTION recovery_fence_status(OUT instance text, OUT epoch bigint, OUT open_here boolean)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+    SELECT f.instance, f.epoch, coalesce(f.origin = database_origin(), false) FROM recovery_fence f
+$$;
+
 -- The only routines a gateway may call. The unfenced ones stay owner-only.
-CREATE FUNCTION confirm_epoch(p_epoch bigint) RETURNS bigint
+CREATE FUNCTION confirm_epoch(p_instance text, p_epoch bigint) RETURNS bigint
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
 BEGIN
+    IF EXISTS (SELECT 1 FROM recovery_fence WHERE instance IS DISTINCT FROM p_instance AND epoch > 0) THEN
+        RAISE EXCEPTION 'wrong instance' USING ERRCODE='GC004';
+    END IF;
     PERFORM require_epoch(p_epoch);
     RETURN p_epoch;
 END $$;
@@ -234,8 +252,9 @@ END $$;
 REVOKE ALL ON ALL TABLES IN SCHEMA open_sync FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA open_sync FROM PUBLIC;
 GRANT USAGE ON SCHEMA open_sync TO open_sync_gateway, open_sync_recovery;
-GRANT EXECUTE ON FUNCTION confirm_epoch(bigint) TO open_sync_gateway;
+GRANT EXECUTE ON FUNCTION confirm_epoch(text,bigint) TO open_sync_gateway;
 GRANT EXECUTE ON FUNCTION fenced_push(bigint,text,text,text,text,text,jsonb) TO open_sync_gateway;
 GRANT EXECUTE ON FUNCTION fenced_pull(bigint,text,text,text,text,text,bigint,integer) TO open_sync_gateway;
-GRANT EXECUTE ON FUNCTION advance_recovery_epoch(bigint) TO open_sync_recovery;
+GRANT EXECUTE ON FUNCTION advance_recovery_epoch(text,bigint) TO open_sync_recovery;
+GRANT EXECUTE ON FUNCTION recovery_fence_status() TO open_sync_recovery;
 COMMIT;

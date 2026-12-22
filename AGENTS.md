@@ -16,8 +16,8 @@ private governance, infrastructure or credentials.
 - `storage/postgres/`, `examples/support/postgres.rs`: disposable PostgreSQL
   contract and test-only process bridge; not a native production driver.
 - `adapters/postgres/`: experimental native PostgreSQL adapter over a private
-  local socket, with its own toolchain pin and lockfile. Do not add its
-  dependencies to the core crate.
+  local socket and the `open-sync-fence` recovery program, with their own
+  toolchain pin and lockfile. Do not add their dependencies to the core crate.
 - `storage/sqlite/`: private offline queue, replica, recovery authority/witness,
   continuity observation, broker and local ownership reference.
 - `tests/integration/`: synthetic cross-language client/gateway conformance.

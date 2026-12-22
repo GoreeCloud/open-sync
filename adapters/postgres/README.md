@@ -1,6 +1,6 @@
 # Native PostgreSQL adapter
 
-**Internal document revision:** rev.2
+**Internal document revision:** rev.3
 
 **Last edited:** 2026-12-22
 
@@ -12,7 +12,7 @@ Experimental native `StorageBackend` for the Open Sync recovery gateway. It spea
 - **No default endpoint.** Every operator supplies their own socket directory, database and login. Missing or ambiguous configuration is refused.
 - **Socket checks.** The directory must not be a symlink or world-writable, and the socket must belong to the directory owner. This stops another local user from planting a listener. It does not protect against the same user or root.
 - **Least privilege.** Every new session must be able to become `open_sync_gateway`. A superuser, a login with an administrative attribute, or a login that can become `open_sync_owner` or `open_sync_recovery` is refused, as are servers older than PostgreSQL 16 or running with `fsync` or `full_page_writes` disabled. `synchronous_commit` is set on for the session.
-- **Recovery fence.** The backend must be bound to an epoch that the database confirms, and every statement presents it again. A superseded backend can neither read nor write. See the [fence rules](../../docs/RECOVERY-GATEWAY.md#database-recovery-fence).
+- **Recovery fence.** The backend must be bound to an instance and epoch that the database confirms, and every statement presents it again. A superseded backend can neither read nor write. See the [fence rules](../../docs/RECOVERY-GATEWAY.md#database-recovery-fence).
 - **Trusted principals.** Account and device values come from the gateway. The database checks its own grants as well, but neither check proves who a caller is.
 
 Example login for an operator-controlled database:
@@ -21,6 +21,21 @@ Example login for an operator-controlled database:
 CREATE ROLE open_sync_native LOGIN NOINHERIT;
 GRANT open_sync_gateway TO open_sync_native;
 ```
+
+## Recovery fence program
+
+`open-sync-fence` lets the recovery authority inspect or advance the fence over the same kind of private local socket. It uses its own login, which must belong to `open_sync_recovery` and to no other Open Sync role.
+
+```sql
+CREATE ROLE open_sync_recoverer LOGIN NOINHERIT;
+GRANT open_sync_recovery TO open_sync_recoverer;
+```
+
+```sh
+open-sync-fence --socket DIR --port 5432 --database NAME --login open_sync_recoverer --deadline 10 status
+```
+
+It prints one JSON object on success. Exit codes: 2 configuration, login or server refused; 3 the database is already at this or a newer epoch; 4 unavailable or uncertain, so repeat the exact call; 5 the database belongs to another instance. Use it through the [recovery supervisor](../../docs/RECOVERY-GATEWAY.md#recovery-supervisor), which reserves the epoch first. Advancing by hand with a number the ledger never reserved leaves the ledger behind the database.
 
 ## Outcomes
 
@@ -58,11 +73,11 @@ cd adapters/postgres
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo build --locked --examples
+cargo build --locked --bins --examples
 bash test.sh
 ```
 
-`test.sh` runs the live adapter contract, then the same persistent client scenarios that qualify the process-bridge fixture, this time through the native driver. The live contract covers commit, replay, conflict and paging; the largest batch; database-side denial; refused logins; competing writers; a terminated session; a killed server; a frozen server; a commit that lands after the client's deadline; a superseded backend; and a fence advanced while an abandoned write is still running.
+`test.sh` runs the live adapter contract, then the same persistent client scenarios that qualify the process-bridge fixture, this time through the native driver. The live contract covers commit, replay, conflict and paging; the largest batch; database-side denial; refused logins; competing writers; a terminated session; a killed server; a frozen server; a commit that lands after the client's deadline; a superseded backend; a fence advanced while an abandoned write is still running; separate gateway and recovery logins; and the recovery supervisor killed between its steps.
 
 ## Not qualified
 

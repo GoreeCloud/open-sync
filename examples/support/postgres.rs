@@ -217,7 +217,7 @@ impl FixtureBackend {
         let out = self
             .query_as(
                 "open_sync_recovery",
-                &format!("SELECT open_sync.advance_recovery_epoch({epoch});"),
+                &format!("SELECT open_sync.advance_recovery_epoch('fixture-instance',{epoch});"),
             )
             .expect("fixture fence");
         assert_eq!(out.trim(), epoch.to_string());
@@ -282,10 +282,15 @@ impl FixtureBackend {
     }
 }
 impl StorageBackend for FixtureBackend {
-    fn bind_epoch(&mut self, epoch: u64) -> Result<(), Error> {
+    fn bind_epoch(&mut self, instance: &str, epoch: u64) -> Result<(), Error> {
         self.epoch = None;
+        if !valid_id(instance) {
+            return Err(Error::Invalid);
+        }
         let value = i64::try_from(epoch).map_err(|_| Error::Invalid)?;
-        let text = self.query(&format!("SELECT * FROM fixture_bridge.bind({value});"))?;
+        let text = self.query(&format!(
+            "SELECT * FROM fixture_bridge.bind('{instance}',{value});"
+        ))?;
         match text.lines().collect::<Vec<_>>().as_slice() {
             ["ok"] => {
                 self.epoch = Some(epoch);

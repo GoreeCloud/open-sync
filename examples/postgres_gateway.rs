@@ -32,6 +32,12 @@ fn main() {
         Err(GatewayError::Backend(Error::StaleEpoch))
     );
     authority.advance_fixture_fence(1);
+    let mut foreign =
+        Gateway::new(FixtureBackend::new(cid.clone()), "another-instance", 0).unwrap();
+    assert_eq!(
+        foreign.reconcile(1, vec![p.clone()]),
+        Err(GatewayError::Backend(Error::Denied))
+    );
     g.reconcile(1, vec![p.clone(), q.clone()]).unwrap();
     let s = g.synthetic_session("bridge", "d1").unwrap();
     let old = QueuedBatch::synthetic(&s, &c, vec![m("one", 0, Operation::Put(vec![1]))]).unwrap();

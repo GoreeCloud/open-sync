@@ -2,7 +2,9 @@
 //! creates and removes the isolated container these tests stop and pause.
 use open_sync_core::gateway::StorageBackend;
 use open_sync_core::{Collection, Error, Mutation, Operation, Principal, Receipt, MAX_PAYLOAD};
-use open_sync_postgres::{AdmissionError, Config, PostgresBackend};
+use open_sync_postgres::{
+    AdmissionError, Config, FenceError, FenceStatus, PostgresBackend, RecoveryFence,
+};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -11,6 +13,8 @@ use std::time::{Duration, Instant};
 
 const DB: &str = "opensync_fixture";
 const LOGIN: &str = "open_sync_native";
+const RECOVERY_LOGIN: &str = "open_sync_recoverer";
+const INSTANCE: &str = "fixture-instance";
 // Tests share one server, and some of them stop it.
 static SERVER: Mutex<()> = Mutex::new(());
 
@@ -33,12 +37,12 @@ impl Fixture {
                 .into(),
             _lock: lock,
         };
-        fixture.sql("UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL;");
+        fixture.sql("UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL,instance=NULL;");
         fixture.advance(1);
         fixture
     }
     fn advance_sql(epoch: u64) -> String {
-        format!("SET ROLE open_sync_recovery; SELECT open_sync.advance_recovery_epoch({epoch});")
+        format!("SET ROLE open_sync_recovery; SELECT open_sync.advance_recovery_epoch('{INSTANCE}',{epoch});")
     }
     /// Acts as the separate recovery authority.
     fn advance(&self, epoch: u64) {
@@ -52,7 +56,7 @@ impl Fixture {
     }
     fn bound(&self, deadline: u64, epoch: u64) -> PostgresBackend {
         let mut b = PostgresBackend::connect(self.config(LOGIN, deadline)).unwrap();
-        b.bind_epoch(epoch).unwrap();
+        b.bind_epoch(INSTANCE, epoch).unwrap();
         b
     }
     fn psql(&self) -> Child {
@@ -422,9 +426,9 @@ fn superseded_backend_cannot_read_write_or_rebind() {
     assert_eq!(unbound.push(&p, &c, &one), Err(Error::StaleEpoch));
     assert_eq!(unbound.pull(&p, &c, 0, 1), Err(Error::StaleEpoch));
     for wrong in [0, 2] {
-        assert_eq!(unbound.bind_epoch(wrong), Err(Error::StaleEpoch));
+        assert_eq!(unbound.bind_epoch(INSTANCE, wrong), Err(Error::StaleEpoch));
     }
-    assert_eq!(unbound.bind_epoch(u64::MAX), Err(Error::Invalid));
+    assert_eq!(unbound.bind_epoch(INSTANCE, u64::MAX), Err(Error::Invalid));
 
     let mut old = f.backend();
     assert_eq!(old.push(&p, &c, &one).unwrap(), vec![receipt(1, 1)]);
@@ -444,7 +448,7 @@ fn superseded_backend_cannot_read_write_or_rebind() {
     assert_eq!(old.push(&p, &c, &one), Err(Error::StaleEpoch));
     assert_eq!(new.pull(&p, &c, 0, 1).unwrap().next_cursor, 1);
     // A failed rebind leaves the backend unbound rather than at its old epoch.
-    assert_eq!(new.bind_epoch(1), Err(Error::StaleEpoch));
+    assert_eq!(new.bind_epoch(INSTANCE, 1), Err(Error::StaleEpoch));
     assert_eq!(new.pull(&p, &c, 0, 1), Err(Error::StaleEpoch));
     assert_eq!(f.events("native-fence"), "1");
 }
@@ -482,4 +486,81 @@ fn advancing_the_fence_settles_abandoned_writes_first() {
     let mut new = f.bound(10, 2);
     assert_eq!(new.push(&p, &c, &batch).unwrap(), vec![receipt(1, 1)]);
     assert_eq!(f.events("native-settle"), "1");
+}
+
+#[test]
+#[ignore = "needs the disposable database from test.sh"]
+fn recovery_client_only_moves_its_own_instance_forward() {
+    let f = Fixture::new();
+    f.sql("UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL,instance=NULL;");
+    let mut fence = RecoveryFence::connect(f.config(RECOVERY_LOGIN, 10)).unwrap();
+    let state = |instance: Option<&str>, epoch, open_here| FenceStatus {
+        instance: instance.map(Into::into),
+        epoch,
+        open_here,
+    };
+    assert_eq!(fence.status(), Ok(state(None, 0, false)));
+    for (instance, epoch) in [(INSTANCE, 0), (INSTANCE, u64::MAX), ("a b", 1), ("", 1)] {
+        assert_eq!(fence.advance(instance, epoch), Err(FenceError::Invalid));
+    }
+    let open = state(Some(INSTANCE), 5, true);
+    assert_eq!(fence.advance(INSTANCE, 5), Ok(open.clone()));
+    assert_eq!(fence.advance(INSTANCE, 5), Ok(open.clone()));
+    assert_eq!(fence.advance(INSTANCE, 4), Err(FenceError::Refused));
+    assert_eq!(fence.advance("another", 6), Err(FenceError::WrongInstance));
+    assert_eq!(fence.status(), Ok(open));
+    // Matching numbers do not admit another instance's gateway.
+    let mut foreign = PostgresBackend::connect(f.config(LOGIN, 10)).unwrap();
+    assert_eq!(foreign.bind_epoch("another", 5), Err(Error::Denied));
+    foreign.bind_epoch(INSTANCE, 5).unwrap();
+    // A logical restore keeps the row but not the database it was opened on.
+    f.sql("UPDATE open_sync.recovery_fence SET origin='elsewhere/1';");
+    assert_eq!(fence.status(), Ok(state(Some(INSTANCE), 5, false)));
+    assert_eq!(fence.advance(INSTANCE, 5), Err(FenceError::Refused));
+    assert!(fence.advance(INSTANCE, 6).unwrap().open_here);
+}
+
+#[test]
+#[ignore = "needs the disposable database from test.sh"]
+fn gateway_and_recovery_logins_are_not_interchangeable() {
+    let f = Fixture::new();
+    let fence = |login| RecoveryFence::connect(f.config(login, 10)).err();
+    assert_eq!(fence("postgres"), Some(AdmissionError::PrivilegedLogin));
+    assert_eq!(fence(LOGIN), Some(AdmissionError::UnqualifiedServer));
+    assert_eq!(
+        PostgresBackend::connect(f.config(RECOVERY_LOGIN, 10)).err(),
+        Some(AdmissionError::UnqualifiedServer)
+    );
+    f.sql(
+        "CREATE ROLE native_both LOGIN NOINHERIT;
+         GRANT open_sync_gateway, open_sync_recovery TO native_both;",
+    );
+    assert_eq!(fence("native_both"), Some(AdmissionError::PrivilegedLogin));
+}
+
+#[test]
+#[ignore = "needs the disposable database from test.sh"]
+fn blocked_advance_is_uncertain_and_safe_to_repeat() {
+    let f = Fixture::new();
+    let (p, _, c) = f.account("native-advance");
+    let mut fence = RecoveryFence::connect(f.config(RECOVERY_LOGIN, 1)).unwrap();
+    // An admitted transaction that never finishes holds the fence open.
+    let mut holder = f.psql();
+    let mut input = holder.stdin.take().unwrap();
+    writeln!(
+        input,
+        "BEGIN; SELECT open_sync.confirm_epoch('{INSTANCE}',1);"
+    )
+    .unwrap();
+    f.wait_for("state='idle in transaction'");
+    assert_eq!(fence.advance(INSTANCE, 2), Err(FenceError::Uncertain));
+    input.write_all(b"COMMIT;\n").unwrap();
+    drop(input);
+    assert!(holder.wait().unwrap().success());
+    assert!(fence.advance(INSTANCE, 2).unwrap().open_here);
+    let mut b = f.bound(10, 2);
+    assert_eq!(
+        b.push(&p, &c, &[put("one", 0, 1)]).unwrap(),
+        vec![receipt(1, 1)]
+    );
 }
