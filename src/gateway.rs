@@ -2,7 +2,7 @@
 //! The recovery epoch and current grant snapshot must come from an independent,
 //! trusted authority in a future production implementation.
 use crate::{Collection, Engine, Error, Mutation, Page, Principal, Receipt, MAX_BATCH, MAX_PAGE};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_PRINCIPALS: usize = 128;
 
@@ -167,6 +167,8 @@ pub struct Gateway<B: StorageBackend> {
     grants: BTreeMap<(String, String), Principal>,
     bootstrap: BTreeMap<BootstrapKey, Bootstrap>,
     generation: u64,
+    /// Devices revoked since the current epoch was opened.
+    revoked: BTreeSet<(String, String)>,
 }
 
 impl<B: StorageBackend> Gateway<B> {
@@ -184,6 +186,7 @@ impl<B: StorageBackend> Gateway<B> {
             grants: BTreeMap::new(),
             bootstrap: BTreeMap::new(),
             generation: 0,
+            revoked: BTreeSet::new(),
         })
     }
 
@@ -223,6 +226,7 @@ impl<B: StorageBackend> Gateway<B> {
             .bind_epoch(&self.instance, epoch)
             .map_err(GatewayError::Backend)?;
         self.grants = grants;
+        self.revoked.clear();
         self.floor = epoch;
         self.active = true;
         Ok(())
@@ -248,13 +252,36 @@ impl<B: StorageBackend> Gateway<B> {
         })
     }
 
+    /// Trusted supervisor call: add one newly approved device without a recovery.
+    /// It must bootstrap like any other. A device revoked in this epoch stays
+    /// out until a newer complete snapshot is reconciled.
+    pub fn admit(&mut self, principal: Principal) -> Result<(), GatewayError> {
+        if !self.active {
+            return Err(GatewayError::Closed);
+        }
+        let key = (
+            principal.account_id().to_owned(),
+            principal.device_id().to_owned(),
+        );
+        if self.revoked.contains(&key) {
+            return Err(GatewayError::Denied);
+        }
+        if self.grants.contains_key(&key) || self.grants.len() >= MAX_PRINCIPALS {
+            return Err(GatewayError::InvalidGrants);
+        }
+        self.grants.insert(key, principal);
+        Ok(())
+    }
+
     /// Trusted local supervisor revocation; existing sessions are checked on every operation.
     /// Regrant requires closing and reconciling a strictly newer complete snapshot.
     pub fn revoke(&mut self, account: &str, device: &str) -> Result<(), GatewayError> {
         if !self.active {
             return Err(GatewayError::Closed);
         }
-        self.grants.remove(&(account.to_owned(), device.to_owned()));
+        let key = (account.to_owned(), device.to_owned());
+        self.grants.remove(&key);
+        self.revoked.insert(key);
         self.bootstrap
             .retain(|(a, d, _), _| a != account || d != device);
         Ok(())

@@ -21,6 +21,7 @@ import time
 
 from queue_store import ident, integer
 from recovery_admission import RecoveryAdmission
+from recovery_authority import StaleState, UnknownDevice
 from recovery_witness import WitnessedAuthority
 
 ATTEMPTS=3
@@ -159,15 +160,14 @@ class RecoverySupervisor:
             state="open"
         return Report(state,epoch,db.epoch)
 
-    def _lock_out(self,authority,grants):
+    def _lock_out(self,authority,change):
         found=self.assess()
         if found.state in BLOCKING:
             raise RecoveryHalted(found)
         self._step("assessed")
         old=found.authority_epoch
         try:
-            new=(authority.reserve(old) if grants is None
-                 else authority.replace_grants(old,grants))
+            new=change(authority,old)
         except ValueError:
             raise RecoveryHalted(Report("concurrent-recovery",old,found.database_epoch,"reserve")) from None
         self._step("reserved")
@@ -189,15 +189,48 @@ class RecoverySupervisor:
         self._step("fenced")
         return old,new
 
-    def lock_out(self):
+    def lock_out(self,remove=None):
         """Refuse every existing gateway and leave the database closed.
 
+        With remove=(account,device), that device is removed in the same step.
         Opening it again always takes recover(), which uses a newer epoch.
         """
         authority=self._open_authority()
         try:
-            _,new=self._lock_out(authority,None)
+            _,new=self._lock_out(authority,self._transition(None,remove))
             return Report("locked-out",new.epoch,new.epoch,"fence")
+        finally:
+            authority.close()
+
+    @staticmethod
+    def _transition(grants,remove):
+        if grants is not None and remove is not None:
+            raise ValueError("replace grants or remove a device, not both")
+        if remove is not None:
+            account,device=remove
+            return lambda a,epoch:a.remove_device(epoch,account,device)
+        if grants is not None:
+            return lambda a,epoch:a.replace_grants(epoch,grants)
+        return lambda a,epoch:a.reserve(epoch)
+
+    def approve(self,subject,account,device,digest,collections):
+        """Record one new device. Returns the new snapshot.
+
+        Nothing is locked out. A running gateway does not know the device until
+        its supervisor hands over the new enrollments and grant.
+        """
+        authority=self._open_authority()
+        try:
+            revision=authority.current().revision
+            # A rolled-back or foreign authority must not be built upon.
+            found=self.assess()
+            if found.state in BLOCKING:
+                raise RecoveryHalted(found)
+            try:
+                return authority.approve_device(revision,subject,account,device,digest,collections)
+            except StaleState:
+                raise RecoveryHalted(Report("concurrent-recovery",found.authority_epoch,
+                                            found.database_epoch,"approve")) from None
         finally:
             authority.close()
 
@@ -207,15 +240,17 @@ class RecoverySupervisor:
         except (ValueError,OSError,sqlite3.Error):
             raise RecoveryHalted(Report("authority-unusable")) from None
 
-    def recover(self,issuer,key,gateway,grants=None):
+    def recover(self,issuer,key,gateway,grants=None,remove=None):
         """Run every step. gateway.open(snapshot) must raise unless it opened.
+
+        remove=(account,device) removes that device as part of this recovery.
 
         gateway.close() is called on any failure from admission onwards. A
         halted or interrupted run is never resumed: run recover() again.
         """
         authority=self._open_authority()
         try:
-            old,new=self._lock_out(authority,grants)
+            old,new=self._lock_out(authority,self._transition(grants,remove))
             admission=RecoveryAdmission(key,self.instance,old)
             try:
                 envelope=issuer.issue(authority,admission.challenge())
@@ -232,14 +267,34 @@ class RecoverySupervisor:
         finally:
             authority.close()
 
+def listing(authority):
+    """For the operator. Digests are left out; they are not needed to decide."""
+    now=authority.current()
+    grants={}
+    for account,device,*collection in now.grants:
+        grants.setdefault((account,device),[]).append("/".join(collection))
+    return {"epoch":now.epoch,"revision":now.revision,
+        "devices":[{"account":a,"device":d,"subject":s,"collections":grants.get((a,d),[])}
+                   for a,d,s,_ in now.devices],
+        "history":[dict(zip(("revision","epoch","action","account","device","at"),row))
+                   for row in authority.history()]}
+
 def main(argv=None):
-    p=argparse.ArgumentParser(description="Inspect or lock out Open Sync gateways. "
-        "Admitting a gateway needs its admission key and is a library call.")
-    p.add_argument("command",choices=("status","lock-out"))
+    p=argparse.ArgumentParser(description="Inspect or lock out Open Sync gateways, and "
+        "approve or remove devices. Admitting a gateway needs its admission key and is a library call.")
+    p.add_argument("command",choices=("status","lock-out","devices","approve-device","remove-device"))
     for name in ("ledger","witness","instance","fence-program","socket","database","login"):
         p.add_argument("--"+name,required=True)
     p.add_argument("--port",type=int,default=5432)
+    for name in ("subject","account","device","digest"):
+        p.add_argument("--"+name)
+    p.add_argument("--collection",action="append",metavar="APP/PROFILE/NAME")
     a=p.parse_args(argv)
+    needed={"approve-device":("subject","account","device","digest","collection"),
+            "remove-device":("account","device")}.get(a.command,())
+    given={n for n in ("subject","account","device","digest","collection") if getattr(a,n) is not None}
+    if given!=set(needed):
+        p.error(a.command+" takes "+(", ".join("--"+n for n in needed) or "no device options"))
     try:
         fence=FenceCommand(a.fence_program,a.socket,a.database,a.login,a.port)
         supervisor=RecoverySupervisor(a.ledger,a.witness,a.instance,fence)
@@ -247,10 +302,30 @@ def main(argv=None):
         print("invalid supervisor configuration",file=sys.stderr)
         return 2
     try:
-        report=supervisor.assess() if a.command=="status" else supervisor.lock_out()
+        if a.command=="devices":
+            authority=supervisor._open_authority()
+            try:
+                print(json.dumps(listing(authority),separators=(",",":")))
+            finally:
+                authority.close()
+            return 0
+        if a.command=="approve-device":
+            new=supervisor.approve(a.subject,a.account,a.device,a.digest,
+                                   [tuple(c.split("/")) for c in a.collection])
+            print(json.dumps({"state":"approved","authority_epoch":new.epoch,
+                              "revision":new.revision},separators=(",",":")))
+            return 0
+        if a.command=="status":
+            report=supervisor.assess()
+        else:
+            report=supervisor.lock_out((a.account,a.device) if a.command=="remove-device" else None)
         halted=report.state in BLOCKING
     except RecoveryHalted as exc:
         report,halted=exc.report,True
+    except (UnknownDevice,ValueError) as exc:
+        # These messages are fixed texts; they never repeat the input.
+        print(exc,file=sys.stderr)
+        return 2
     print(json.dumps(asdict(report),separators=(",",":")))
     return 1 if halted else 0
 

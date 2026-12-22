@@ -11,11 +11,12 @@ import re
 import secrets
 
 from queue_store import ident, integer
-from recovery_authority import Snapshot, canonical_grants
+from recovery_authority import (MAX_DEVICE_BYTES, MAX_GRANT_BYTES, Snapshot,
+    canonical_devices, canonical_grants)
 
-DOMAIN="open-sync-recovery-admission-v1"
+DOMAIN="open-sync-recovery-admission-v2"
 HEX=re.compile(r"[0-9a-f]{64}")
-MAX_ENVELOPE=2*1024*1024
+MAX_ENVELOPE=MAX_GRANT_BYTES+MAX_DEVICE_BYTES
 
 @dataclass(frozen=True)
 class Challenge:
@@ -46,9 +47,13 @@ def signed_bytes(challenge,snapshot):
     if (type(snapshot) is not Snapshot or snapshot.instance!=challenge.instance
             or not integer(snapshot.epoch,1) or snapshot.epoch<=challenge.floor
             or type(snapshot.grants) is not tuple
-            or canonical_grants(snapshot.grants)!=snapshot.grants):
+            or canonical_grants(snapshot.grants)!=snapshot.grants
+            or type(snapshot.devices) is not tuple
+            or canonical_devices(snapshot.devices)!=snapshot.devices
+            or not integer(snapshot.revision,snapshot.epoch)):
         raise ValueError("invalid recovery snapshot")
-    payload=json.dumps([DOMAIN,*fields,snapshot.epoch,snapshot.grants],
+    payload=json.dumps([DOMAIN,*fields,snapshot.epoch,snapshot.revision,
+                        snapshot.grants,snapshot.devices],
                        ensure_ascii=True,separators=(",",":")).encode("ascii")
     if len(payload)>MAX_ENVELOPE:
         raise ValueError("recovery envelope capacity")

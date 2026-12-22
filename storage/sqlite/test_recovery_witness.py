@@ -136,3 +136,36 @@ finally:
         a=self.reopen()
         try:self.assertEqual(a.current().epoch,1)
         finally:a.close()
+
+    def test_restoring_either_store_cannot_bring_back_a_removed_device(self):
+        a=self.provision()
+        for n,name in enumerate(("d3","d4")):
+            a.approve_device(n,"subject-1","account",name,str(n)*64,[D1[2:]])
+        a.close()
+        old=[p.read_bytes() for p in (self.ledger,self.witness)]
+        a=self.reopen()
+        a.remove_device(0,"account","d3")
+        self.assertEqual([r[2] for r in a.history()],["provision","approve","approve","remove"])
+        a.close()
+        new=[p.read_bytes() for p in (self.ledger,self.witness)]
+        for ledger,witness in ((old[0],new[1]),(new[0],old[1])):
+            self.ledger.write_bytes(ledger);self.witness.write_bytes(witness)
+            with self.assertRaisesRegex(ValueError,"witness mismatch"):self.reopen()
+        self.ledger.write_bytes(new[0]);self.witness.write_bytes(new[1])
+        a=self.reopen()
+        try:self.assertEqual([r[1] for r in a.current().devices],["d4"])
+        finally:a.close()
+
+    def test_changed_enrollment_with_the_same_numbers_is_refused(self):
+        a=self.provision()
+        a.approve_device(0,"subject-1","account","d3","1"*64,[D1[2:]]);a.close()
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            db.execute("UPDATE authority SET devices=replace(devices,?,?)",("1"*64,"2"*64))
+        with self.assertRaisesRegex(ValueError,"witness mismatch"):self.reopen()
+
+    def test_invented_change_record_is_refused(self):
+        a=self.provision();a.close()
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            db.execute("UPDATE authority SET revision=1")
+            db.execute("INSERT INTO history VALUES(1,0,'approve','account','d9',0)")
+        with self.assertRaisesRegex(ValueError,"witness mismatch"):self.reopen()

@@ -1,6 +1,6 @@
 # GoreeCloud Identity adapter
 
-**Internal document revision:** rev.2
+**Internal document revision:** rev.3
 
 **Last edited:** 2026-12-22
 
@@ -37,11 +37,11 @@ Signing keys are cached for five minutes. An unknown key ID causes at most one d
 
 ## Enrollments
 
-`replace_enrollments` takes the complete list and replaces the old one. One person has exactly one account, and no two devices may share a secret. A device left out of the list stops working on its next call, even while its owner is still signed in.
+`Enrollments::from_document` reads the list kept by the [recovery ledger](../../docs/RECOVERY-GATEWAY.md#approved-devices), for exactly one instance and epoch. A damaged list, or one from before a recovery, is refused whole. `replace_enrollments` takes the complete list and replaces the old one. One person has exactly one account, and no two devices may share a secret. A device left out of the list stops working on its next call, even while its owner is still signed in.
 
 ## Limits
 
-- Enrollments are held in memory. Storing them, approving a new device and delivering its secret are not built.
+- Devices are approved with an operator command. There is no enrollment screen, and nothing passes a new list to a running gateway yet.
 - A device secret is a bearer secret: anyone who copies it and also has a live token can act as that device. It stands in until Identity defines sender-bound tokens.
 - Secrets are not wiped from memory after use.
 - Shared accounts, service accounts, intermediaries and sender-bound tokens are refused.

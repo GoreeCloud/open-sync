@@ -506,6 +506,53 @@ fn unsafe_configuration_and_enrollments_are_refused() {
 }
 
 #[test]
+fn enrollments_come_from_the_recovery_authoritys_document_or_not_at_all() {
+    // Written byte for byte by storage/sqlite/recovery_authority.py.
+    let document = include_str!("enrollments.json");
+    let load = |text: &str, instance: &str, epoch| {
+        Enrollments::from_document(text.as_bytes(), instance, epoch)
+    };
+    let mut s = setup();
+    s.auth.replace_enrollments(Enrollments::default());
+    let token = sign(0, &header(), &good());
+    assert_eq!(s.token(token.clone()), no("device"));
+    s.auth
+        .replace_enrollments(load(document, "fixture-instance", 1).unwrap());
+    assert_eq!(s.token(token), caller());
+
+    let digest = secret(1).digest().to_hex();
+    assert!(document.contains(&digest));
+    assert_eq!(DeviceDigest::from_hex(&digest), Some(secret(1).digest()));
+    let changed = |from: &str, to: &str| {
+        assert!(document.contains(from), "{from}");
+        document.replacen(from, to, 1)
+    };
+    for text in [
+        String::new(),
+        "[]".into(),
+        document[..document.len() - 1].into(),
+        format!("{document}x"),
+        changed("\"version\":1", "\"version\":2"),
+        changed("\"version\":1,", ""),
+        changed("{", "{\"extra\":0,"),
+        changed("\"devices\"", "\"device\""),
+        changed(&digest, &digest.to_uppercase()),
+        changed(&digest, &digest[1..]),
+        changed(&digest, &secret(2).digest().to_hex()),
+        changed("\"subject-1\",", ""),
+        changed("\"subject-1\"", "null"),
+        changed("\"subject-1\"", "\"subject-3\""),
+        changed("\"d2\"", "\"d1\""),
+        format!("{document}{}", " ".repeat(128 * 1024)),
+    ] {
+        assert!(load(&text, "fixture-instance", 1).is_err(), "{text:.200}");
+    }
+    // A document from before a recovery, or for another instance.
+    assert!(load(document, "fixture-instance", 2).is_err());
+    assert!(load(document, "other-instance", 1).is_err());
+}
+
+#[test]
 fn the_gateway_admits_only_live_enrolled_granted_callers() {
     let s = setup();
     let c = Collection {
