@@ -88,6 +88,9 @@ impl<B: StorageBackend, A: Authenticator> AuthenticatedGateway<B, A> {
     ) -> Result<(), GatewayError> {
         self.gateway.reconcile(epoch, principals)
     }
+    pub fn admit(&mut self, principal: Principal) -> Result<(), GatewayError> {
+        self.gateway.admit(principal)
+    }
     pub fn revoke(&mut self, account: &str, device: &str) -> Result<(), GatewayError> {
         self.gateway.revoke(account, device)
     }
@@ -285,5 +288,39 @@ mod tests {
         assert_eq!(g.epoch(&"a/d2"), Err(denied(GatewayError::Denied)));
         g.begin_recovery();
         assert_eq!(g.epoch(&"a/d1"), Err(denied(GatewayError::Closed)));
+    }
+    #[test]
+    fn a_new_device_joins_without_a_recovery_but_a_revoked_one_does_not_return() {
+        let mut g = open(&["d1"]);
+        let grant = |d: &str| Principal::synthetic("a", d, vec![c()]).unwrap();
+        ready(&mut g, "a/d1");
+        g.admit(grant("d2")).unwrap();
+        // The newcomer must catch up first; the others are not disturbed.
+        assert_eq!(
+            g.push(&"a/d2", 1, &c(), vec![m("early", 0)]),
+            Err(RequestError::Gateway(GatewayError::BootstrapRequired))
+        );
+        assert!(g.push(&"a/d1", 1, &c(), vec![m("one", 0)]).is_ok());
+        ready(&mut g, "a/d2");
+        assert!(g.push(&"a/d2", 1, &c(), vec![m("two", 1)]).is_ok());
+        assert_eq!(g.admit(grant("d2")), Err(GatewayError::InvalidGrants));
+
+        g.revoke("a", "d2").unwrap();
+        g.revoke("a", "never-seen").unwrap();
+        for device in ["d2", "never-seen"] {
+            assert_eq!(g.admit(grant(device)), Err(GatewayError::Denied));
+        }
+        assert_eq!(
+            g.epoch(&"a/d2"),
+            Err(RequestError::Gateway(GatewayError::Denied))
+        );
+        for n in 1..crate::gateway::MAX_PRINCIPALS {
+            g.admit(grant(&format!("x{n}"))).unwrap();
+        }
+        assert_eq!(g.admit(grant("full")), Err(GatewayError::InvalidGrants));
+        g.begin_recovery();
+        assert_eq!(g.admit(grant("d3")), Err(GatewayError::Closed));
+        g.reconcile(2, vec![grant("d1")]).unwrap();
+        g.admit(grant("d2")).unwrap();
     }
 }

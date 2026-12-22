@@ -6,9 +6,12 @@
 //! hash is needed.
 use crate::ConfigError;
 use aws_lc_rs::{constant_time, digest, rand};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_ID_BYTES: usize = 256;
+const MAX_DEVICES: usize = 128;
+const MAX_DOCUMENT_BYTES: usize = 128 * 1024;
 
 /// Held by the device. Deliberately has no `Debug` or `Clone`.
 pub struct DeviceSecret([u8; 32]);
@@ -35,6 +38,28 @@ impl DeviceSecret {
 /// Held by the gateway.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct DeviceDigest(pub [u8; 32]);
+impl DeviceDigest {
+    /// Exactly 64 lowercase hexadecimal digits, as shown to the operator.
+    pub fn from_hex(text: &str) -> Option<Self> {
+        let digits = text.as_bytes();
+        if digits.len() != 64 {
+            return None;
+        }
+        let value = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        };
+        let mut out = [0; 32];
+        for (byte, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
+            *byte = value(pair[0])? << 4 | value(pair[1])?;
+        }
+        Some(Self(out))
+    }
+    pub fn to_hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Enrollment {
@@ -84,6 +109,48 @@ impl Enrollments {
             }
         }
         Ok(Self(devices))
+    }
+    /// Reads the recovery authority's document for exactly this instance and
+    /// epoch. Anything missing, damaged, unknown or from another epoch refuses
+    /// the whole set.
+    pub fn from_document(body: &[u8], instance: &str, epoch: u64) -> Result<Self, ConfigError> {
+        let damaged = ConfigError("enrollment document is damaged");
+        if body.len() > MAX_DOCUMENT_BYTES {
+            return Err(damaged);
+        }
+        let document: Value = serde_json::from_slice(body).map_err(|_| damaged)?;
+        let fields = document
+            .as_object()
+            .filter(|f| f.len() == 4)
+            .ok_or(damaged)?;
+        if fields.get("version").and_then(Value::as_u64) != Some(1) {
+            return Err(damaged);
+        }
+        if fields.get("instance").and_then(Value::as_str) != Some(instance)
+            || fields.get("epoch").and_then(Value::as_u64) != Some(epoch)
+        {
+            return Err(ConfigError("enrollments are for another instance or epoch"));
+        }
+        let rows = fields.get("devices").and_then(Value::as_array);
+        let list = rows
+            .filter(|r| r.len() <= MAX_DEVICES)
+            .ok_or(damaged)?
+            .iter()
+            .map(|row| {
+                let row: Option<Vec<&str>> = row.as_array()?.iter().map(Value::as_str).collect();
+                let [account, device, subject, digest] = row?[..] else {
+                    return None;
+                };
+                Some(Enrollment {
+                    subject: subject.into(),
+                    account: account.into(),
+                    device: device.into(),
+                    digest: DeviceDigest::from_hex(digest)?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(damaged)?;
+        Self::new(list)
     }
     pub(crate) fn account(
         &self,

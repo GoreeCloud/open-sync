@@ -66,4 +66,27 @@ A refused state changes nothing and is never repaired automatically. `authority-
 
 **Commands.** `status` and `lock-out` are available on the command line. `lock-out` stops every gateway and leaves the database closed. Admitting a gateway needs its admission key and is a library call, `RecoverySupervisor.recover`.
 
-**Limits.** Trusted local supervisor only. It does not authenticate the operator, and there is no production gateway launcher or key custody.
+**Limits.** The witness and ledger use format 2, which also holds [approved devices](#approved-devices). A format 1 ledger is refused; none was ever deployed. Trusted local supervisor only. It does not authenticate the operator, and there is no production gateway launcher or key custody.
+
+## Approved devices
+
+The recovery ledger keeps the list of approved devices beside the grants, and the witness covers both. Each entry names an account, a device, the person's Identity subject and the SHA-256 digest of the device's own secret. The device creates that secret itself and shows only the digest, so the secret never travels.
+
+| Action | Effect on the epoch | Why |
+| --- | --- | --- |
+| Approve a device | None. Running gateways and other devices are not disturbed | It only adds. If it were rolled back, the device would have to be approved again |
+| Remove a device | A new epoch. Every gateway is locked out until recovery completes | A later rollback of the ledger and witness is then behind the database, so it is refused |
+
+Removing a device also removes its grants. After any new epoch the remaining devices must bootstrap again, and work they had queued earlier waits for review. To stop a device at once in a running gateway, call `revoke` first; it cannot return in that epoch.
+
+A call needs both a listed device and a current grant. A damaged, incomplete or out-of-date list is refused whole and admits nobody. `enrollment_document` writes the list and the [Identity adapter](../adapters/identity/README.md#enrollments) reads it for exactly one instance and epoch.
+
+```sh
+python3 -B storage/sqlite/recovery_supervisor.py approve-device OPTIONS --subject ID --account ID --device ID --digest HEX --collection APP/PROFILE/NAME
+python3 -B storage/sqlite/recovery_supervisor.py devices OPTIONS
+python3 -B storage/sqlite/recovery_supervisor.py remove-device OPTIONS --account ID --device ID
+```
+
+`OPTIONS` are the same as for `status`. `devices` prints the list and one record for every change ever made. `remove-device` leaves the database closed until a full recovery runs. If a removal is interrupted after it was recorded, run recovery without repeating it.
+
+**Limits.** The operator is not authenticated and must check the digest with the device's owner. The change record is for people; it is not tamper evidence. PostgreSQL keeps its own grants, which must be changed separately. There is no enrollment screen, and no launcher passes the list to a running gateway yet.

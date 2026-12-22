@@ -7,9 +7,11 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 
 from queue_store import ident, integer, private_parent, MAX_INT
 
@@ -17,12 +19,24 @@ MAX_PRINCIPALS=128
 MAX_COLLECTIONS=32
 # 4096 grants of five 96-byte ASCII identifiers fit within this bound.
 MAX_GRANT_BYTES=2*1024*1024
+# 128 devices of three 96-byte identifiers and one digest.
+MAX_DEVICE_BYTES=64*1024
+DIGEST=re.compile(r"[0-9a-f]{64}")
+
+class StaleState(ValueError):
+    """Someone else changed the authority first, or its numbers ran out."""
+class UnknownDevice(LookupError):
+    """Not enrolled. An interrupted removal may already have removed it."""
 
 @dataclass(frozen=True)
 class Snapshot:
     instance: str
     epoch: int
     grants: tuple
+    # (account, device, subject, SHA-256 digest of the device's secret)
+    devices: tuple=()
+    # Counts every change; the epoch only counts those that lock gateways out.
+    revision: int=0
 
 def canonical_grants(grants):
     if not isinstance(grants,(tuple,list)) or len(grants)>MAX_PRINCIPALS*MAX_COLLECTIONS:
@@ -42,24 +56,105 @@ def canonical_grants(grants):
         raise ValueError("duplicate grant")
     return tuple(sorted(result))
 
+def canonical_devices(devices):
+    """One person per account, one digest per device, nothing left implicit."""
+    if not isinstance(devices,(tuple,list)) or len(devices)>MAX_PRINCIPALS:
+        raise ValueError("invalid device enrollments")
+    result=[]
+    subjects={}
+    accounts={}
+    for row in devices:
+        if (not isinstance(row,(tuple,list)) or len(row)!=4 or not all(ident(x) for x in row[:3])
+                or type(row[3]) is not str or DIGEST.fullmatch(row[3]) is None):
+            raise ValueError("invalid device enrollment")
+        account,_,subject,_=row
+        if (accounts.setdefault(subject,account)!=account
+                or subjects.setdefault(account,subject)!=subject):
+            raise ValueError("one person must have exactly one account")
+        result.append(tuple(row))
+    if len({row[:2] for row in result})!=len(result):
+        raise ValueError("device enrolled twice")
+    if len({row[3] for row in result})!=len(result):
+        raise ValueError("two devices share a secret")
+    return tuple(sorted(result))
+
+def enrollment_document(snapshot):
+    """What the Identity adapter loads for exactly this epoch."""
+    return json.dumps({"version":1,"instance":snapshot.instance,"epoch":snapshot.epoch,
+                       "devices":snapshot.devices},separators=(",",":"))
+
+def next_epoch(old,expected_epoch,**changes):
+    if not integer(expected_epoch):
+        raise ValueError("invalid expected epoch")
+    if old.epoch!=expected_epoch or MAX_INT in (old.epoch,old.revision):
+        raise StaleState("stale or exhausted authority epoch")
+    return replace(old,epoch=old.epoch+1,revision=old.revision+1,**changes)
+
+class Changes:
+    """Every way the authority can change; each is one recorded action.
+
+    Subclasses supply _change(make,action,account,device), which must apply
+    make(old) atomically or not at all.
+    """
+    def reserve(self,expected_epoch):
+        """Carry forward the independently stored current state."""
+        return self._change(lambda old:next_epoch(old,expected_epoch),"recover")
+
+    def replace_grants(self,expected_epoch,grants):
+        """Consume a new epoch and replace the complete reviewed grants."""
+        grants=canonical_grants(grants)
+        return self._change(lambda old:next_epoch(old,expected_epoch,grants=grants),"replace")
+
+    def approve_device(self,expected_revision,subject,account,device,digest,collections):
+        """Add one new device and its grants within the current epoch.
+
+        Only ever adds. If this change were rolled back the device would simply
+        have to be approved again, so it does not need a new epoch.
+        """
+        if not collections or not all(isinstance(c,(tuple,list)) and len(c)==3 for c in collections):
+            raise ValueError("name at least one app, profile and collection")
+        def make(old):
+            if old.revision!=expected_revision or old.revision==MAX_INT:
+                raise StaleState("stale or exhausted authority revision")
+            if any(row[:2]==(account,device) for row in old.grants):
+                raise ValueError("device already has grants")
+            return replace(old,revision=old.revision+1,
+                devices=canonical_devices((*old.devices,(account,device,subject,digest))),
+                grants=canonical_grants((*old.grants,*((account,device,*c) for c in collections))))
+        return self._change(make,"approve",account,device)
+
+    def remove_device(self,expected_epoch,account,device):
+        """Consume a new epoch and drop the device with all its grants.
+
+        The new epoch locks out running gateways and makes a later rollback of
+        this removal visible to the database.
+        """
+        def make(old):
+            keep=tuple(row for row in old.devices if row[:2]!=(account,device))
+            if keep==old.devices:
+                raise UnknownDevice("device is not enrolled")
+            return next_epoch(old,expected_epoch,devices=keep,
+                grants=tuple(row for row in old.grants if row[:2]!=(account,device)))
+        return self._change(make,"remove",account,device)
+
 def private_file(path):
     info=path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
             or info.st_mode&0o077 or info.st_nlink!=1):
         raise PermissionError("private unaliased authority file required")
 
-class RecoveryAuthority:
+class RecoveryAuthority(Changes):
     """One explicitly provisioned ledger per synthetic instance.
 
     reserve() consumes a new epoch before a supervisor attempts gateway
-    reconciliation. A lost result is never reused. replace_grants() is an
+    reconciliation. A lost result is never reused. Every other change is an
     explicit trusted-supervisor action, not an authorization decision.
     """
     @classmethod
-    def provision(cls,path,instance,grants):
+    def provision(cls,path,instance,grants,devices=()):
         if not ident(instance) or instance in (".",".."):
             raise ValueError("invalid instance")
-        grants=canonical_grants(grants)
+        first=Snapshot(instance,0,canonical_grants(grants),canonical_devices(devices))
         path=private_parent(Path(path))
         cls._check_name(path)
         # Refuse stale sidecars even if the primary file disappeared.
@@ -76,12 +171,21 @@ class RecoveryAuthority:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE authority (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                version INTEGER NOT NULL CHECK(version=1),
+                version INTEGER NOT NULL CHECK(version=2),
                 instance TEXT NOT NULL,
                 epoch INTEGER NOT NULL CHECK(epoch>=0),
-                grants TEXT NOT NULL)""")
-            db.execute("INSERT INTO authority VALUES(1,1,?,?,?)",
-                       (instance,0,json.dumps(grants,separators=(",",":"))))
+                revision INTEGER NOT NULL CHECK(revision>=0),
+                grants TEXT NOT NULL,
+                devices TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE history (
+                revision INTEGER PRIMARY KEY,
+                epoch INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                account TEXT, device TEXT,
+                at INTEGER NOT NULL)""")
+            db.execute("INSERT INTO authority VALUES(1,2,?,0,0,?,?)",
+                       (instance,cls._encode(first.grants),cls._encode(first.devices)))
+            db.execute("INSERT INTO history VALUES(0,0,'provision',NULL,NULL,?)",(int(time.time()),))
             db.execute("COMMIT")
         finally:
             db.close()
@@ -92,6 +196,22 @@ class RecoveryAuthority:
         finally:
             os.close(fd)
         return cls(path,instance)
+
+    @staticmethod
+    def _encode(rows):
+        return json.dumps(rows,separators=(",",":"))
+
+    @classmethod
+    def _decode(cls,encoded,canonical):
+        if type(encoded) is not str:
+            raise ValueError("invalid authority snapshot storage")
+        try:
+            rows=canonical(json.loads(encoded))
+        except (ValueError,TypeError,RecursionError):
+            raise ValueError("invalid authority snapshot") from None
+        if encoded!=cls._encode(rows):
+            raise ValueError("noncanonical authority snapshot")
+        return rows
 
     @staticmethod
     def _check_name(path):
@@ -138,52 +258,56 @@ class RecoveryAuthority:
 
     def _read(self):
         objects=self.db.execute("SELECT type,name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'").fetchall()
-        if objects!=[("table","authority")]:
+        if sorted(objects)!=[("table","authority"),("table","history")]:
             raise ValueError("invalid authority schema")
         # Filter storage type and serialized size in SQLite before transferring
         # a damaged value to Python's JSON decoder. Limit the singleton read
         # as well; a malformed table must not cause an unbounded row fetch.
-        rows=self.db.execute("""SELECT singleton,version,instance,epoch,
+        rows=self.db.execute("""SELECT singleton,version,instance,epoch,revision,
             CASE WHEN typeof(grants)='text' AND
-                length(CAST(grants AS BLOB)) BETWEEN 2 AND ? THEN grants END
-            FROM authority LIMIT 2""",(MAX_GRANT_BYTES,)).fetchall()
+                length(CAST(grants AS BLOB)) BETWEEN 2 AND ? THEN grants END,
+            CASE WHEN typeof(devices)='text' AND
+                length(CAST(devices AS BLOB)) BETWEEN 2 AND ? THEN devices END
+            FROM authority LIMIT 2""",(MAX_GRANT_BYTES,MAX_DEVICE_BYTES)).fetchall()
         if len(rows)!=1:
             raise ValueError("missing or duplicate authority state")
-        one,version,instance,epoch,encoded=rows[0]
-        if (one,version,instance)!=(1,1,self.instance) or not integer(epoch):
-            raise ValueError("authority instance or epoch mismatch")
-        if type(encoded) is not str:
-            raise ValueError("invalid authority snapshot storage")
-        try:
-            grants=canonical_grants(json.loads(encoded))
-        except (ValueError,TypeError,RecursionError):
-            raise ValueError("invalid authority snapshot") from None
-        if encoded!=json.dumps(grants,separators=(",",":")):
-            raise ValueError("noncanonical authority snapshot")
-        return Snapshot(instance,epoch,grants)
+        one,version,instance,epoch,revision,grants,devices=rows[0]
+        if ((one,version,instance)!=(1,2,self.instance) or not integer(epoch)
+                or not integer(revision,epoch)):
+            raise ValueError("authority instance, version or epoch mismatch")
+        # Every change left exactly one record, and the last one is this state.
+        kept=self.db.execute("""SELECT count(*),max(revision),
+            (SELECT epoch FROM history ORDER BY revision DESC LIMIT 1) FROM history""").fetchone()
+        if kept!=(revision+1,revision,epoch):
+            raise ValueError("authority history mismatch")
+        return Snapshot(instance,epoch,self._decode(grants,canonical_grants),
+                        self._decode(devices,canonical_devices),revision)
 
     def current(self):
         with self.tx():
             return self._read()
 
-    def reserve(self,expected_epoch):
-        """Carry forward the independently stored current grants."""
-        return self._advance(expected_epoch,None)
+    def history(self):
+        """Oldest first: (revision, epoch, action, account, device, Unix time).
 
-    def replace_grants(self,expected_epoch,grants):
-        """Consume a new epoch and replace the complete reviewed snapshot."""
-        return self._advance(expected_epoch,canonical_grants(grants))
+        A record for people. It is not tamper evidence.
+        """
+        with self.tx():
+            self._read()
+            return self.db.execute("""SELECT revision,epoch,action,account,device,at
+                FROM history ORDER BY revision""").fetchall()
 
-    def _advance(self,expected_epoch,grants):
-        if not integer(expected_epoch):
-            raise ValueError("invalid expected epoch")
+    def _change(self,make,action,account=None,device=None,confirm=None):
         with self.tx():
             old=self._read()
-            if old.epoch!=expected_epoch or old.epoch==MAX_INT:
-                raise ValueError("stale or exhausted authority epoch")
-            new=Snapshot(self.instance,old.epoch+1,old.grants if grants is None else grants)
-            self.db.execute("UPDATE authority SET epoch=?,grants=? WHERE singleton=1",
-                            (new.epoch,json.dumps(new.grants,separators=(",",":"))))
+            new=make(old)
+            self.db.execute("""UPDATE authority SET epoch=?,revision=?,grants=?,devices=?
+                WHERE singleton=1""",(new.epoch,new.revision,self._encode(new.grants),
+                                      self._encode(new.devices)))
+            self.db.execute("INSERT INTO history VALUES(?,?,?,?,?,?)",
+                            (new.revision,new.epoch,action,account,device,int(time.time())))
+            if confirm is not None:
+                confirm(old,new)
         return new
 
     def close(self):

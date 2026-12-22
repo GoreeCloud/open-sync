@@ -12,12 +12,12 @@ from pathlib import Path
 import re
 import sqlite3
 
-from recovery_authority import RecoveryAuthority, Snapshot, canonical_grants, private_file
-from queue_store import private_parent, integer, MAX_INT
+from recovery_authority import Changes, RecoveryAuthority, private_file
+from queue_store import private_parent, integer
 
 def fingerprint(snapshot):
-    body=json.dumps(["open-sync-recovery-witness-v1",snapshot.instance,
-                     snapshot.epoch,snapshot.grants],separators=(",",":"))
+    body=json.dumps(["open-sync-recovery-witness-v2",snapshot.instance,snapshot.epoch,
+                     snapshot.revision,snapshot.grants,snapshot.devices],separators=(",",":"))
     return hashlib.sha256(body.encode("ascii")).hexdigest()
 
 def locations(ledger,witness):
@@ -30,7 +30,7 @@ def locations(ledger,witness):
         raise ValueError("separate nonnested authority and witness directories required")
     return ledger,witness
 
-class WitnessedAuthority:
+class WitnessedAuthority(Changes):
     """Mandatory matching witness for this reference recovery path.
 
     Lock ordering: ledger transaction, then witness transaction. Commit the
@@ -38,7 +38,7 @@ class WitnessedAuthority:
     The trusted supervisor must stop old gateways before any recovery operation.
     """
     @classmethod
-    def provision(cls,ledger,witness,instance,grants):
+    def provision(cls,ledger,witness,instance,grants,devices=()):
         ledger,witness=locations(ledger,witness)
         for path in (ledger,witness):
             if path.exists() or path.is_symlink():
@@ -47,7 +47,7 @@ class WitnessedAuthority:
                 side=Path(str(path)+suffix)
                 if side.exists() or side.is_symlink():
                     raise PermissionError("existing recovery sidecar")
-        a=RecoveryAuthority.provision(ledger,instance,grants)
+        a=RecoveryAuthority.provision(ledger,instance,grants,devices)
         try:
             initial=a.current()
             fd=os.open(witness,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
@@ -136,11 +136,9 @@ class WitnessedAuthority:
         with self.locked_snapshot() as snapshot:
             return snapshot
 
-    def reserve(self,expected_epoch):
-        return self._advance(expected_epoch,None)
-
-    def replace_grants(self,expected_epoch,grants):
-        return self._advance(expected_epoch,canonical_grants(grants))
+    def history(self):
+        self.current()
+        return self.authority.history()
 
     def _commit_witness(self,old,new):
         with self.tx():
@@ -148,20 +146,11 @@ class WitnessedAuthority:
             self.db.execute("UPDATE witness SET epoch=?,digest=? WHERE singleton=1",
                             (new.epoch,fingerprint(new)))
 
-    def _advance(self,expected_epoch,grants):
-        if not integer(expected_epoch):
-            raise ValueError("invalid expected epoch")
-        with self.authority.tx():
-            old=self.authority._read()
-            if old.epoch!=expected_epoch or old.epoch==MAX_INT:
-                raise ValueError("stale or exhausted authority epoch")
-            new=Snapshot(old.instance,old.epoch+1,old.grants if grants is None else grants)
-            # Stage ledger update, commit witness independently, then commit ledger.
-            # An interrupted cross-store transition is intentionally NOT repaired.
-            self.authority.db.execute("UPDATE authority SET epoch=?,grants=? WHERE singleton=1",
-                                      (new.epoch,json.dumps(new.grants,separators=(",",":"))))
-            self._commit_witness(old,new)
-        return new
+    def _change(self,make,action,account=None,device=None):
+        # Stage the ledger update, commit the witness independently, then commit
+        # the ledger. An interrupted cross-store transition is intentionally NOT
+        # repaired.
+        return self.authority._change(make,action,account,device,confirm=self._commit_witness)
 
     def close(self):
         try:

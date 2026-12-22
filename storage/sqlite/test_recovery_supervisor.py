@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from recovery_admission import RecoveryIssuer
+from recovery_authority import UnknownDevice
 from recovery_supervisor import (FenceCommand, FenceRefused, FenceStatus, FenceUncertain,
     FenceUnqualified, FenceWrongInstance, RecoveryHalted, RecoverySupervisor, fence_status, main)
 from recovery_witness import WitnessedAuthority
@@ -116,6 +117,57 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual((report.authority_epoch,g.opened.grants),(2,(D1,)))
         # A later recovery keeps the revocation without being told again.
         self.assertEqual(self.recover()[1].opened.grants,(D1,))
+
+    def test_approving_a_device_does_not_disturb_running_gateways(self):
+        self.recover()
+        fence=self.fence.path.read_bytes()
+        new=self.s.approve("subject-1","account","d3","a"*64,[D1[2:]])
+        self.assertEqual((new.epoch,new.revision),(1,2))
+        self.assertEqual(self.fence.path.read_bytes(),fence)
+        self.assertEqual(self.s.assess().state,"open")
+        self.assertEqual(self.recover()[1].opened.devices,new.devices)
+
+    def test_removed_device_stays_out_even_if_both_stores_are_rolled_back(self):
+        self.recover()
+        self.s.approve("subject-1","account","d3","a"*64,[D1[2:]])
+        old=self.ledger.read_bytes(),self.witness.read_bytes()
+        report,g=self.recover(remove=("account","d3"))
+        self.assertEqual((report.authority_epoch,g.opened.devices,g.opened.grants),(2,(),(D1,D2)))
+        self.ledger.write_bytes(old[0]);self.witness.write_bytes(old[1])
+        # The restored pair agrees with itself; only the database can tell.
+        self.assertEqual(self.halted("authority-behind").database_epoch,2)
+        with self.assertRaises(RecoveryHalted) as caught:
+            self.s.approve("subject-1","account","d4","b"*64,[D1[2:]])
+        self.assertEqual(caught.exception.report.state,"authority-behind")
+        self.assertEqual((self.ledger.read_bytes(),self.witness.read_bytes()),old)
+
+    def test_rolling_back_an_approval_only_loses_the_approval(self):
+        self.recover()
+        old=self.ledger.read_bytes(),self.witness.read_bytes()
+        self.s.approve("subject-1","account","d3","a"*64,[D1[2:]])
+        self.ledger.write_bytes(old[0]);self.witness.write_bytes(old[1])
+        self.assertEqual(self.recover()[1].opened.devices,())
+        self.assertEqual(len(self.s.approve("subject-1","account","d3","a"*64,[D1[2:]]).devices),1)
+
+    def test_a_removal_interrupted_after_it_was_recorded_is_finished_by_recovery(self):
+        self.recover()
+        self.s.approve("subject-1","account","d3","a"*64,[D1[2:]])
+        class Stop(RecoverySupervisor):
+            def _step(self,name):
+                if name=="reserved":raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.supervisor(Stop).recover(RecoveryIssuer(KEY),KEY,Gateway(self.fence),
+                                          remove=("account","d3"))
+        self.assertEqual(self.s.assess().state,"interrupted-recovery")
+        before=self.stores()
+        with self.assertRaises(UnknownDevice):self.s.lock_out(("account","d3"))
+        self.assertEqual(self.stores(),before)
+        self.assertEqual(self.recover()[1].opened.devices,())
+
+    def test_grants_and_removal_cannot_be_combined(self):
+        before=self.stores()
+        with self.assertRaises(ValueError):self.recover(grants=[D1],remove=("account","d2"))
+        self.assertEqual(self.stores(),before)
 
     def test_crash_after_every_step_is_repeatable_with_a_new_epoch(self):
         self.recover()
@@ -301,6 +353,52 @@ class FenceCommandTests(unittest.TestCase):
         opened='{"version":1,"instance":"i","epoch":1,"open_here":true}'
         body=f'case "$*" in *status*) echo \'{closed}\';; *) echo \'{opened}\';; esac'
         self.assertEqual(run("lock-out",body)[1]["state"],"locked-out")
+
+    def test_command_line_approves_lists_and_removes_a_device(self):
+        for d in ("a","w"):(self.root/d).mkdir(mode=0o700)
+        paths=(self.root/"a"/"l.sqlite",self.root/"w"/"w.sqlite")
+        WitnessedAuthority.provision(*paths,"i",[]).close()
+        opened='{"version":1,"instance":"i","epoch":1,"open_here":true}'
+        closed='{"version":1,"instance":null,"epoch":0,"open_here":false}'
+        body=f'case "$*" in *status*) echo \'{closed}\';; *) echo \'{opened}\';; esac'
+        program=self.program(body)
+        def run(command,*more):
+            out,err=io.StringIO(),io.StringIO()
+            with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+                try:
+                    code=main([command,"--ledger",str(paths[0]),"--witness",str(paths[1]),"--instance","i",
+                        "--fence-program",str(program),"--socket","/run/x","--database","db","--login","l",*more])
+                except SystemExit as exc:
+                    code=exc.code
+            return code,out.getvalue(),err.getvalue()
+        who=("--account","a","--device","d1")
+        mark="e"*64
+        approve=("--subject","s-1",*who,"--digest",mark,"--collection","browser/default/settings",
+                 "--collection","browser/default/bookmarks")
+        code,out,_=run("approve-device",*approve)
+        self.assertEqual((code,json.loads(out)),(0,{"state":"approved","authority_epoch":0,"revision":1}))
+        code,out,_=run("devices")
+        self.assertEqual(code,0)
+        self.assertNotIn(mark,out)
+        listed=json.loads(out)
+        self.assertEqual(listed["devices"],[{"account":"a","device":"d1","subject":"s-1",
+            "collections":["browser/default/bookmarks","browser/default/settings"]}])
+        self.assertEqual([h["action"] for h in listed["history"]],["provision","approve"])
+        # Mistakes are refused, change nothing and do not repeat the input.
+        before=[p.read_bytes() for p in paths]
+        for command,args in (("approve-device",approve),("approve-device",approve[:-4]),
+                ("approve-device",(*approve,"--collection","only-one")),
+                ("remove-device",("--account","a","--device","typo-d9")),("remove-device",()),
+                ("devices",who),("lock-out",who),("status",("--digest",mark))):
+            with self.subTest(command=command,args=args):
+                code,out,err=run(command,*args)
+                self.assertEqual((code,out),(2,""))
+                self.assertNotIn(mark,err)
+                self.assertNotIn("typo-d9",err)
+        self.assertEqual([p.read_bytes() for p in paths],before)
+        code,out,_=run("remove-device",*who)
+        self.assertEqual((code,json.loads(out)["state"]),(0,"locked-out"))
+        self.assertEqual(json.loads(run("devices")[1])["devices"],[])
 
 if __name__=="__main__":
     unittest.main()

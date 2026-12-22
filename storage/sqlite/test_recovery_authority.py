@@ -1,4 +1,5 @@
 from contextlib import closing
+import hashlib
 import os
 import pathlib
 import sqlite3
@@ -8,10 +9,16 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from recovery_authority import RecoveryAuthority, MAX_INT, MAX_GRANT_BYTES
+from recovery_authority import (RecoveryAuthority, Snapshot, StaleState, UnknownDevice,
+    enrollment_document, MAX_INT, MAX_GRANT_BYTES)
 
 D1=("account","d1","browser","default","settings")
 D2=("account","d2","browser","default","settings")
+
+BROWSER=("browser","default","settings")
+def digest(byte):
+    return hashlib.sha256(bytes([byte])*32).hexdigest()
+VECTOR=pathlib.Path(__file__).resolve().parents[2]/"adapters/identity/tests/enrollments.json"
 
 class RecoveryAuthorityTests(unittest.TestCase):
     def setUp(self):
@@ -83,7 +90,15 @@ os._exit(17)
         self.assertEqual(self.a.reserve(1).epoch,2)
 
     def test_exhaustion_and_invalid_epoch_fail_closed(self):
-        with self.a.tx():self.a.db.execute("UPDATE authority SET epoch=?",(MAX_INT,))
+        with self.a.tx():
+            self.a.db.execute("UPDATE authority SET epoch=?,revision=?",(MAX_INT,MAX_INT))
+            self.a.db.execute("DELETE FROM history")
+            self.a.db.execute("INSERT INTO history VALUES(?,?,'recover',NULL,NULL,0)",(MAX_INT,MAX_INT))
+        # A single remaining record cannot stand for that many changes.
+        with self.assertRaises(ValueError):self.a.current()
+        real=self.a._read
+        self.a._read=lambda:Snapshot("fixture-instance",MAX_INT,(D1,D2),(),MAX_INT)
+        self.addCleanup(setattr,self.a,"_read",real)
         for epoch in (MAX_INT,True,-1):
             with self.assertRaises(ValueError):self.a.reserve(epoch)
         self.assertEqual(self.a.current().epoch,MAX_INT)
@@ -156,3 +171,105 @@ finally:
                 for i in range(128) for j in range(32)]
         self.assertEqual(self.a.replace_grants(0,grants).grants,tuple(sorted(grants)))
         self.assertEqual(self.a.current().grants,tuple(sorted(grants)))
+
+class DeviceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path=pathlib.Path(self.temp.name)/"authority.sqlite"
+        self.a=RecoveryAuthority.provision(self.path,"fixture-instance",[])
+        self.addCleanup(self.a.close)
+
+    def approve(self,subject,account,device,byte,revision=None):
+        if revision is None:revision=self.a.current().revision
+        return self.a.approve_device(revision,subject,account,device,digest(byte),[BROWSER])
+
+    def family(self):
+        self.approve("subject-1","a","d1",1)
+        self.approve("subject-1","a","d2",2)
+        return self.approve("subject-2","b","d1",3)
+
+    def test_approval_adds_one_device_without_a_new_epoch(self):
+        self.a.reserve(0)
+        new=self.approve("subject-1","a","d1",1)
+        self.assertEqual((new.epoch,new.revision),(1,2))
+        self.assertEqual(new.devices,(("a","d1","subject-1",digest(1)),))
+        self.assertEqual(new.grants,(("a","d1",*BROWSER),))
+        other=RecoveryAuthority(self.path,"fixture-instance")
+        self.addCleanup(other.close)
+        self.assertEqual(other.current(),new)
+        self.assertEqual(self.a.reserve(1).devices,new.devices)
+
+    def test_removal_takes_the_grants_and_a_new_epoch(self):
+        self.family()
+        new=self.a.remove_device(0,"a","d1")
+        self.assertEqual((new.epoch,new.revision),(1,4))
+        self.assertEqual([row[:2] for row in new.devices],[("a","d2"),("b","d1")])
+        self.assertEqual([row[:2] for row in new.grants],[("a","d2"),("b","d1")])
+        with self.assertRaises(UnknownDevice):self.a.remove_device(1,"a","d1")
+        with self.assertRaises(StaleState):self.a.remove_device(0,"a","d2")
+        self.assertEqual(self.a.current(),new)
+
+    def test_unsafe_or_ambiguous_approvals_change_nothing(self):
+        before=self.family()
+        r=before.revision
+        good=("subject-3","c","d1",digest(9),[BROWSER])
+        for change in ({0:""},{0:"person@example.invalid"},{1:"bad scope"},{2:None},
+                       {3:digest(9).upper()},{3:digest(9)[:-1]},{3:None},{3:digest(1)},
+                       {0:"subject-1"},{1:"a"},{0:"subject-1",1:"a"},
+                       {4:[]},{4:["abc"]},{4:[("browser","default")]},{4:[BROWSER,BROWSER]}):
+            args=[change.get(i,x) for i,x in enumerate(good)]
+            with self.subTest(change=change),self.assertRaises(ValueError):
+                self.a.approve_device(r,*args)
+            self.assertEqual(self.a.current(),before)
+        for revision in (r-1,r+1,None):
+            with self.assertRaises(StaleState):self.a.approve_device(revision,*good)
+        self.assertEqual(self.a.approve_device(r,*good).revision,r+1)
+
+    def test_a_known_device_is_never_approved_again_over_its_old_state(self):
+        # Enrolled, but its grants were taken away.
+        self.family()
+        self.a.replace_grants(0,[])
+        with self.assertRaisesRegex(ValueError,"enrolled twice"):
+            self.approve("subject-1","a","d1",9)
+        # Granted earlier, but never enrolled: its old grants must not be inherited.
+        self.a.replace_grants(1,[("c","d1","notes","default","private")])
+        with self.assertRaisesRegex(ValueError,"already has grants"):
+            self.approve("subject-3","c","d1",9)
+
+    def test_history_keeps_one_record_for_each_change(self):
+        self.family()
+        self.a.remove_device(0,"a","d1")
+        self.a.reserve(1)
+        rows=self.a.history()
+        self.assertEqual([row[:5] for row in rows],[
+            (0,0,"provision",None,None),(1,0,"approve","a","d1"),(2,0,"approve","a","d2"),
+            (3,0,"approve","b","d1"),(4,1,"remove","a","d1"),(5,2,"recover",None,None)])
+        self.assertTrue(all(type(row[5]) is int for row in rows))
+        # No digest is ever recorded there.
+        self.assertNotIn(digest(1),str(rows))
+
+    def test_damaged_devices_or_history_admit_nobody(self):
+        self.family()
+        original=self.path.read_bytes()
+        rows=self.a.db.execute("SELECT devices FROM authority").fetchone()[0]
+        for stmt,value in (("UPDATE authority SET devices=?","[]x"),
+                ("UPDATE authority SET devices=?",b"[]"),
+                ("UPDATE authority SET devices=?",rows.replace('","','", "',1)),
+                ("UPDATE authority SET devices=?",rows.replace(digest(2),digest(1))),
+                ("UPDATE authority SET devices=?",rows[:-1]),
+                ("UPDATE authority SET revision=?",2),
+                ("UPDATE authority SET epoch=?",1),
+                ("DELETE FROM history WHERE revision=?",3),
+                ("DELETE FROM history WHERE revision=?",1)):
+            with self.subTest(stmt=stmt,value=value):
+                with self.a.tx():self.a.db.execute(stmt,(value,))
+                with self.assertRaises(ValueError):RecoveryAuthority(self.path,"fixture-instance")
+                self.path.write_bytes(original)
+        self.assertEqual(len(self.a.current().devices),3)
+
+    def test_document_matches_the_adapters_shared_vector(self):
+        self.family()
+        self.approve("subject-2","b","d2",4)
+        new=self.a.remove_device(0,"b","d2")
+        self.assertEqual(enrollment_document(new),VECTOR.read_text())

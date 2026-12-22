@@ -4,7 +4,9 @@
 
 Experimental in-memory reference semantics: account/collection isolation, atomic staged batches, revision conflicts, exact retry receipts, tombstones and bounded change pages. A separate PostgreSQL SQL fixture verifies transactional state/events/receipts, rollback, device grant checks and crash/restart recovery with synthetic data. No authenticated service, production database adapter, encryption or integration is implemented.
 
-**Authenticated gateway sessions (experimental):** [`adapters/identity`](../adapters/identity/README.md) checks a GoreeCloud Identity access token and the calling device's own secret on every read and write, and asks Identity each time whether the token is still active. Sign-in never replaces the grant, epoch and bootstrap rules. An Identity outage refuses everyone rather than admitting anyone. Tested with synthetic tokens and a local TLS server only; stored enrollments, a running Identity server, consent and a network listener are not qualified.
+**Authenticated gateway sessions (experimental):** [`adapters/identity`](../adapters/identity/README.md) checks a GoreeCloud Identity access token and the calling device's own secret on every read and write, and asks Identity each time whether the token is still active. Sign-in never replaces the grant, epoch and bootstrap rules. An Identity outage refuses everyone rather than admitting anyone. Tested with synthetic tokens and a local TLS server only; a running Identity server, consent and a network listener are not qualified.
+
+**Approved devices (experimental):** the recovery ledger and its witness keep the list of approved devices. Approving one does not disturb the others. Removing one uses a new recovery epoch, so restoring an old backup cannot bring it back. Only a digest of the device's secret is stored, and every change leaves a record. See the [rules and commands](RECOVERY-GATEWAY.md#approved-devices).
 
 ## Planned
 
