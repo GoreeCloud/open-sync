@@ -35,6 +35,6 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
-          cargo build --locked --examples
+          cargo build --locked --bins --examples
           bash test.sh
         working-directory: adapters/postgres

@@ -23,6 +23,9 @@ use tokio::task::JoinHandle;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Client, NoTls, Row};
 
+mod fence;
+pub use fence::{FenceError, FenceStatus, RecoveryFence};
+
 /// The only role the adapter executes storage routines as.
 pub const GATEWAY_ROLE: &str = "open_sync_gateway";
 const OWNER_ROLE: &str = "open_sync_owner";
@@ -30,7 +33,7 @@ const RECOVERY_ROLE: &str = "open_sync_recovery";
 const MIN_SERVER_VERSION: i32 = 160_000;
 const MAX_DEADLINE: Duration = Duration::from_secs(60);
 
-const BIND: &str = "SELECT open_sync.confirm_epoch($1)";
+const BIND: &str = "SELECT open_sync.confirm_epoch($1,$2)";
 const PUSH: &str = "SELECT (r.v->>'cursor')::bigint, (r.v->>'revision')::bigint \
     FROM jsonb_array_elements(open_sync.fenced_push($1,$2,$3,$4,$5,$6,$7::text::jsonb)) \
     WITH ORDINALITY AS r(v,n) ORDER BY r.n";
@@ -55,8 +58,8 @@ pub enum AdmissionError {
     UnsafeSocketDirectory,
     Unavailable,
     /// The login is a superuser, holds an administrative attribute, or can
-    /// become the schema owner or the recovery authority. Use a login that is
-    /// only a gateway member.
+    /// take on another Open Sync role. Gateway and recovery logins must each
+    /// belong to exactly one role.
     PrivilegedLogin,
     /// Wrong effective role, unsupported version or non-durable server settings.
     UnqualifiedServer,
@@ -138,31 +141,41 @@ impl Drop for Live {
     }
 }
 
-/// One serialized database session. Must not be called from inside an async
-/// runtime: the gateway contract is synchronous and this type blocks.
-pub struct PostgresBackend {
+/// What one kind of login may be, and which other powers disqualify it.
+struct Profile {
+    role: &'static str,
+    forbidden: [&'static str; 2],
+    application: &'static str,
+}
+const GATEWAY: Profile = Profile {
+    role: GATEWAY_ROLE,
+    forbidden: [OWNER_ROLE, RECOVERY_ROLE],
+    application: "open-sync-gateway",
+};
+
+/// One serialized, requalified session shared by both kinds of client.
+struct Session {
     config: Config,
+    profile: &'static Profile,
     // Declared before the runtime so the session is dropped first.
     live: Option<Live>,
     runtime: Runtime,
-    epoch: Option<i64>,
 }
-impl PostgresBackend {
-    /// Connect and qualify the server before any storage call is possible.
-    pub fn connect(config: Config) -> Result<Self, AdmissionError> {
+impl Session {
+    fn connect(config: Config, profile: &'static Profile) -> Result<Self, AdmissionError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
             .build()
             .map_err(|_| AdmissionError::Unavailable)?;
-        let mut backend = Self {
+        let mut session = Self {
             config,
+            profile,
             live: None,
             runtime,
-            epoch: None,
         };
-        backend.ensure(Instant::now() + backend.config.deadline)?;
-        Ok(backend)
+        session.ensure(Instant::now() + session.config.deadline)?;
+        Ok(session)
     }
 
     /// Reconnect only when no session is usable. The probe carries no request,
@@ -179,7 +192,7 @@ impl PostgresBackend {
         self.config.check_socket()?;
         let live = self
             .runtime
-            .block_on(bounded(until, open(&self.config)))
+            .block_on(bounded(until, open(&self.config, self.profile)))
             .ok_or(AdmissionError::Unavailable)??;
         self.live = Some(live);
         Ok(())
@@ -187,30 +200,56 @@ impl PostgresBackend {
 
     /// Run one autocommitted statement. One deadline covers the probe, any
     /// reconnection and the statement itself.
+    fn query<E: PartialEq + Clone>(
+        &mut self,
+        sql: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+        uncertain: E,
+        fault: impl Fn(&str, Option<&str>) -> E,
+    ) -> Result<Vec<Row>, E> {
+        let until = Instant::now() + self.config.deadline;
+        self.ensure(until).map_err(|_| uncertain.clone())?;
+        let live = self.live.as_ref().ok_or(uncertain.clone())?;
+        let outcome = self
+            .runtime
+            .block_on(bounded(until, live.client.query_typed(sql, params)));
+        let error = match outcome {
+            Some(Ok(rows)) => return Ok(rows),
+            Some(Err(e)) => e
+                .as_db_error()
+                .map_or(uncertain.clone(), |d| fault(d.code().code(), d.detail())),
+            None => uncertain.clone(),
+        };
+        if error == uncertain {
+            // Never reuse a session whose protocol state or outcome is unknown.
+            self.live = None;
+        }
+        Err(error)
+    }
+}
+
+/// Gateway storage over one session. Must not be called from inside an async
+/// runtime: the gateway contract is synchronous and this type blocks.
+pub struct PostgresBackend {
+    session: Session,
+    epoch: Option<i64>,
+}
+impl PostgresBackend {
+    /// Connect and qualify the server before any storage call is possible.
+    pub fn connect(config: Config) -> Result<Self, AdmissionError> {
+        Ok(Self {
+            session: Session::connect(config, &GATEWAY)?,
+            epoch: None,
+        })
+    }
     fn query(
         &mut self,
         sql: &str,
         params: &[(&(dyn ToSql + Sync), Type)],
         fault: impl Fn(&str, Option<&str>) -> Error,
     ) -> Result<Vec<Row>, Error> {
-        let until = Instant::now() + self.config.deadline;
-        self.ensure(until).map_err(|_| Error::BackendUncertain)?;
-        let live = self.live.as_ref().ok_or(Error::BackendUncertain)?;
-        let outcome = self
-            .runtime
-            .block_on(bounded(until, live.client.query_typed(sql, params)));
-        let error = match outcome {
-            Some(Ok(rows)) => return Ok(rows),
-            Some(Err(e)) => e.as_db_error().map_or(Error::BackendUncertain, |d| {
-                fault(d.code().code(), d.detail())
-            }),
-            None => Error::BackendUncertain,
-        };
-        if error == Error::BackendUncertain {
-            // Never reuse a session whose protocol state or outcome is unknown.
-            self.live = None;
-        }
-        Err(error)
+        self.session
+            .query(sql, params, Error::BackendUncertain, fault)
     }
 }
 
@@ -219,13 +258,13 @@ async fn bounded<T>(until: Instant, f: impl Future<Output = T>) -> Option<T> {
     tokio::time::timeout_at(until.into(), f).await.ok()
 }
 
-async fn open(config: &Config) -> Result<Live, AdmissionError> {
+async fn open(config: &Config, profile: &Profile) -> Result<Live, AdmissionError> {
     let mut pg = tokio_postgres::Config::new();
     pg.host_path(&config.socket_dir)
         .port(config.port)
         .dbname(&config.database)
         .user(&config.login)
-        .application_name("open-sync-gateway");
+        .application_name(profile.application);
     let (client, connection) = pg
         .connect(NoTls)
         .await
@@ -244,7 +283,8 @@ async fn open(config: &Config) -> Result<Live, AdmissionError> {
             "SET search_path=pg_catalog; SET synchronous_commit=on; \
              SET default_transaction_isolation='read committed'; \
              SET statement_timeout={limit}; SET lock_timeout={limit}; \
-             SET idle_in_transaction_session_timeout={limit}; SET ROLE {GATEWAY_ROLE}"
+             SET idle_in_transaction_session_timeout={limit}; SET ROLE {}",
+            profile.role
         ))
         .await
         .map_err(|e| refused(&e))?;
@@ -252,7 +292,10 @@ async fn open(config: &Config) -> Result<Live, AdmissionError> {
         .client
         .query_typed(
             ADMIT,
-            &[(&OWNER_ROLE, Type::TEXT), (&RECOVERY_ROLE, Type::TEXT)],
+            &[
+                (&profile.forbidden[0], Type::TEXT),
+                (&profile.forbidden[1], Type::TEXT),
+            ],
         )
         .await
         .map_err(|e| refused(&e))?
@@ -266,7 +309,7 @@ async fn open(config: &Config) -> Result<Live, AdmissionError> {
     let role: String = fact(&row, 0)?;
     let version: i32 = fact(&row, 3)?;
     let durable: bool = fact(&row, 4)?;
-    if role != GATEWAY_ROLE || version < MIN_SERVER_VERSION || !durable {
+    if role != profile.role || version < MIN_SERVER_VERSION || !durable {
         return Err(AdmissionError::UnqualifiedServer);
     }
     Ok(live)
@@ -305,7 +348,8 @@ fn history(value: i64) -> Result<u64, Error> {
 /// uncertain, including codes raised by a shutdown or an administrator.
 fn common_fault(code: &str) -> Error {
     match code {
-        "42501" => Error::Denied,
+        // GC004: the database belongs to another instance.
+        "42501" | "GC004" => Error::Denied,
         "GC003" => Error::StaleEpoch,
         // serialization_failure, deadlock_detected, lock_not_available
         "40001" | "40P01" | "55P03" => Error::RetryTransaction,
@@ -472,10 +516,14 @@ fn page(rows: &[Row], after: u64, limit: usize) -> Result<Page, Error> {
 impl StorageBackend for PostgresBackend {
     /// Kept across reconnection: a new session still presents the same epoch,
     /// and the database checks it again inside every statement.
-    fn bind_epoch(&mut self, epoch: u64) -> Result<(), Error> {
+    fn bind_epoch(&mut self, instance: &str, epoch: u64) -> Result<(), Error> {
         self.epoch = None;
         let value = i64::try_from(epoch).map_err(|_| Error::Invalid)?;
-        let rows = self.query(BIND, &[(&value, Type::INT8)], |code, _| common_fault(code))?;
+        let rows = self.query(
+            BIND,
+            &[(&instance, Type::TEXT), (&value, Type::INT8)],
+            |code, _| common_fault(code),
+        )?;
         match rows.as_slice() {
             [row] if cell::<i64>(row, 0)? == value => {
                 self.epoch = Some(value);
@@ -578,6 +626,7 @@ mod tests {
         assert_eq!(pull_fault("GC001"), Error::BackendUncertain);
         assert_eq!(push_fault("GC003", None, &[]), Error::StaleEpoch);
         assert_eq!(pull_fault("GC003"), Error::StaleEpoch);
+        assert_eq!(pull_fault("GC004"), Error::Denied);
         for code in ["40001", "40P01", "55P03"] {
             assert_eq!(push_fault(code, None, &[]), Error::RetryTransaction);
             assert_eq!(pull_fault(code), Error::RetryTransaction);

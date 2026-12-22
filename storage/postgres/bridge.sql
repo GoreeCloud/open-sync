@@ -4,14 +4,16 @@ CREATE SCHEMA fixture_bridge;
 REVOKE ALL ON SCHEMA fixture_bridge FROM PUBLIC;
 GRANT USAGE ON SCHEMA fixture_bridge TO open_sync_gateway;
 -- Disposable fixture only: restart epoch numbering for the client scenarios.
-UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL;
-CREATE FUNCTION fixture_bridge.bind(e bigint)
+UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL,instance=NULL;
+CREATE FUNCTION fixture_bridge.bind(i text,e bigint)
 RETURNS SETOF text LANGUAGE plpgsql SECURITY INVOKER
 SET search_path=pg_catalog,open_sync,pg_temp AS $$
 BEGIN
-    PERFORM open_sync.confirm_epoch(e);
+    PERFORM open_sync.confirm_epoch(i,e);
     RETURN NEXT 'ok';
-EXCEPTION WHEN SQLSTATE 'GC003' THEN RETURN NEXT 'stale';
+EXCEPTION
+    WHEN SQLSTATE 'GC003' THEN RETURN NEXT 'stale';
+    WHEN SQLSTATE 'GC004' THEN RETURN NEXT 'denied';
 END $$;
 CREATE FUNCTION fixture_bridge.push(e bigint,a text,d text,app text,p text,c text,b jsonb)
 RETURNS SETOF text LANGUAGE plpgsql SECURITY INVOKER

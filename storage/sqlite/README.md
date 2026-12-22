@@ -228,3 +228,7 @@ deleted, repaired or published. Preserve the inconsistent file and use a
 reviewed recovery procedure. This validates structural consistency for the
 trusted private-file reference, not cryptographic content integrity,
 hostile-file containment, authenticated source provenance or convergence.
+
+## Recovery supervisor
+
+`recovery_supervisor.py` joins this ledger and witness to the PostgreSQL recovery fence. States, commands and limits are in the [recovery gateway documentation](../../docs/RECOVERY-GATEWAY.md#recovery-supervisor). Its unit tests use a file-backed copy of the fence rules; the native adapter's `test.sh` runs it against a real database and real gateways.

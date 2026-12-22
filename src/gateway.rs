@@ -10,10 +10,11 @@ pub const MAX_PRINCIPALS: usize = 128;
 /// Implementations receive only the current, gateway-validated principal.
 /// This is an internal contract, not a production database driver.
 pub trait StorageBackend {
-    /// Confirm that storage is open at exactly this recovery epoch and use it
-    /// for every later call. Storage that already moved on must refuse, here
+    /// Confirm that storage belongs to this instance, refusing with
+    /// [`Error::Denied`] otherwise, and that it is open at exactly this
+    /// recovery epoch. Use that epoch for every later call. Storage that already moved on must refuse, here
     /// and on each push and pull, with [`Error::StaleEpoch`].
-    fn bind_epoch(&mut self, epoch: u64) -> Result<(), Error>;
+    fn bind_epoch(&mut self, instance: &str, epoch: u64) -> Result<(), Error>;
     fn push(
         &mut self,
         principal: &Principal,
@@ -30,10 +31,14 @@ pub trait StorageBackend {
 }
 impl StorageBackend for Engine {
     /// The gateway owns this memory exclusively, so only ordering can be wrong.
-    fn bind_epoch(&mut self, epoch: u64) -> Result<(), Error> {
+    fn bind_epoch(&mut self, instance: &str, epoch: u64) -> Result<(), Error> {
+        if self.instance.as_deref().is_some_and(|i| i != instance) {
+            return Err(Error::Denied);
+        }
         if epoch < self.epoch {
             return Err(Error::StaleEpoch);
         }
+        self.instance = Some(instance.into());
         self.epoch = epoch;
         Ok(())
     }
@@ -200,7 +205,7 @@ impl<B: StorageBackend> Gateway<B> {
         }
         // Stay closed unless storage itself is open at this exact epoch.
         self.backend
-            .bind_epoch(epoch)
+            .bind_epoch(&self.instance, epoch)
             .map_err(GatewayError::Backend)?;
         self.grants = grants;
         self.floor = epoch;
@@ -592,7 +597,7 @@ mod tests {
         fail: Option<Error>,
     }
     impl StorageBackend for Spy {
-        fn bind_epoch(&mut self, epoch: u64) -> Result<(), Error> {
+        fn bind_epoch(&mut self, _: &str, epoch: u64) -> Result<(), Error> {
             self.bound.push(epoch);
             self.fail.clone().map_or(Ok(()), Err)
         }
@@ -656,13 +661,17 @@ mod tests {
     }
 
     #[test]
-    fn in_memory_storage_never_returns_to_an_older_epoch() {
+    fn in_memory_storage_keeps_its_instance_and_never_goes_back() {
         let mut engine = Engine::default();
-        StorageBackend::bind_epoch(&mut engine, 3).unwrap();
-        StorageBackend::bind_epoch(&mut engine, 3).unwrap();
+        StorageBackend::bind_epoch(&mut engine, "a", 3).unwrap();
+        StorageBackend::bind_epoch(&mut engine, "a", 3).unwrap();
         assert_eq!(
-            StorageBackend::bind_epoch(&mut engine, 2),
+            StorageBackend::bind_epoch(&mut engine, "a", 2),
             Err(Error::StaleEpoch)
+        );
+        assert_eq!(
+            StorageBackend::bind_epoch(&mut engine, "b", 4),
+            Err(Error::Denied)
         );
     }
 

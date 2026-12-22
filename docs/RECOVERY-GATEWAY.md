@@ -28,18 +28,40 @@ A gateway checks its own epoch, but that cannot stop an older gateway that is st
 | Rule | Effect |
 | --- | --- |
 | A new database is at epoch 0 | It admits nobody until the recovery authority opens it |
+| The first advance claims the database for one instance, permanently | A recovery or gateway for another instance is refused, even with a matching or newer epoch |
 | Only `open_sync_recovery` can advance the fence | A gateway cannot open or re-open itself; the native adapter refuses logins that also hold this role |
 | The fence only moves forward | An older epoch can never be restored; repeating the current one is a harmless retry |
 | Advancing waits for admitted transactions and queues later ones | Once it returns, no write from an older epoch can commit, including one whose client already gave up |
 | The fence records the server and database it was opened on | A logical restore elsewhere starts closed, even for the epoch in the backup |
 | Gateways can call only `confirm_epoch`, `fenced_push` and `fenced_pull` | The unfenced routines are not reachable with a gateway login |
 
-Recovery order:
-
-1. Reserve a new epoch with the independent recovery authority.
-2. Call `open_sync.advance_recovery_epoch(epoch)` with the recovery role. If it times out, the outcome is unknown; repeat the same call.
-3. Start the new gateway and reconcile at that epoch. It stays closed unless the database confirms it.
+Use the [recovery supervisor](#recovery-supervisor) rather than calling these routines by hand.
 
 A gateway that the database refuses with `StaleEpoch` closes itself. Its offline clients keep their queued work and must bootstrap again at the new epoch.
 
 **Limits.** The fence does not detect a file-level copy, a physical standby or a point-in-time recovery of the same cluster, or a restore over the same database; advance the epoch before any gateway credential can connect. It trusts the database owner and superusers, does not authenticate the recovery authority, and is one database's fence, not distributed consensus. Use one database per Open Sync instance.
+
+## Recovery supervisor
+
+[`recovery_supervisor.py`](../storage/sqlite/recovery_supervisor.py) runs a recovery in a fixed order: compare the ledger, the witness and the database; reserve a new epoch; lock out older gateways; admit one new gateway. It reaches the database through [`open-sync-fence`](../adapters/postgres/README.md#recovery-fence-program), whose login can move the fence but cannot read synchronized data.
+
+`status` changes nothing and reports one state:
+
+| State | Meaning | Recovery allowed |
+| --- | --- | --- |
+| `open` | All three agree | Yes |
+| `never-opened` | New database | Yes |
+| `interrupted-recovery` | An epoch was reserved but never reached the database, or an older database is in place | Yes |
+| `restored-database` | Logical restore on another server or database | Yes |
+| `authority-unusable` | Ledger or witness is missing, unsafe or disagrees with the other | No |
+| `authority-behind` | The database is ahead: the ledger and witness were rolled back or replaced | No |
+| `wrong-database` | The database belongs to another instance | No |
+| `database-unavailable`, `database-unqualified` | Unreachable, or the login or server was refused | No |
+
+A refused state changes nothing and is never repaired automatically. `authority-behind` matters most: a ledger and witness restored together agree with each other, so the database is the only store that can reveal a forgotten revocation.
+
+**Interruptions.** Every run uses a new epoch, so the answer to any crash is to run recovery again. Before the lock-out step the previous gateway is still the owner; after it, nobody can use the database until a recovery completes. The one exception is a crash between the ledger and witness commits, which leaves `authority-unusable` for a person to resolve.
+
+**Commands.** `status` and `lock-out` are available on the command line. `lock-out` stops every gateway and leaves the database closed. Admitting a gateway needs its admission key and is a library call, `RecoverySupervisor.recover`.
+
+**Limits.** Trusted local supervisor only. It does not authenticate the operator, and there is no production gateway launcher or key custody.

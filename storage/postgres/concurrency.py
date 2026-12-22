@@ -95,7 +95,7 @@ def fence_race():
                   " AND state='idle in transaction';") != "1":
             assert held.poll() is None and time.monotonic() < deadline, "writer did not hold"
             time.sleep(0.1)
-        advance = launch(f"SELECT open_sync.advance_recovery_epoch({new});\n\\q",
+        advance = launch(f"SELECT open_sync.advance_recovery_epoch('fixture',{new});\n\\q",
                          "fence-advance", "open_sync_recovery")
         wait_locked("fence-advance", advance)
         # Without a fair lock this could keep overtaking the waiting authority.
