@@ -55,3 +55,5 @@ Candidate independent recovery ledger: explicitly provisioned instance-bound epo
 Candidate independent recovery witness: distinct store for epoch and canonical snapshot digest, exact matching admission, real stale-copy and same-epoch substitution rejection, concurrent reservation serialization and crash-between-commits fail-closed behavior. Separate local paths are a synthetic reference, not independent production failure domains or coordinated rollback protection.
 
 Candidate challenge-bound recovery admission: fresh instance/floor/nonce, authenticated canonical snapshot, one-use correlation, current witnessed-state verification and fail-closed supervisor reconciliation. Synthetic shared in-memory key only; no production signing authority or remote protocol.
+
+Candidate repeatable confinement qualification: isolated distinct-UID negative tests for queue, lock, hot rollback journal and private SQLite backup; abrupt transaction interruption, exact frozen-batch recovery, old-attempt refusal and recovery-epoch quarantine. Integrated into existing PostgreSQL contract CI. Synthetic test evidence only, not an independently admitted production storage boundary.
