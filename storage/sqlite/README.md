@@ -93,6 +93,10 @@ Run `python3 -B storage/sqlite/broker_fixture.py` on an authorized non-root Linu
 
 This is not a production storage daemon or SDK. The fixture owner runs under the test host account; no separately provisioned production service identity or authentication/consent enrollment exists. The peer UID is a local discretionary authorization boundary, not GoreeCloud Identity or GoreeShield. The trusted supervisor must control process lifecycle and epoch, ensure only the intended application identity can reach the endpoint, and protect owner files from same-UID/root writers. Sequential sockets can be abused for denial of service; production needs admission limits, service supervision, authenticated response paths and independent security review. No network listener or production deployment.
 
+### Broker storage faults
+
+A busy, locked or full queue database rolls back and refuses only the current request; the caller retries the same mutation ID. SQLite may wait for its five-second busy timeout first, and the single owner thread serves nobody else during that wait. Every other storage fault, including I/O errors and corruption, still stops the broker and removes its endpoint so that the owner can review the database. The broker never repairs or recreates a queue.
+
 ### Broker framing and resource lifecycle qualification
 
 A request must end with write EOF (client calls shutdown(SHUT_WR)) after exactly one length-prefixed frame, within the original request deadline. Trailing bytes or missing EOF are refused before enqueue. Response writing is separately bounded; repeated broker close consumes the recorded endpoint identity before unlinking, preventing a repeated close from removing a later endpoint. The isolated fixture now exercises trailing-data and stalled-peer refusal using a new mutation ID and verifies no unintended mutation was queued. This bounds individual requests, not aggregate denial-of-service.

@@ -91,3 +91,77 @@ class LifecycleTests(unittest.TestCase):
         for n in (0,9,True,-1):
             with self.assertRaises(ValueError):
                 EnqueueBroker(Mock(),Path("/unused/enqueue.sock"),uid,1,max_connections=n)
+
+class StorageFaultTests(unittest.TestCase):
+    """Drive the real owner loop; only the distinct-UID check is substituted."""
+    def setUp(self):
+        import os,tempfile
+        from pathlib import Path
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        for name in ("owner","data"):
+            (self.root/name).mkdir(mode=0o700)
+        self.uid=65534 if os.getuid()!=65534 else 65533
+
+    def request(self,mid):
+        import socket,struct
+        body=json.dumps({"op":"enqueue","mutation":payload()["mutation"]|{"id":mid}}).encode()
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(5)
+            conn.connect(str(self.root/"enqueue.sock"))
+            conn.sendall(struct.pack("!I",len(body))+body)
+            conn.shutdown(socket.SHUT_WR)
+            return conn.recv(1)
+
+    def serve(self,queue,script):
+        import threading
+        broker=EnqueueBroker(queue,self.root/"enqueue.sock",self.uid,1)
+        broker._admit_peer=lambda conn:broker.budget.request()
+        done,out=threading.Event(),[]
+        def client():
+            try:
+                script(out)
+            except OSError as exc:
+                out.append(type(exc))
+            finally:
+                done.set()
+        thread=threading.Thread(target=client)
+        thread.start()
+        try:
+            broker.serve_until(done.is_set)
+        finally:
+            thread.join()
+        return out
+
+    def test_contended_storage_refuses_one_request_and_keeps_serving(self):
+        import contextlib,sqlite3
+        from queue_store import Queue
+        path=self.root/"data"/"queue.sqlite"
+        queue=Queue(path,("i","a","d","app","p","c"),1)
+        self.addCleanup(queue.close)
+        queue.db.execute("PRAGMA busy_timeout=50")
+        with contextlib.closing(sqlite3.connect(path,isolation_level=None,check_same_thread=False)) as other:
+            def script(out):
+                other.execute("BEGIN IMMEDIATE")
+                try:
+                    out.append(self.request("one"))
+                finally:
+                    other.execute("ROLLBACK")
+                out.extend(self.request(mid) for mid in ("one","one","two"))
+            self.assertEqual(self.serve(queue,script),[b"N",b"I",b"R",b"I"])
+        self.assertEqual([x[0] for x in queue.statuses()],["one","two"])
+
+    def test_full_storage_refuses_and_unknown_faults_stop_the_service(self):
+        import sqlite3
+        from unittest.mock import Mock
+        full=sqlite3.OperationalError("synthetic")
+        full.sqlite_errorcode=sqlite3.SQLITE_FULL
+        self.assertEqual(self.serve(Mock(enqueue=Mock(side_effect=full)),
+                                    lambda out:out.append(self.request("one"))),[b"N"])
+        damaged=sqlite3.OperationalError("synthetic")
+        damaged.sqlite_errorcode=sqlite3.SQLITE_IOERR
+        for fault in (damaged,sqlite3.OperationalError("no code"),sqlite3.DatabaseError("synthetic")):
+            with self.subTest(fault=fault),self.assertRaises(sqlite3.DatabaseError):
+                self.serve(Mock(enqueue=Mock(side_effect=fault)),lambda out:out.append(self.request("one")))
+            self.assertFalse((self.root/"enqueue.sock").exists())

@@ -1,8 +1,8 @@
 # GoreeCloud Open Sync
 
-**Internal document revision:** rev.3
+**Internal document revision:** rev.4
 
-**Last edited:** 2026-12-14
+**Last edited:** 2026-12-22
 
 Open Sync is the mandatory platform for cloud-based application-state synchronization across the GoreeCloud ecosystem. Effective December 8, 2026, it is officially the sixth Mandatory Integrated Platform System (MIPS), alongside GoreeCloud UI, GoreeCloud Mesh, GoreeCloud Identity, Wardveil, and GoreeShield. Applicable consumers must establish verified integration or document an evidence-backed non-applicability determination before Anchor eligibility; this designation does not certify production readiness. I am building it as a native, open-source, self-hostable service with a web control center, first-party SDKs, and a CLI.
 
@@ -21,14 +21,14 @@ local test pipes. A separate disposable PostgreSQL contract is also exercised
 through a fixture-only Rust process bridge. This is not a native database
 driver, authenticated network transport or application SDK.
 
-The cumulative security candidate includes instance/scope-bound state,
+The integrated reference includes instance/scope-bound state,
 epoch-bound bootstrap and dispatch, exact receipt/retry and conflict handling,
 local ownership, witnessed recovery admission, a bounded enqueue-only local
 broker, a dedicated storage-identity fixture, controlled crash recovery and
 structural continuity/replica validation. See the reviewed source revision
 and [qualification issue #27](https://github.com/GoreeCloud/open-sync/issues/27)
-for candidate evidence and integration status. Candidate features are not
-necessarily merged into the default branch.
+for integration evidence. Integrated means merged and tested as a reference,
+not released or deployed.
 
 Production identity/consent, encryption, distributed fencing, independently
 protected recovery custody, native SDKs, operational deployment and real
