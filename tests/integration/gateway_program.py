@@ -1,13 +1,17 @@
-"""Run only from gateway/test.sh. Synthetic people, a disposable database and a
-stand-in Identity server drive the real program, launcher and commands."""
+"""Run only from gateway/test.sh. Synthetic people, a disposable database, a
+stand-in Identity server and a disposable HTTPS proxy drive the real program,
+launcher and commands."""
 import base64
+import contextlib
 import hashlib
+import http.client
 import json
 import os
 import pathlib
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -21,7 +25,7 @@ sys.path.insert(0,str(STORAGE))
 from queue_store import Queue
 from recovery_witness import WitnessedAuthority
 
-CID,DATABASE,PROGRAMS,IDENTITY=(sys.argv.pop(1) for _ in range(4))
+CID,DATABASE,PROGRAMS,IDENTITY,CADDY=(sys.argv.pop(1) for _ in range(5))
 INSTANCE="fixture-instance"
 SCOPE={"app":"browser","profile":"default","name":"settings"}
 COLLECTION="/".join(SCOPE.values())
@@ -31,6 +35,59 @@ def docker(*args,**kw):
 def sql(query):
     return docker("exec","-i",CID,"psql","-X","-qAt","-v","ON_ERROR_STOP=1","-U","postgres",
                   "-d","opensync_fixture",input=query)
+
+class Http(http.client.HTTPConnection):
+    """HTTP over a Unix socket, with TLS inside for the proxy."""
+    def __init__(self,path,tls=None,wait=20):
+        super().__init__("gateway.test",timeout=wait)
+        self.path,self.tls=str(path),tls
+    def connect(self):
+        s=socket.socket(socket.AF_UNIX)
+        s.settimeout(self.timeout)
+        s.connect(self.path)
+        self.sock=self.tls.wrap_socket(s,server_hostname="gateway.test") if self.tls else s
+
+class Proxy:
+    """Caddy with the documented settings. It has no network, only two sockets."""
+    def __init__(self,test):
+        self.folder=test.root/"proxy"
+        self.folder.mkdir(mode=0o700)
+        cert,key=self.folder/"cert.pem",self.folder/"key.pem"
+        subprocess.run(["openssl","req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256","-nodes","-days","1",
+            "-subj","/CN=gateway.test","-addext","subjectAltName=DNS:gateway.test","-addext","basicConstraints=critical,CA:FALSE",
+            "-keyout",str(key),"-out",str(cert)],check=True,capture_output=True)
+        shutil.copy(ROOT/"gateway"/"open-sync.caddy",self.folder)
+        (self.folder/"Caddyfile").write_text("""{
+            admin off
+            auto_https disable_redirects
+            persist_config off
+            servers {
+                protocols h1 h2
+                timeouts {
+                    read_header 5s
+                    read_body 20s
+                }
+            }
+        }
+        https://gateway.test {
+            bind unix//proxy/proxy.sock
+            tls /proxy/cert.pem /proxy/key.pem
+            log
+            import /proxy/open-sync.caddy /run/open-sync/gateway.sock
+        }
+        """)
+        self.name="open-sync-fixture-proxy-"+os.urandom(8).hex()
+        test.addCleanup(subprocess.run,["docker","rm","-f","-v",self.name],capture_output=True)
+        docker("run","-d","--pull","never","--name",self.name,"--network","none","--memory","512m","--pids-limit","128",
+            "--read-only","--cap-drop","ALL","--cap-add","NET_BIND_SERVICE","--security-opt","no-new-privileges",
+            "--user",f"{os.getuid()}:{os.getgid()}","-e","XDG_DATA_HOME=/tmp","-e","XDG_CONFIG_HOME=/tmp","--tmpfs","/tmp",
+            "-v",f"{self.folder}:/proxy","-v",f"{test.endpoint.parent}:/run/open-sync",
+            CADDY,"caddy","run","--config","/proxy/Caddyfile","--adapter","caddyfile")
+        self.path,self.tls=self.folder/"proxy.sock",ssl.create_default_context(cafile=str(cert))
+        test.eventually(self.path.is_socket)
+    def logs(self):
+        p=subprocess.run(["docker","logs",self.name],check=True,capture_output=True,text=True,timeout=20)
+        return p.stdout+p.stderr
 
 class Identity:
     def __init__(self,folder):
@@ -105,6 +162,7 @@ class Program(unittest.TestCase):
         self.blair=Device(self,"blair","phone")
         self.launchers=[]
         self.addCleanup(self.stop_all)
+        self.proxy=None
         self.epoch=None
 
     def configure(self,**changes):
@@ -156,6 +214,16 @@ class Program(unittest.TestCase):
     def ledger_epoch(self):
         return self.supervise("devices")[1]["epoch"]
 
+    def post(self,body,address="/v1",kind="application/json",proxy=None):
+        """(status, answer) for one request, through the proxy if there is one."""
+        proxy=self.proxy if proxy is None else proxy
+        link=Http(proxy.path,proxy.tls) if proxy else Http(self.endpoint)
+        try:
+            link.request("POST",address,body,{"Content-Type":kind})
+            answer=link.getresponse()
+            return answer.status,answer.read()
+        finally:
+            link.close()
     def raw(self,data,wait=20):
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(wait)
@@ -163,11 +231,13 @@ class Program(unittest.TestCase):
             s.sendall(data)
             got=b""
             while part:=s.recv(1<<20):got+=part
-        return json.loads(got) if got else None
+        return got
     def send(self,request):
-        return self.raw(json.dumps(request).encode()+b"\n")
+        status,answer=self.post(json.dumps(request))
+        self.assertEqual(status,200)
+        return json.loads(answer)
     def unreachable(self):
-        with self.assertRaises((ConnectionRefusedError,FileNotFoundError)):self.raw(b"{}\n")
+        with self.assertRaises((ConnectionRefusedError,FileNotFoundError)):self.raw(b"\r\n")
     def eventually(self,check,wait=15):
         until=time.monotonic()+wait
         while not check():
@@ -348,41 +418,102 @@ class Program(unittest.TestCase):
         self.serve()
         phone=self.phone.sign_in()
         self.assertEqual(self.endpoint.stat().st_mode&0o777,0o600)
-        for data in (b"\n",b"{}\n",b"[1]\n",b"\xff\n",b"{}\n{}\n",b"[" * 5000+b"\n"):
-            self.assertEqual(self.raw(data),{"error":"malformed"},data[:20])
-        try:
-            self.assertEqual(self.raw(b"x"*(4<<20)),{"error":"malformed"})
-        except (BrokenPipeError,ConnectionResetError):
-            pass # Refused while still sending.
-        good=json.dumps({"token":phone.token,"device":"phone","secret":phone.secret,"ask":"epoch"}).encode()+b"\n"
-        self.assertEqual(self.raw(good),{"ok":{"epoch":self.epoch}})
-        self.assertEqual(self.raw(good+good),{"error":"malformed"})
+        malformed=(400,b'{"error":"malformed"}')
+        good=json.dumps({"token":phone.token,"device":"phone","secret":phone.secret,"ask":"epoch"}).encode()
+        for data in (b"",b"{}",b"[1]",b"\xff",b"{}{}",b"["*5000,good+good):
+            self.assertEqual(self.post(data),malformed,data[:20])
+        self.assertEqual(self.post(good),(200,b'{"ok":{"epoch":%d}}'%self.epoch))
+        self.assertEqual(self.post(good,address="/v1?token="+phone.token)[0],404)
+        self.assertEqual(self.post(good,kind="text/plain")[0],415)
+        self.assertTrue(self.raw(b"nonsense\r\n\r\n").startswith(b"HTTP/1.1 400 "))
         big=phone.read()==[] and phone.write("big",body=os.urandom(64*1024))
         self.assertIn("ok",big)
-        slow=[]
-        try:
-            for _ in range(7):
-                s=socket.socket(socket.AF_UNIX);s.connect(str(self.endpoint));s.sendall(b"{");slow.append(s)
-            time.sleep(.3)
+        # Eight unfinished requests take every place, for ten seconds at most.
+        with self.unfinished(Http,self.endpoint,8):
+            start=time.monotonic()
             self.assertEqual(phone.epoch(),self.epoch)
-            s=socket.socket(socket.AF_UNIX);s.connect(str(self.endpoint));s.sendall(b"{");slow.append(s)
-            time.sleep(.3)
-            try:
-                self.assertEqual(phone.ask("epoch"),{"error":"busy"})
-            except (BrokenPipeError,ConnectionResetError):
-                pass
-            # Unfinished requests are dropped after ten seconds.
-            self.eventually(lambda:self.free(phone),15)
-        finally:
-            for s in slow:s.close()
+            self.assertLess(time.monotonic()-start,14)
         done=[]
         threads=[threading.Thread(target=lambda:done.append(phone.epoch())) for _ in range(6)]
         for t in threads:t.start()
         for t in threads:t.join(30)
         self.assertEqual(done,[self.epoch]*6)
-    def free(self,phone):
-        try:return "ok" in phone.ask("epoch")
-        except OSError:return False
+    @contextlib.contextmanager
+    def unfinished(self,kind,path,count,tls=None):
+        """Clients that announce a request and then stop sending."""
+        links=[kind(path,tls) for _ in range(count)]
+        try:
+            for link in links:
+                link.putrequest("POST","/v1")
+                link.putheader("Content-Type","application/json")
+                link.putheader("Content-Length","2000000")
+                link.endheaders(b"{" * 70000)
+            time.sleep(.5)
+            yield
+        finally:
+            for link in links:link.close()
+
+    def test_devices_elsewhere_sync_through_an_https_proxy(self):
+        self.approve(self.phone);self.approve(self.laptop)
+        self.proxy=Proxy(self)
+        self.assertEqual(self.post(b"{}")[0],502)
+        first=self.serve()
+        phone,laptop=self.phone.sign_in(),self.laptop.sign_in()
+        self.assertEqual(phone.read(),[])
+        # The largest batch there is, sent and read back.
+        bodies=[os.urandom(64*1024) for _ in range(32)]
+        changes=[{"id":f"m{i}","record":f"r{i}","base":0,"schema":1,"op":{"put":base64.b64encode(b).decode()}}
+            for i,b in enumerate(bodies)]
+        push={"push":{"collection":SCOPE,"epoch":self.epoch,"changes":changes}}
+        receipts=phone.ask(push)
+        self.assertEqual([r["position"] for r in receipts["ok"]["receipts"]],list(range(1,33)))
+        self.assertEqual(phone.ask(push),receipts)
+        self.assertEqual(laptop.read(),[f"r{i}" for i in range(32)])
+        everything={"pull":{"collection":SCOPE,"limit":100}}
+        got=laptop.ask(everything)["ok"]["changes"]
+        self.assertEqual([base64.b64decode(c["op"]["put"]) for c in got],bodies)
+        # Refusals arrive unchanged, and what the gateway never sees has another status.
+        self.assertEqual(laptop.ask("epoch",secret=phone.secret),{"error":"unauthenticated"})
+        self.assertEqual(self.post(b"{}"),(400,b'{"error":"malformed"}'))
+        self.assertEqual(self.post(b"x"*2_990_000)[0],413)
+        # The proxy refuses anything larger by its announced size alone.
+        link=Http(self.proxy.path,self.proxy.tls)
+        link.putrequest("POST","/v1")
+        link.putheader("Content-Length","3000001")
+        link.endheaders()
+        self.assertEqual(link.getresponse().status,413)
+        link.close()
+
+        # Slow devices wait at the proxy, not in the gateway's few places.
+        def prompt(seconds):
+            start=time.monotonic()
+            self.assertEqual(phone.epoch(),self.epoch)
+            self.assertLess(time.monotonic()-start,seconds)
+        with self.unfinished(Http,self.proxy.path,40,self.proxy.tls):
+            for _ in range(5):prompt(3)
+        request=json.dumps({"token":laptop.token,"device":"laptop","secret":laptop.secret,"ask":everything})
+        readers=[Http(self.proxy.path,self.proxy.tls) for _ in range(12)]
+        try:
+            for link in readers:
+                link.request("POST","/v1",request,{"Content-Type":"application/json"})
+            # Unread answers would otherwise hold every place for ten seconds.
+            time.sleep(1)
+            prompt(8)
+            self.assertEqual(readers[-1].getresponse().status,200)
+        finally:
+            for link in readers:link.close()
+
+        # A stopped gateway is an error of the proxy, and a new one needs no change there.
+        first.terminate()
+        self.assertEqual(self.ended(first),("stopped",0))
+        self.assertEqual(self.post(b"{}")[0],502)
+        self.serve()
+        self.assertEqual(phone.read(),[f"r{i}" for i in range(32)])
+
+        logs=self.proxy.logs()
+        self.assertIn('"uri":"/v1"',logs)
+        for secret in (phone.token,phone.secret,laptop.token,laptop.secret,changes[0]["op"]["put"][:40],"r31"):
+            self.assertNotIn(secret,logs)
 
 if __name__=="__main__":
     unittest.main(verbosity=2)

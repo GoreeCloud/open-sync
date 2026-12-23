@@ -10,7 +10,7 @@ Experimental in-memory reference semantics: account/collection isolation, atomic
 
 **Forgetting replaced versions (experimental):** a collection keeps only the newest change of each record, so replacing the same records never fills it. A device that was away for any length of time still gets the current state, deletions included. Retry receipts are limited to each device's newest 256 and hold no content in PostgreSQL. A client notices when a current record is left out. See the [rules and limits](PROTOCOL.md#forgetting-replaced-versions).
 
-**Gateway program (experimental):** [`open-sync-gateway`](../gateway/README.md) joins storage, sign-in and approved devices, and serves devices on a private local socket. Its launcher recovers first, hands over a new epoch, passes on new approvals to the database and the program, and stops the program when it is superseded. Tested end to end with the real client queue, a disposable database and a stand-in Identity server. No network access or deployment.
+**Gateway program (experimental):** [`open-sync-gateway`](../gateway/README.md) joins storage, sign-in and approved devices, and serves devices over HTTP on a private local socket. Its launcher recovers first, hands over a new epoch, passes on new approvals to the database and the program, and stops the program when it is superseded. Tested end to end with the real client queue, a disposable database, a stand-in Identity server and a disposable HTTPS proxy, and with the disposable GoreeCloud Identity engine. Not deployed, and not ready for the public internet.
 
 ## Planned
 

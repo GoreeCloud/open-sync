@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The whole gateway against one disposable PostgreSQL and a stand-in Identity.
+# The whole gateway against one disposable PostgreSQL, a stand-in Identity and
+# a disposable Caddy as HTTPS proxy.
 # Build first: cargo build --locked --bins --examples here, and
 # cargo build --locked --bins in adapters/postgres.
 set -euo pipefail
@@ -9,9 +10,11 @@ fence="${OPEN_SYNC_FENCE_BUILD:-$PWD/../adapters/postgres/target}/debug/open-syn
 test -x "$program/open-sync-gateway"
 test -x "$program/examples/fixture_identity"
 test -x "$fence"
+caddy=caddy@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
+docker image inspect "$caddy" >/dev/null
 . ../adapters/postgres/disposable.sh
 # The launcher refuses programs that others could replace.
 install -m 700 "$fence" "$program/open-sync-gateway" "$root/"
 python3 -B ../tests/integration/gateway_program.py "$cid" "$socket" "$root" \
-    "$program/examples/fixture_identity"
+    "$program/examples/fixture_identity" "$caddy"
 echo 'Open Sync gateway program passed'

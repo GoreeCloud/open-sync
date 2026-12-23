@@ -23,8 +23,8 @@ private governance, infrastructure or credentials.
 - `adapters/identity/`: experimental GoreeCloud Identity token and device checks,
   with their own toolchain pin and lockfile. Keep the claim rules aligned with
   Identity's service access-token profile.
-- `gateway/`: experimental program that joins both adapters for a private local
-  socket, run by `storage/sqlite/gateway_launcher.py`. Own toolchain pin and
+- `gateway/`: experimental program that joins both adapters and speaks HTTP on a
+  private local socket, with settings for an HTTPS proxy, run by `storage/sqlite/gateway_launcher.py`. Own toolchain pin and
   lockfile. It must stay closed until a recovery hands over a new epoch.
 - `storage/sqlite/`: private offline queue, replica, recovery authority/witness,
   continuity observation, broker and local ownership reference.
