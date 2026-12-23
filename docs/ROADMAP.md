@@ -1,6 +1,8 @@
 # Roadmap
 
-**Last edited:** 2026-12-23
+**Internal document revision:** rev.1
+
+**Last edited:** 2026-12-23T13:00:53+00:00
 
 No delivery dates or readiness claims. Work is under way on steps 1, 2 and 6; the order of the next pieces is in [planned features](PLANNED%20FEATURES.md).
 

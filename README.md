@@ -1,8 +1,8 @@
 # GoreeCloud Open Sync
 
-**Internal document revision:** rev.5
+**Internal document revision:** rev.6
 
-**Last edited:** 2026-12-22
+**Last edited:** 2026-12-23T13:00:53+00:00
 
 Open Sync is the mandatory platform for cloud-based application-state synchronization across the GoreeCloud ecosystem. Effective December 8, 2026, it is officially the sixth Mandatory Integrated Platform System (MIPS), alongside GoreeCloud UI, GoreeCloud Mesh, GoreeCloud Identity, Wardveil, and GoreeShield. Applicable consumers must establish verified integration or document an evidence-backed non-applicability determination before Anchor eligibility; this designation does not certify production readiness. I am building it as a native, open-source, self-hostable service with a web control center, first-party SDKs, and a CLI.
 

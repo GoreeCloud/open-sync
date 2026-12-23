@@ -1,5 +1,9 @@
 # Local client/gateway conformance fixture
 
+**Internal document revision:** rev.1
+
+**Last edited:** 2026-12-23T13:00:53+00:00
+
 This harness uses the actual Python SQLite Queue and Rust Gateway<Engine> in separate local processes communicating over private stdin/stdout pipes. It is synthetic test infrastructure, not a production wire protocol, CLI, RPC endpoint or deployment. The Rust example has fixed synthetic account, devices and collection, and stores only in-memory data. Python creates owner-only temporary queue databases. No credentials, sockets, services, real payloads or external dependencies.
 
 Run in a reviewed checkout:

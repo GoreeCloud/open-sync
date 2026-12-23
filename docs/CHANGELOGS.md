@@ -1,6 +1,8 @@
 # Change log
 
-**Last edited:** 2026-12-23
+**Internal document revision:** rev.1
+
+**Last edited:** 2026-12-23T13:00:53+00:00
 
 There is no release yet, so changes are listed by the day they were merged, newest first. No version numbers, no upgrade path: every database and ledger so far was disposable.
 
@@ -11,7 +13,7 @@ There is no release yet, so changes are listed by the day they were merged, newe
 
 ## 2026-12-23
 
-- Let people take turns at the gateway, with limits for each person and device
+- Let people take turns at the gateway, with limits for each person and device ([#46](https://github.com/GoreeCloud/open-sync/pull/46))
 - Keep the six files every GoreeCloud repository has ([#45](https://github.com/GoreeCloud/open-sync/pull/45))
 - Serve devices over HTTP behind a private socket ([#44](https://github.com/GoreeCloud/open-sync/pull/44))
 - Set database grants from the recovery ledger ([#43](https://github.com/GoreeCloud/open-sync/pull/43))

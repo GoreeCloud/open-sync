@@ -1,5 +1,9 @@
 # Synthetic recovery gateway and storage contract
 
+**Internal document revision:** rev.1
+
+**Last edited:** 2026-12-23T13:00:53+00:00
+
 The Rust gateway owns a StorageBackend and begins closed. Its dependency-free interface accepts scoped push/pull calls with the existing core's atomicity and receipt contract. Engine implements this interface in memory; the test-only process bridge and the experimental [native adapter](../adapters/postgres/README.md) implement it over PostgreSQL.
 
 A trusted synthetic supervisor provides an independently sourced minimum epoch and a complete current grant snapshot. Reconciliation while closed requires a strictly newer epoch and rejects duplicate device principals and oversized snapshots. Begin recovery discards all grants before reopening. Each operation checks the session epoch, current device and collection grant before invoking storage. Device revocation removes the grant and rejects already issued sessions. Local cursors bind epoch, account, device, collection and position; foreign or previous-epoch cursors are rejected. A new session and a fresh pull are necessary to consume recovered history.
