@@ -14,12 +14,14 @@ mod enrollment;
 mod https;
 mod keys;
 mod operator;
+mod sign_in;
 mod token;
 
 pub use consent::{Consent, ConsentProvider};
 pub use enrollment::{DeviceDigest, DeviceSecret, Enrollment, Enrollments};
 pub use https::{ConnectError, HttpsConsent, HttpsIdentity};
 pub use operator::OperatorCheck;
+pub use sign_in::{random_text, Attempt, Session, SignIn, SignInError};
 pub use token::Policy;
 
 use open_sync_core::auth::{Access, AuthError, Authenticator, Caller};

@@ -179,6 +179,8 @@ fn discovery(issuer: &str) -> Value {
         "jwks_uri": format!("{issuer}/protocol/certs"),
         "introspection_endpoint": format!("{issuer}/protocol/introspect"),
         "token_endpoint": format!("{issuer}/protocol/token"),
+        "authorization_endpoint": format!("{issuer}/protocol/auth"),
+        "revocation_endpoint": format!("{issuer}/protocol/revoke"),
     })
 }
 fn now() -> i64 {
@@ -552,4 +554,115 @@ fn consent_is_asked_with_an_exchanged_token_and_nothing_else() {
     let before = server.lines().len();
     assert_eq!(other.ask("theirs", PURPOSE), Err(Outage));
     assert_eq!(server.lines().len(), before);
+}
+
+#[test]
+fn a_person_signs_in_with_the_browser_for_one_change() {
+    let server = Server::start("localhost");
+    let roots = server.dir.join("roots.pem");
+    let connect = |port| SignIn::connect(&server.issuer, ADMIN_CLIENT, MANAGE, port, &roots);
+    let app = connect(18776).unwrap();
+    let attempt = app.begin().unwrap();
+    let (address, state) = (attempt.address.clone(), attempt.state.clone());
+    let (place, query) = address.split_once('?').unwrap();
+    assert_eq!(place, format!("{}/protocol/auth", server.issuer));
+    let asked: BTreeMap<_, _> = query.split('&').filter_map(|p| p.split_once('=')).collect();
+    assert_eq!(asked.len(), 9);
+    for (name, value) in [
+        ("client_id", ADMIN_CLIENT),
+        ("response_type", "code"),
+        ("redirect_uri", "http%3A%2F%2F127.0.0.1%3A18776%2Fcallback"),
+        ("scope", "openid%20opensync.devices.manage"),
+        ("state", &state),
+        ("code_challenge_method", "S256"),
+        ("prompt", "login"),
+        ("max_age", "0"),
+    ] {
+        assert_eq!(asked[name], value);
+    }
+    let other = app.begin().unwrap();
+    assert_ne!(other.state, state);
+    assert_eq!(unb64(&state).len(), 32);
+
+    let tokens = json!({"access_token": "a", "token_type": "Bearer", "refresh_token": "r"});
+    let answer = tokens.clone();
+    server.answer(move |_, _| reply(&answer));
+    let session = app.finish(attempt, "one&code").ok().unwrap();
+    assert_eq!(session.access_token, "a");
+    {
+        let seen = server.seen.lock().unwrap();
+        let form = &seen.last().unwrap().form;
+        assert_eq!(form.len(), 5);
+        assert_eq!(form["client_id"], ADMIN_CLIENT);
+        assert_eq!(form["grant_type"], "authorization_code");
+        assert_eq!(form["code"], "one%26code");
+        // Only the program that began can finish: RFC 7636.
+        let hash =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, form["code_verifier"].as_bytes());
+        assert_eq!(b64(hash), asked["code_challenge"]);
+        assert!(!address.contains(&form["code_verifier"]));
+    }
+    // The session ends at Identity, with whatever it gave.
+    assert!(app.end(session));
+    let last = |name: &str| server.seen.lock().unwrap().last().unwrap().form[name].clone();
+    assert_eq!(
+        (last("token"), last("token_type_hint")),
+        ("r".into(), "refresh_token".into())
+    );
+    let short = with(tokens.clone(), "refresh_token", Value::Null);
+    server.answer(move |_, _| reply(&short));
+    let session = app.finish(other, "c").ok().unwrap();
+    server.answer(|_, _| Reply {
+        status: "503 Service Unavailable",
+        ..reply(&json!({}))
+    });
+    assert!(!app.end(session));
+    assert_eq!(
+        (last("token"), last("token_type_hint")),
+        ("a".into(), "access_token".into())
+    );
+
+    let finish = || app.finish(app.begin().unwrap(), "c").err();
+    for (status, why) in [
+        ("400 Bad Request", SignInError::Refused),
+        ("401 Unauthorized", SignInError::Unavailable),
+        ("503 Service Unavailable", SignInError::Unavailable),
+    ] {
+        let answer = tokens.clone();
+        server.answer(move |_, _| Reply {
+            status,
+            ..reply(&answer)
+        });
+        assert_eq!(finish(), Some(why), "{status}");
+    }
+    for (name, value) in [
+        ("access_token", Value::Null),
+        ("access_token", json!(1)),
+        ("token_type", json!("DPoP")),
+        ("token_type", Value::Null),
+    ] {
+        let answer = with(tokens.clone(), name, value);
+        server.answer(move |_, _| reply(&answer));
+        assert_eq!(finish(), Some(SignInError::Unavailable), "{name}");
+    }
+
+    server.answer(normal);
+    let wrong = |result| matches!(result, Err(ConnectError::Configuration(_)));
+    assert!(wrong(connect(80).map(drop)));
+    let nameless = SignIn::connect(&server.issuer, " ", MANAGE, 18776, &roots);
+    assert!(wrong(nameless.map(drop)));
+    for name in [
+        "authorization_endpoint",
+        "token_endpoint",
+        "revocation_endpoint",
+    ] {
+        server.answer(move |_, issuer| {
+            reply(&with(
+                discovery(issuer),
+                name,
+                json!("https://other.example.invalid/x"),
+            ))
+        });
+        assert!(wrong(connect(18776).map(drop)), "{name}");
+    }
 }

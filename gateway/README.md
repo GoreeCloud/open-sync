@@ -1,8 +1,8 @@
 # Open Sync gateway program
 
-**Internal document revision:** rev.7
+**Internal document revision:** rev.8
 
-**Last edited:** 2026-12-23T19:08:10+00:00
+**Last edited:** 2026-12-23T22:05:16+00:00
 
 `open-sync-gateway` joins the [PostgreSQL adapter](../adapters/postgres/README.md), the [Identity adapter](../adapters/identity/README.md) and the core gateway into one program. It speaks HTTP on a private Unix socket. Devices elsewhere reach it through an [HTTPS proxy](#https-proxy). It is experimental, tested with synthetic people and disposable services, and not deployed.
 
@@ -65,17 +65,23 @@ The socket's directory must be private to one user. That user's programs can con
 
 ## Operator check
 
-`open-sync-operator --config FILE` reads one access token from standard input and says whose it is, if that person is an [operator](../docs/RECOVERY-GATEWAY.md#operators) who signed in within the last five minutes. The recovery commands run it; it changes nothing itself.
+`open-sync-operator --config FILE --sign-in` reads one planned change as JSON from standard input, shows it on a page of this computer and lets an [operator](../docs/RECOVERY-GATEWAY.md#operators) sign in with the browser. It prints who that was. The recovery commands run it; it changes nothing itself. Without `--sign-in` it reads one access token from standard input, for tests.
 
 ```json
 {
   "issuer": "https://identity.example.invalid/realms/personal", "audience": "opensync-api",
   "scope": "opensync.devices.manage", "clients": ["OPERATOR APP"], "operators": ["IDENTITY SUBJECT"],
-  "key_file": "FILE", "roots_file": "FILE"
+  "key_file": "FILE", "roots_file": "FILE",
+  "sign_in": {"client": "OPERATOR APP", "port": 18776}
 }
 ```
 
-Only its owner may be able to change the file, because it names the operators. Exit codes: 2 configuration, 3 Identity is unavailable, 4 not an operator with a recent sign-in. Standard error gives a fixed reason and never the token.
+- **In Identity,** register the operator app as a native app with exactly one return address: `http://127.0.0.1:18776/callback`, with the same port.
+- **The page** listens on 127.0.0.1 only. Its address has a random part, and it closes when the command ends. It uses no script and loads nothing from elsewhere.
+- **Protection:** PKCE, a new random `state`, a new sign-in each time, and one use. A wrong or repeated answer changes nothing and does not end the sign-in.
+- **Afterwards** the session at Identity is ended, so it was good for one change.
+
+Only its owner may be able to change the file, because it names the operators. Exit codes: 2 configuration, 3 Identity is unavailable, 4 not an operator with a recent sign-in, 5 something else uses the port. Standard error gives the link or a fixed reason, and never the token.
 
 ## Requests
 

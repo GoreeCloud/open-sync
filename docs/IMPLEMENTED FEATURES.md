@@ -1,8 +1,8 @@
 # Implemented features
 
-**Internal document revision:** rev.3
+**Internal document revision:** rev.4
 
-**Last edited:** 2026-12-23T19:08:10+00:00
+**Last edited:** 2026-12-23T22:05:16+00:00
 
 Everything here is an experimental reference, tested on Linux with synthetic people and disposable services. Nothing is released or deployed, and no real data should be used. Evidence is in the pull requests listed in the [change log](CHANGELOGS.md).
 
@@ -12,7 +12,7 @@ Everything here is an experimental reference, tested on Linux with synthetic peo
 
 **Approved devices (experimental):** the recovery ledger and its witness keep the list of approved devices. Approving one does not disturb the others. Removing one uses a new recovery epoch, so restoring an old backup cannot bring it back. Only a digest of the device's secret is stored, and every change leaves a record. See the [rules and commands](RECOVERY-GATEWAY.md#approved-devices).
 
-**Operators (experimental):** approving a device, removing one and ending a lock-out need a person whom the owner named, with the permission `opensync.devices.manage` and a sign-in from the last five minutes. The ledger records who made each change. Locking out needs no sign-in and survives restarts. See the [rules](RECOVERY-GATEWAY.md#operators).
+**Operators (experimental):** approving a device, removing one and ending a lock-out need a person whom the owner named, with the permission `opensync.devices.manage` and a sign-in from the last five minutes. The ledger records who made each change. They sign in with their browser, on a page that shows the change; no token is shown, typed or stored. Locking out needs no sign-in and survives restarts. See the [rules](RECOVERY-GATEWAY.md#operators).
 
 **Consent (experimental):** nothing in a collection is read or written unless its owner currently agrees to it in GoreeShield. The gateway asks before every request and keeps no answer, so a withdrawal counts at once. No answer means no. Tested with GoreeShield's own Privacy Center. See the [rules and limits](../adapters/identity/README.md#consent).
 

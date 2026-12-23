@@ -1,8 +1,8 @@
 # GoreeCloud Identity adapter
 
-**Internal document revision:** rev.9
+**Internal document revision:** rev.10
 
-**Last edited:** 2026-12-23T20:11:09+00:00
+**Last edited:** 2026-12-23T22:05:16+00:00
 
 Experimental authentication for the Open Sync gateway. It implements the core crate's `Authenticator` with access tokens from GoreeCloud Identity, following Identity's [service access-token profile](https://github.com/GoreeCloud/identity/blob/main/docs/SERVICE-ACCESS-TOKENS.md). It is tested with synthetic keys, tokens and a local TLS server, and with a [disposable Identity engine](#test-with-the-identity-engine). It is not deployed and uses no live Identity server.
 
@@ -53,7 +53,7 @@ Withdrawing stops the exchange of data. It does not delete what the server alrea
 
 ## Operators
 
-`OperatorCheck` applies the same token rules to the people who may change the approved devices, with a permission, an app and a list of people of their own, and a sign-in from the last five minutes. See [operators](../../docs/RECOVERY-GATEWAY.md#operators).
+`OperatorCheck` applies the same token rules to the people who may change the approved devices, with a permission, an app and a list of people of their own, and a sign-in from the last five minutes. `SignIn` is the browser half of it: the address to open, the exchange of the one-time code, and ending the session. See [operators](../../docs/RECOVERY-GATEWAY.md#operators).
 
 ## Enrollments
 
