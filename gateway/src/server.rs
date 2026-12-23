@@ -23,7 +23,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout_at, Instant};
 
 const PATH: &str = "/v1";
-const MAX_CONNECTIONS: usize = 8;
+const MAX_CONNECTIONS: usize = 16;
 /// Roughly: hyper checks it after each read.
 const MAX_HEADERS: usize = 64 * 1024;
 /// For a whole request, and again for a whole answer.

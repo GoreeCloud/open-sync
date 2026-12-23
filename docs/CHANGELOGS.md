@@ -11,6 +11,8 @@ There is no release yet, so changes are listed by the day they were merged, newe
 
 ## 2026-12-23
 
+- Let people take turns at the gateway, with limits for each person and device
+- Keep the six files every GoreeCloud repository has ([#45](https://github.com/GoreeCloud/open-sync/pull/45))
 - Serve devices over HTTP behind a private socket ([#44](https://github.com/GoreeCloud/open-sync/pull/44))
 - Set database grants from the recovery ledger ([#43](https://github.com/GoreeCloud/open-sync/pull/43))
 - Run storage, sign-in and approved devices as one local gateway ([#42](https://github.com/GoreeCloud/open-sync/pull/42))

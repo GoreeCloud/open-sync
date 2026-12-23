@@ -340,6 +340,8 @@ class Program(unittest.TestCase):
         for ask in ("epoch",{"pull":{"collection":SCOPE,"limit":1}}):
             self.assertEqual(phone.ask(ask),{"error":"identity_unavailable"})
         self.assertEqual(phone.write("lost"),{"error":"identity_unavailable"})
+        # Identity is not even asked about a device that was never approved.
+        self.assertEqual(self.blair.sign_in().ask("epoch"),{"error":"unauthenticated"})
         self.identity.ask("down","no")
         self.assertIn("ok",phone.write("one"))
         docker("kill","--signal","KILL",CID)
@@ -428,16 +430,45 @@ class Program(unittest.TestCase):
         self.assertTrue(self.raw(b"nonsense\r\n\r\n").startswith(b"HTTP/1.1 400 "))
         big=phone.read()==[] and phone.write("big",body=os.urandom(64*1024))
         self.assertIn("ok",big)
-        # Eight unfinished requests take every place, for ten seconds at most.
-        with self.unfinished(Http,self.endpoint,8):
+        # Sixteen unfinished requests take every place, for ten seconds at most.
+        with self.unfinished(Http,self.endpoint,16):
             start=time.monotonic()
             self.assertEqual(phone.epoch(),self.epoch)
             self.assertLess(time.monotonic()-start,14)
-        done=[]
-        threads=[threading.Thread(target=lambda:done.append(phone.epoch())) for _ in range(6)]
-        for t in threads:t.start()
-        for t in threads:t.join(30)
-        self.assertEqual(done,[self.epoch]*6)
+
+    def test_nobody_can_use_up_the_turns_of_others(self):
+        for device in (self.phone,self.laptop,self.blair):self.approve(device)
+        self.serve()
+        phone,laptop,blair=(d.sign_in() for d in (self.phone,self.laptop,self.blair))
+        stranger=Device(self,"alex","phone")
+        stranger.token=phone.token
+        # Every accepted request now takes more than 0.3 seconds, one at a time.
+        self.identity.ask("slow","300")
+        stop,answers=threading.Event(),{"phone":[],"stranger":[]}
+        def insist(name,device):
+            while not stop.is_set():answers[name].append(json.dumps(device.ask("epoch")))
+        threads=[threading.Thread(target=insist,args=who) for who in [("phone",phone)]*8+[("stranger",stranger)]*8]
+        try:
+            for t in threads:t.start()
+            time.sleep(1)
+            waits=[]
+            for device in (blair,laptop)*4:
+                start=time.monotonic()
+                self.assertEqual(device.ask("epoch"),{"ok":{"epoch":self.epoch}})
+                waits.append(time.monotonic()-start)
+        finally:
+            stop.set()
+            for t in threads:t.join(30)
+        # Their own request and the one before it, with room for a busy machine.
+        self.assertLess(max(waits),1.5,waits)
+        good,busy=json.dumps({"ok":{"epoch":self.epoch}}),json.dumps({"error":"busy","retry_after":1})
+        self.assertEqual(set(answers["phone"]),{good,busy})
+        self.assertEqual(set(answers["stranger"]),{json.dumps({"error":"unauthenticated"})})
+        # Strangers never waited for a turn.
+        self.assertGreater(len(answers["stranger"]),answers["phone"].count(good)*4)
+        self.identity.ask("slow","0")
+        self.assertEqual(phone.epoch(),self.epoch)
+
     @contextlib.contextmanager
     def unfinished(self,kind,path,count,tls=None):
         """Clients that announce a request and then stop sending."""
@@ -491,15 +522,20 @@ class Program(unittest.TestCase):
             self.assertLess(time.monotonic()-start,seconds)
         with self.unfinished(Http,self.proxy.path,40,self.proxy.tls):
             for _ in range(5):prompt(3)
-        request=json.dumps({"token":laptop.token,"device":"laptop","secret":laptop.secret,"ask":everything})
-        readers=[Http(self.proxy.path,self.proxy.tls) for _ in range(12)]
+        some={"pull":{"collection":SCOPE,"limit":8}}
+        request=json.dumps({"token":laptop.token,"device":"laptop","secret":laptop.secret,"ask":some})
+        readers=[Http(self.proxy.path,self.proxy.tls) for _ in range(24)]
+        waits=[]
         try:
             for link in readers:
+                start=time.monotonic()
                 link.request("POST","/v1",request,{"Content-Type":"application/json"})
+                answer=link.getresponse()
+                waits.append(time.monotonic()-start)
+                self.assertGreater(int(answer.headers["Content-Length"]),500_000)
             # Unread answers would otherwise hold every place for ten seconds.
-            time.sleep(1)
-            prompt(8)
-            self.assertEqual(readers[-1].getresponse().status,200)
+            self.assertLess(max(waits),5,waits)
+            prompt(5)
         finally:
             for link in readers:link.close()
 
