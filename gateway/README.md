@@ -1,8 +1,8 @@
 # Open Sync gateway program
 
-**Internal document revision:** rev.6
+**Internal document revision:** rev.7
 
-**Last edited:** 2026-12-23T13:33:44+00:00
+**Last edited:** 2026-12-23T19:08:10+00:00
 
 `open-sync-gateway` joins the [PostgreSQL adapter](../adapters/postgres/README.md), the [Identity adapter](../adapters/identity/README.md) and the core gateway into one program. It speaks HTTP on a private Unix socket. Devices elsewhere reach it through an [HTTPS proxy](#https-proxy). It is experimental, tested with synthetic people and disposable services, and not deployed.
 
@@ -51,9 +51,15 @@ One JSON file that only its owner can change. Every setting is required, and an 
     "issuer": "https://identity.example.invalid/realms/personal", "audience": "opensync-api",
     "read_scope": "opensync.state.read", "write_scope": "opensync.state.write",
     "clients": ["APP"], "key_file": "FILE", "roots_file": "FILE"
+  },
+  "consent": {
+    "address": "https://privacy.example.invalid", "audience": "shield-api", "scope": "shield.consent.read",
+    "purposes": {"browser": "PURPOSE"}, "roots_file": "FILE"
   }
 }
 ```
+
+`consent` names GoreeShield and its purpose for each app. An app that is missing there is never synchronized. The gateway starts without GoreeShield, and refuses every read and write until it answers. See [consent](../adapters/identity/README.md#consent).
 
 The socket's directory must be private to one user. That user's programs can connect, but each request still needs a sign-in and a device secret.
 
@@ -104,7 +110,8 @@ The token and the secret belong in the body only, because proxies log addresses 
 | --- | --- |
 | `unauthenticated` | Sign in again. If that does not help, the device is not approved |
 | `insufficient_scope`, `denied` | Ask the operator |
-| `identity_unavailable`, `retry` | Try the same request again later |
+| `consent_required` | The person has not agreed to sync this app, or withdrew. Stop, keep the local data, and point to the Privacy Center |
+| `identity_unavailable`, `consent_unavailable`, `retry` | Try the same request again later |
 | `busy` | This device or person has enough requests waiting already. Nothing changed. Ask again after `retry_after` seconds |
 | `uncertain` | Send exactly the same changes again. They may already be stored |
 | `conflict` | Resolve it. The answer names the change and the revisions |
@@ -148,8 +155,9 @@ sync.example.invalid {
 
 ## Limits
 
-- **Requests are served one at a time**, and each waits for Identity and the database. Sixteen connections are open at most and the next ones wait in line. A request must arrive within ten seconds, and its answer must be read within another ten.
-- **Local only.** There is no network listener or consent check. HTTPS needs the proxy.
+- **Requests are served one at a time**, and each waits for Identity, GoreeShield and the database. If GoreeShield is down, nobody can sync. Sixteen connections are open at most and the next ones wait in line. A request must arrive within ten seconds, and its answer must be read within another ten.
+- **Local only.** There is no network listener. HTTPS needs the proxy.
+- **Withdrawing consent does not delete anything.** What the server already holds stays until it is deleted, and there is no deletion command yet.
 - **One process issues and admits a recovery,** so the signature between them adds no protection here.
 - Linux only. No service unit or installer.
 - Reviewed only by its author.
@@ -166,4 +174,4 @@ cargo build --locked --bins --examples
 bash test.sh
 ```
 
-`test.sh` needs Docker, OpenSSL and the pinned PostgreSQL and Caddy images. It runs the real launcher, program and operator commands against a disposable database, a stand-in Identity server and a disposable proxy without a network.
+`test.sh` needs Docker, OpenSSL and the pinned PostgreSQL and Caddy images. It runs the real launcher, program and operator commands against a disposable database, a stand-in for Identity and GoreeShield, and a disposable proxy without a network.

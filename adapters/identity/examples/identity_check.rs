@@ -7,8 +7,8 @@ use open_sync_core::auth::{AuthenticatedGateway, RequestError};
 use open_sync_core::gateway::{Gateway, GatewayError};
 use open_sync_core::{Collection, Engine, Mutation, Operation, Principal};
 use open_sync_identity::{
-    Credentials, DeviceDigest, DeviceSecret, Enrollments, HttpsIdentity, IdentityAuthenticator,
-    Policy, SystemClock,
+    Consent, Credentials, DeviceDigest, DeviceSecret, Enrollments, HttpsConsent, HttpsIdentity,
+    IdentityAuthenticator, Policy, SystemClock,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -45,7 +45,20 @@ fn start(config: &Value) -> Result<Service, Failure> {
         Path::new(text(config, "caFile")?),
     )
     .map_err(|e| format!("{e:?}"))?;
-    let checks = IdentityAuthenticator::new(policy, identity, SystemClock::default());
+    let consent = &config["consent"];
+    let shield = HttpsConsent::new(
+        text(consent, "address")?,
+        Path::new(text(consent, "caFile")?),
+    )?;
+    let purposes = [(collection().app, text(consent, "purpose")?.to_owned())].into();
+    let consent = Consent::new(
+        &policy,
+        text(consent, "audience")?,
+        text(consent, "scope")?,
+        purposes,
+        Box::new(shield),
+    )?;
+    let checks = IdentityAuthenticator::new(policy, consent, identity, SystemClock::default());
     let gateway = Gateway::new(Engine::default(), text(config, "instance")?, EPOCH - 1)
         .map_err(|e| format!("{e:?}"))?;
     let mut service = AuthenticatedGateway::new(gateway, checks);
@@ -113,6 +126,8 @@ fn answer(service: &mut Service, ask: &Value) -> Result<Value, Failure> {
             RequestError::Unauthenticated => "unauthenticated",
             RequestError::InsufficientScope => "insufficient_scope",
             RequestError::IdentityUnavailable => "identity_unavailable",
+            RequestError::ConsentRequired => "consent_required",
+            RequestError::ConsentUnavailable => "consent_unavailable",
             RequestError::Gateway(GatewayError::Denied) => "denied",
             RequestError::Gateway(_) => "gateway",
         };

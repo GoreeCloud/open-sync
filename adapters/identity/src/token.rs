@@ -12,8 +12,8 @@ const CLOCK_TOLERANCE_SECONDS: i64 = 5;
 /// Whose tokens a service accepts, and for whom. Nothing here is ever read
 /// from a token.
 pub(crate) struct Rules {
-    issuer: String,
-    audience: String,
+    pub(crate) issuer: String,
+    pub(crate) audience: String,
     person_clients: BTreeSet<String>,
 }
 /// What devices need to read and write.
@@ -26,6 +26,8 @@ pub(crate) struct Verified {
     pub subject: String,
     /// When the person last signed in, not when the token was issued.
     pub signed_in: i64,
+    pub expires: i64,
+    pub scopes: usize,
     client: String,
     token_id: String,
 }
@@ -154,6 +156,8 @@ impl Rules {
         Ok(Verified {
             subject: subject.into(),
             signed_in,
+            expires,
+            scopes: granted.split(' ').count(),
             client: client.into(),
             token_id: token_id.into(),
         })

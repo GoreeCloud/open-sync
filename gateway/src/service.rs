@@ -200,6 +200,8 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
             RequestError::Unauthenticated => "unauthenticated",
             RequestError::InsufficientScope => "insufficient_scope",
             RequestError::IdentityUnavailable => "identity_unavailable",
+            RequestError::ConsentRequired => "consent_required",
+            RequestError::ConsentUnavailable => "consent_unavailable",
             RequestError::Gateway(e) => match e {
                 GatewayError::Closed
                 | GatewayError::AlreadyOpen
@@ -241,7 +243,7 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
 pub mod tests {
     use super::*;
     use open_sync_core::Engine;
-    use open_sync_identity::{DeviceSecret, Outage, Policy, SystemClock};
+    use open_sync_identity::{Consent, ConsentProvider, DeviceSecret, Outage, Policy, SystemClock};
 
     pub struct Nobody;
     impl IdentityProvider for Nobody {
@@ -249,6 +251,14 @@ pub mod tests {
             Err(Outage)
         }
         fn introspect(&mut self, _: &str) -> Result<Vec<u8>, Outage> {
+            Err(Outage)
+        }
+        fn exchange(&mut self, _: &str, _: &str, _: &str) -> Result<Vec<u8>, Outage> {
+            Err(Outage)
+        }
+    }
+    impl ConsentProvider for Nobody {
+        fn ask(&mut self, _: &str, _: &str) -> Result<Vec<u8>, Outage> {
             Err(Outage)
         }
     }
@@ -261,7 +271,10 @@ pub mod tests {
             &["app"],
         )
         .unwrap();
-        let checks = IdentityAuthenticator::new(policy, Nobody, SystemClock::default());
+        let purposes = [("app".into(), "demo-app-sync".into())].into();
+        let (theirs, scope) = ("shield-api", "shield.consent.read");
+        let consent = Consent::new(&policy, theirs, scope, purposes, Box::new(Nobody)).unwrap();
+        let checks = IdentityAuthenticator::new(policy, consent, Nobody, SystemClock::default());
         Service::new(Engine::default(), checks, "home", 4).unwrap()
     }
     pub fn handover(epoch: u64, devices: &[(&str, &str)]) -> Handover {

@@ -3,23 +3,27 @@
 //! Every call needs two things: a live access token issued for this service,
 //! and the secret of a device enrolled for that token's person. Offline checks
 //! run first, then the device check, then Identity is asked whether the token
-//! is still live. A token that fails here is never sent anywhere.
+//! is still live. A token that fails here is never sent anywhere. Before any
+//! data moves, GoreeShield is asked whether that person agreed to it.
 //!
 //! `jsonwebtoken` parses tokens and verifies signatures. The claim rules are
 //! those of GoreeCloud Identity's service access-token profile.
 mod client_key;
+mod consent;
 mod enrollment;
 mod https;
 mod keys;
 mod operator;
 mod token;
 
+pub use consent::{Consent, ConsentProvider};
 pub use enrollment::{DeviceDigest, DeviceSecret, Enrollment, Enrollments};
-pub use https::{ConnectError, HttpsIdentity};
+pub use https::{ConnectError, HttpsConsent, HttpsIdentity};
 pub use operator::OperatorCheck;
 pub use token::Policy;
 
 use open_sync_core::auth::{Access, AuthError, Authenticator, Caller};
+use open_sync_core::Collection;
 use serde_json::Value;
 use std::fmt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -40,10 +44,12 @@ impl std::error::Error for ConfigError {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Outage;
 
-/// The two questions asked of Identity. Bodies are untrusted JSON.
+/// What is asked of Identity. Bodies are untrusted JSON.
 pub trait IdentityProvider {
     fn fetch_keys(&mut self) -> Result<Vec<u8>, Outage>;
     fn introspect(&mut self, token: &str) -> Result<Vec<u8>, Outage>;
+    /// Swaps a caller's token for one that only `audience` accepts.
+    fn exchange(&mut self, token: &str, audience: &str, scope: &str) -> Result<Vec<u8>, Outage>;
 }
 
 pub trait Clock {
@@ -142,15 +148,17 @@ impl<P: IdentityProvider, C: Clock> Checks<P, C> {
 pub struct IdentityAuthenticator<P: IdentityProvider, C: Clock = SystemClock> {
     policy: Policy,
     checks: Checks<P, C>,
+    consent: Consent,
     enrollments: Enrollments,
     last_refusal: Option<Refusal>,
 }
 impl<P: IdentityProvider, C: Clock> IdentityAuthenticator<P, C> {
     /// Nobody can call until enrollments are supplied.
-    pub fn new(policy: Policy, provider: P, clock: C) -> Self {
+    pub fn new(policy: Policy, consent: Consent, provider: P, clock: C) -> Self {
         Self {
             policy,
             checks: Checks::new(provider, clock),
+            consent,
             enrollments: Enrollments::default(),
             last_refusal: None,
         }
@@ -179,12 +187,64 @@ impl<P: IdentityProvider, C: Clock> IdentityAuthenticator<P, C> {
             device: given.device.clone(),
         })
     }
+
+    fn check_consent(
+        &mut self,
+        given: &Credentials,
+        access: Access,
+        c: &Collection,
+    ) -> Result<(), Refusal> {
+        let refuse = |error, reason| Refusal { error, reason };
+        let unknown = |reason| refuse(AuthError::ConsentUnavailable, reason);
+        let consent = &mut self.consent;
+        let purpose = consent
+            .purpose(&c.app)
+            .ok_or(refuse(AuthError::NoConsent, "no_purpose"))?
+            .to_owned();
+        let (raw, scope) = (&given.access_token, self.policy.scope(access));
+        let rules = &self.policy.rules;
+        let own = self.checks.offline(rules, raw, scope)?;
+
+        let swapped = self
+            .checks
+            .provider
+            .exchange(raw, &consent.audience, &consent.scope)
+            .map_err(|Outage| unknown("exchange"))?;
+        let swapped = consent::exchanged(&swapped).ok_or(unknown("exchange"))?;
+        // Check it as GoreeShield will, so that a wrong token is never sent.
+        let theirs = self
+            .checks
+            .offline(&consent.rules, &swapped, &consent.scope)
+            .map_err(|_| unknown("exchange_mismatch"))?;
+        if theirs.subject != own.subject || theirs.scopes != 1 || theirs.expires > own.expires {
+            return Err(unknown("exchange_mismatch"));
+        }
+        let answer = consent
+            .provider
+            .ask(&swapped, &purpose)
+            .map_err(|Outage| unknown("consent"))?;
+        if !consent::allowed(&answer).ok_or(unknown("consent"))? {
+            return Err(refuse(AuthError::NoConsent, "no_consent"));
+        }
+        // Ending the person's own token does not end the exchanged one.
+        self.checks.online(rules, raw, &own, scope)
+    }
 }
 impl<P: IdentityProvider, C: Clock> Authenticator for IdentityAuthenticator<P, C> {
     type Credentials = Credentials;
     fn authenticate(&mut self, given: &Credentials, access: Access) -> Result<Caller, AuthError> {
         let result = self.check(given, access);
         self.last_refusal = result.as_ref().err().copied();
+        result.map_err(|r| r.error)
+    }
+    fn consent(
+        &mut self,
+        given: &Credentials,
+        access: Access,
+        c: &Collection,
+    ) -> Result<(), AuthError> {
+        let result = self.check_consent(given, access, c);
+        self.last_refusal = result.err();
         result.map_err(|r| r.error)
     }
 }

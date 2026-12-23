@@ -1,8 +1,8 @@
 # Planned features
 
-**Internal document revision:** rev.2
+**Internal document revision:** rev.3
 
-**Last edited:** 2026-12-23T13:33:44+00:00
+**Last edited:** 2026-12-23T19:08:10+00:00
 
 Nothing here is finished. Parts of the later list exist as tested references; see [implemented features](IMPLEMENTED%20FEATURES.md).
 
@@ -11,7 +11,7 @@ Nothing here is finished. Parts of the later list exist as tested references; se
 | Feature | Needs first | Done when |
 | --- | --- | --- |
 | Sign-in program for operators | An app for operators in GoreeCloud Identity | An operator signs in with a browser and approves a device, and no token is shown, stored or typed |
-| Consent check | GoreeShield contract | A collection syncs only while its owner's consent is active, and withdrawing it stops the next request |
+| Delete what was synchronized | A decision on how long to wait after a withdrawal | A person can delete an app's data from the server, and the devices are told |
 | Encryption by the device | A reviewed, maintained library and a recovery policy | The server stores only what it cannot read, and a lost device does not mean lost data |
 | Limits for strangers | A choice for the HTTPS proxy | A flood from one address cannot stop the family's devices, shown by a test |
 | First client library | The items above | A real app passes the shared conformance tests offline and online |

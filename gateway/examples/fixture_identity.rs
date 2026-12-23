@@ -1,4 +1,5 @@
-//! A stand-in Identity server for tests: TLS on localhost, throwaway keys.
+//! A stand-in Identity server and GoreeShield for tests: TLS on localhost,
+//! throwaway keys.
 //! Orders arrive on standard input, one per line. Never a real issuer.
 #[path = "../../adapters/identity/tests/common/mod.rs"]
 mod common;
@@ -20,9 +21,10 @@ struct State {
     /// Before each answer about a token.
     delay: Duration,
     revoked: BTreeSet<String>,
-}
-fn payload(token: &str) -> Value {
-    serde_json::from_slice(&unb64(token.split('.').nth(1).unwrap())).unwrap()
+    /// GoreeShield alone is gone.
+    silent: bool,
+    /// People who did not agree, or who withdrew.
+    withdrawn: BTreeSet<String>,
 }
 fn serve(
     tcp: TcpStream,
@@ -50,9 +52,33 @@ fn serve(
     let (mut delay, mut down) = (Duration::ZERO, state.down);
     let body = if head.contains("openid-configuration") {
         json!({"issuer": issuer, "jwks_uri": format!("{issuer}/certs"),
-            "introspection_endpoint": format!("{issuer}/introspect")})
+            "introspection_endpoint": format!("{issuer}/introspect"),
+            "token_endpoint": format!("{issuer}/token")})
     } else if head.contains("/certs") {
         json!({"keys": [jwk(0, "current")]})
+    } else if head.starts_with("POST /service/v1/consent ") {
+        down |= state.silent;
+        let token = head.lines().find_map(|l| {
+            let (name, value) = l.split_once(": ")?;
+            name.eq_ignore_ascii_case("authorization")
+                .then(|| value.strip_prefix("Bearer "))?
+        })?;
+        let (claims, ask) = (payload(token), serde_json::from_str::<Value>(&form).ok()?);
+        assert_eq!(
+            (&claims["aud"], &claims["scope"]),
+            (&json!(SHIELD), &json!(CONSENT))
+        );
+        assert_eq!(ask, json!({ "purpose": PURPOSE }));
+        json!({"allowed": !state.withdrawn.contains(claims["sub"].as_str()?)})
+    } else if head.contains("/token ") {
+        let given = |name: &str| form.split('&').find_map(|p| p.strip_prefix(name));
+        let token = given("subject_token=")?;
+        assert_eq!(
+            (given("audience="), given("scope=")),
+            (Some(SHIELD), Some(CONSENT))
+        );
+        down |= state.revoked.contains(token);
+        exchange_answer(&sign(0, &header(), &exchanged(&payload(token))))
     } else {
         delay = state.delay;
         down |= state.mute;
@@ -161,6 +187,19 @@ fn main() {
             }
             ["mute", value] => {
                 state.lock().unwrap().mute = value == "yes";
+                "ok".into()
+            }
+            ["consent", subject, value] => {
+                let mut state = state.lock().unwrap();
+                if value == "yes" {
+                    state.withdrawn.remove(subject);
+                } else {
+                    state.withdrawn.insert(subject.into());
+                }
+                "ok".into()
+            }
+            ["shield-down", value] => {
+                state.lock().unwrap().silent = value == "yes";
                 "ok".into()
             }
             ["down", value] => {

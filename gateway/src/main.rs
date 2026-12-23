@@ -13,7 +13,9 @@ mod wire;
 
 use config::Config;
 use door::Door;
-use open_sync_identity::{ConnectError, HttpsIdentity, IdentityAuthenticator, Policy, SystemClock};
+use open_sync_identity::{
+    ConnectError, Consent, HttpsConsent, HttpsIdentity, IdentityAuthenticator, Policy, SystemClock,
+};
 use open_sync_postgres::{AdmissionError, PostgresBackend};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,7 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The launcher gives up after 30 seconds without an answer, and it may have to
-/// wait for one request: Identity, twice for a key change, and the database.
+/// wait for one request: six answers from Identity and GoreeShield, with three
+/// seconds each, and the database.
 const MAX_DATABASE_SECONDS: u64 = 10;
 /// More than the largest ledger state: grants, devices and escaping.
 const MAX_ORDER: u64 = 8 * 1024 * 1024;
@@ -97,12 +100,18 @@ fn prepare() -> Result<(Endpoint, Running), Stop> {
         &clients,
     )
     .map_err(|e| wrong(e.0))?;
+    let c = config.consent;
+    let consent = HttpsConsent::new(&c.address, &c.roots_file)
+        .and_then(|shield| {
+            Consent::new(&policy, &c.audience, &c.scope, c.purposes, Box::new(shield))
+        })
+        .map_err(|e| wrong(e.0))?;
     let identity = HttpsIdentity::connect(&i.issuer, &i.audience, &i.key_file, &i.roots_file)
         .map_err(|e| match e {
             ConnectError::Configuration(e) => wrong(e.0),
             ConnectError::Unavailable => Stop::Unavailable("Identity is unavailable"),
         })?;
-    let checks = IdentityAuthenticator::new(policy, identity, SystemClock::default());
+    let checks = IdentityAuthenticator::new(policy, consent, identity, SystemClock::default());
 
     let p = &config.postgres;
     if p.deadline_seconds > MAX_DATABASE_SECONDS {

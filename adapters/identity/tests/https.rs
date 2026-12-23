@@ -20,6 +20,7 @@ struct Request {
     line: String,
     authorization: String,
     form: BTreeMap<String, String>,
+    body: String,
 }
 struct Reply {
     status: &'static str,
@@ -147,15 +148,16 @@ fn serve(
     };
     let mut body = vec![0; field("content-length").parse().unwrap_or(0)];
     tls.read_exact(&mut body)?;
+    let body = String::from_utf8(body).unwrap();
     let request = Request {
         line: head.lines().next().unwrap().into(),
         authorization: field("authorization"),
-        form: String::from_utf8(body)
-            .unwrap()
+        form: body
             .split('&')
             .filter_map(|pair| pair.split_once('='))
             .map(|(k, v)| (k.into(), v.replace("%3A", ":")))
             .collect(),
+        body,
     };
     let r = handler.lock().unwrap()(&request, issuer);
     log.lock().unwrap().push(request);
@@ -176,6 +178,7 @@ fn discovery(issuer: &str) -> Value {
         "issuer": issuer,
         "jwks_uri": format!("{issuer}/protocol/certs"),
         "introspection_endpoint": format!("{issuer}/protocol/introspect"),
+        "token_endpoint": format!("{issuer}/protocol/token"),
     })
 }
 fn now() -> i64 {
@@ -211,8 +214,11 @@ fn unavailable(result: Result<HttpsIdentity, ConnectError>) -> bool {
 #[test]
 fn a_real_token_is_checked_over_verified_https() {
     let server = Server::start("localhost");
+    let policy = policy(&server.issuer);
+    let consent = consent(&policy, Agreed);
     let mut auth = IdentityAuthenticator::new(
-        policy(&server.issuer),
+        policy,
+        consent,
         server.connect().unwrap(),
         SystemClock::default(),
     );
@@ -360,7 +366,7 @@ fn unexpected_responses_are_outages_and_redirects_are_not_followed() {
 }
 
 #[test]
-fn a_silent_server_is_given_up_after_five_seconds() {
+fn a_silent_server_is_given_up_after_three_seconds() {
     let server = Server::start("localhost");
     let mut identity = server.connect().unwrap();
     server.answer(|_, _| Reply {
@@ -371,7 +377,7 @@ fn a_silent_server_is_given_up_after_five_seconds() {
     assert_eq!(identity.introspect("t"), Err(Outage));
     let waited = start.elapsed();
     assert!(
-        waited >= Duration::from_secs(4) && waited < Duration::from_secs(7),
+        waited >= Duration::from_secs(2) && waited < Duration::from_secs(6),
         "{waited:?}"
     );
 }
@@ -388,7 +394,7 @@ fn discovery_cannot_move_the_service_to_another_place() {
         format!("{}/x?next=1", server.issuer),
         server.issuer.replace("https:", "http:") + "/x",
     ];
-    for name in ["jwks_uri", "introspection_endpoint"] {
+    for name in ["jwks_uri", "introspection_endpoint", "token_endpoint"] {
         for url in &elsewhere {
             let url = url.clone();
             server.answer(move |_, issuer| reply(&with(discovery(issuer), name, json!(url))));
@@ -454,4 +460,96 @@ fn unsafe_files_are_refused_before_any_network_use() {
     assert!(server
         .connect_with(&path.with_extension("ro"), &roots)
         .is_ok());
+}
+
+#[test]
+fn consent_is_asked_with_an_exchanged_token_and_nothing_else() {
+    let server = Server::start("localhost");
+    let mut identity = server.connect().unwrap();
+    server.answer(|_, _| reply(&exchange_answer("theirs")));
+    assert!(identity.exchange("mine", SHIELD, CONSENT).is_ok());
+    {
+        let seen = server.seen.lock().unwrap();
+        let request = seen.last().unwrap();
+        assert_eq!(
+            request.line,
+            "POST /realms/personal/protocol/token HTTP/1.1"
+        );
+        assert!(request.authorization.is_empty());
+        let form = &request.form;
+        assert_eq!(form.len(), 9);
+        for (name, value) in [
+            ("client_id", AUDIENCE),
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", "mine"),
+            (
+                "subject_token_type",
+                "urn:ietf:params:oauth:token-type:access_token",
+            ),
+            (
+                "requested_token_type",
+                "urn:ietf:params:oauth:token-type:access_token",
+            ),
+            ("audience", SHIELD),
+            ("scope", CONSENT),
+        ] {
+            assert_eq!(form[name], value);
+        }
+        assert_eq!(form["client_assertion"].split('.').count(), 3);
+    }
+
+    let address = server.issuer.strip_suffix("/realms/personal").unwrap();
+    let roots = server.dir.join("roots.pem");
+    let mut shield = HttpsConsent::new(address, &roots).unwrap();
+    server.answer(|_, _| reply(&json!({"allowed": true})));
+    let answer = shield.ask("theirs", PURPOSE).unwrap();
+    assert_eq!(answer, br#"{"allowed":true}"#);
+    {
+        let seen = server.seen.lock().unwrap();
+        let request = seen.last().unwrap();
+        assert_eq!(request.line, "POST /service/v1/consent HTTP/1.1");
+        assert_eq!(request.authorization, "Bearer theirs");
+        assert_eq!(request.body, format!(r#"{{"purpose":"{PURPOSE}"}}"#));
+    }
+
+    // Any other status is no answer, even with the right words in it.
+    for status in [
+        "401 Unauthorized",
+        "403 Forbidden",
+        "503 Unavailable",
+        "201 Created",
+    ] {
+        server.answer(move |_, _| Reply {
+            status,
+            ..reply(&json!({"allowed": true}))
+        });
+        assert_eq!(shield.ask("theirs", PURPOSE), Err(Outage), "{status}");
+        assert_eq!(identity.exchange("mine", SHIELD, CONSENT), Err(Outage));
+    }
+    server.answer(|_, issuer| Reply {
+        status: "307 Temporary Redirect",
+        headers: format!("Content-Type: application/json\r\nLocation: {issuer}/elsewhere\r\n"),
+        ..reply(&json!({"allowed": true}))
+    });
+    assert_eq!(shield.ask("theirs", PURPOSE), Err(Outage));
+    assert!(!server.lines().iter().any(|l| l.contains("elsewhere")));
+
+    for wrong in [
+        address.replace("https:", "http:"),
+        format!("{address}/"),
+        format!("{address}?x=1"),
+        String::new(),
+    ] {
+        assert!(HttpsConsent::new(&wrong, &roots).is_err(), "{wrong}");
+    }
+    assert!(HttpsConsent::new(address, &server.dir.join("key")).is_err());
+    // Trusting another server's certificates means trusting nobody here.
+    let stranger = Server::start("localhost");
+    let mut other = HttpsConsent::new(address, &stranger.dir.join("roots.pem")).unwrap();
+    let before = server.lines().len();
+    assert_eq!(other.ask("theirs", PURPOSE), Err(Outage));
+    assert_eq!(server.lines().len(), before);
 }
