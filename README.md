@@ -18,11 +18,10 @@ This repository contains experimental synthetic reference implementations,
 not a production service. The Rust in-memory core and recovery gateway are
 exercised with a Python SQLite offline queue and replica through private
 local test pipes. A separate disposable PostgreSQL contract is also exercised
-through a fixture-only Rust process bridge. This is not a native database
-driver, authenticated network transport or application SDK. Experimental
+through a fixture-only Rust process bridge. There is no application SDK. Experimental
 [PostgreSQL](adapters/postgres/README.md) and
 [Identity sign-in](adapters/identity/README.md) adapters are joined in one
-local [gateway program](gateway/README.md).
+[gateway program](gateway/README.md) that speaks HTTP on a private local socket.
 
 The integrated reference includes instance/scope-bound state,
 epoch-bound bootstrap and dispatch, exact receipt/retry and conflict handling,
@@ -41,9 +40,12 @@ infrastructure; source access grants no access to GoreeCloud services.
 
 - [Engineering guidance and verification commands](AGENTS.md)
 - [Protocol model](docs/PROTOCOL.md)
+- [Implemented features](docs/IMPLEMENTED%20FEATURES.md)
+- [Planned features](docs/PLANNED%20FEATURES.md)
 - [Roadmap](docs/ROADMAP.md)
-- [Features](docs/FEATURES.md)
-- [Objectives](docs/OBJECTIVES.md)
+- [Integrations](docs/INTEGRATIONS.md)
+- [Competitive objectives](docs/COMPETITIVE-OBJECTIVES.md)
+- [Change log](docs/CHANGELOGS.md)
 - [Instance isolation](docs/INSTANCE-ISOLATION.md)
 - [Recovery gateway](docs/RECOVERY-GATEWAY.md)
 - [SQLite reference](storage/sqlite/README.md)

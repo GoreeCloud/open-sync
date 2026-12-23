@@ -1,8 +1,10 @@
-# Features
+# Implemented features
 
-## Implemented
+**Last edited:** 2026-12-23
 
-Experimental in-memory reference semantics: account/collection isolation, atomic staged batches, revision conflicts, exact retry receipts, tombstones and bounded change pages. A separate PostgreSQL SQL fixture verifies transactional state/events/receipts, rollback, device grant checks and crash/restart recovery with synthetic data. No authenticated service, production database adapter, encryption or integration is implemented.
+Everything here is an experimental reference, tested on Linux with synthetic people and disposable services. Nothing is released or deployed, and no real data should be used. Evidence is in the pull requests listed in the [change log](CHANGELOGS.md).
+
+## Server side
 
 **Authenticated gateway sessions (experimental):** [`adapters/identity`](../adapters/identity/README.md) checks a GoreeCloud Identity access token and the calling device's own secret on every read and write, and asks Identity each time whether the token is still active. Sign-in never replaces the grant, epoch and bootstrap rules. An Identity outage refuses everyone rather than admitting anyone. Open Sync signs in to Identity with its own key; there is no shared secret. Tested with synthetic tokens, a local TLS server and a disposable Identity engine; a live Identity server, consent and a network listener are not qualified.
 
@@ -12,17 +14,19 @@ Experimental in-memory reference semantics: account/collection isolation, atomic
 
 **Gateway program (experimental):** [`open-sync-gateway`](../gateway/README.md) joins storage, sign-in and approved devices, and serves devices over HTTP on a private local socket. Its launcher recovers first, hands over a new epoch, passes on new approvals to the database and the program, and stops the program when it is superseded. Tested end to end with the real client queue, a disposable database, a stand-in Identity server and a disposable HTTPS proxy, and with the disposable GoreeCloud Identity engine. Not deployed, and not ready for the public internet.
 
-## Planned
+**Native PostgreSQL adapter (experimental):** [`adapters/postgres`](../adapters/postgres/README.md) implements the gateway storage contract through a native driver over a private local Unix-domain socket. It refuses over-privileged logins and non-durable servers, bounds every operation with one deadline, validates every response and never retries a write. The live contract and the persistent client scenarios run against a disposable database in the required postgres-contract check. Remote databases, TLS, production credentials, pooling, load and distributed fencing are not qualified.
 
-- Mandatory common cloud application-state interface; local-only mode remains available.
-- Account/app/profile/collection/device scoped authorization and versioned manifests.
-- End-to-end encrypted private payloads with client-held keys and explicit recovery policy; metadata leakage documented. No custom cryptography.
-- Durable offline mutation queue, idempotent writes, incremental cursors, snapshots, bounded retries, tombstones, schema migration, quota and integrity checks.
-- Collection-specific merge policies: per-field settings, stable ordered layouts, set semantics, CRDTs where justified, explicit conflicts for ambiguous changes.
-- Selective sync, enrollment and revocation, device groups, restore preview, user export, deletion and audit receipts.
-- Browser extension inventory and preferences (no silent installation); Launcher portable profiles with device-specific mapping; Keyboard explicit clipboard opt-in, expiry and exclusions.
-- Web console, first-party native SDKs, documented REST API, CLI, constrained MCP via approved Mesh interfaces.
-- Self-hosted container deployment, health checks, metrics without sensitive contents, security tests and synthetic fixtures.
+**Database recovery fence:** PostgreSQL admits only the exact current recovery epoch, starts closed, and refuses a superseded gateway's reads and writes even while it keeps running. A separate recovery role advances the epoch, and advancing waits for writes already admitted. A logical restore into another database starts closed. See the [rules and limits](RECOVERY-GATEWAY.md#database-recovery-fence).
+
+**Recovery supervisor:** one ordered recovery that compares the ledger, witness and database, reserves a new epoch, locks out older gateways and admits a new one. A database belongs to one instance permanently. Any interruption is handled by running it again, except a torn ledger and witness, which is reported and left alone. It detects a ledger and witness that were rolled back together. See the [states and limits](RECOVERY-GATEWAY.md#recovery-supervisor).
+
+## Protocol reference
+
+Experimental in-memory reference semantics: account/collection isolation, atomic staged batches, revision conflicts, exact retry receipts, tombstones and bounded change pages. A separate PostgreSQL SQL fixture verifies transactional state/events/receipts, rollback, device grant checks and crash/restart recovery with synthetic data. No authenticated service, production database adapter, encryption or integration is implemented.
+
+## Tested building blocks
+
+These notes describe each part as it was when it was added. "Candidate" means a tested reference, not a release. Where a note says that something is missing, the sections above are newer.
 
 The PostgreSQL fixture also verifies restricted gateway privileges, concurrent same-record conflict handling, exact concurrent retries, rollback handoff and revocation races. This remains synthetic qualification, not production identity enforcement or load testing.
 
@@ -75,9 +79,3 @@ Candidate bounded multiplexed local broker: up to eight active frames, increment
 Candidate dedicated service identity fixture: distinct non-root storage UID, private data volume absent from read-only socket-only clients, actual runtime mount/identity inspection, signal-driven graceful shutdown, retained-volume restart and owner-only exact replay/dispatch audit. Reuses pinned Python fixture image; no production deployment.
 
 Candidate cooperative service lease and explicit stale-endpoint recovery: stable private flock, inode/owner checks, refusal of live or unsafe sockets, trusted supervisor recovery after actual abrupt container exit, exact retained-queue replay. Ordinary startup never auto-removes stale sockets. Not a distributed fence or automated production restart.
-
-**Native PostgreSQL adapter (experimental):** [`adapters/postgres`](../adapters/postgres/README.md) implements the gateway storage contract through a native driver over a private local Unix-domain socket. It refuses over-privileged logins and non-durable servers, bounds every operation with one deadline, validates every response and never retries a write. The live contract and the persistent client scenarios run against a disposable database in the required postgres-contract check. Remote databases, TLS, production credentials, pooling, load and distributed fencing are not qualified.
-
-**Database recovery fence:** PostgreSQL admits only the exact current recovery epoch, starts closed, and refuses a superseded gateway's reads and writes even while it keeps running. A separate recovery role advances the epoch, and advancing waits for writes already admitted. A logical restore into another database starts closed. See the [rules and limits](RECOVERY-GATEWAY.md#database-recovery-fence).
-
-**Recovery supervisor:** one ordered recovery that compares the ledger, witness and database, reserves a new epoch, locks out older gateways and admits a new one. A database belongs to one instance permanently. Any interruption is handled by running it again, except a torn ledger and witness, which is reported and left alone. It detects a ledger and witness that were rolled back together. See the [states and limits](RECOVERY-GATEWAY.md#recovery-supervisor).

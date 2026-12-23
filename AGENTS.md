@@ -29,7 +29,10 @@ private governance, infrastructure or credentials.
 - `storage/sqlite/`: private offline queue, replica, recovery authority/witness,
   continuity observation, broker and local ownership reference.
 - `tests/integration/`: synthetic cross-language client/gateway conformance.
-- `docs/`: public protocol, features, instance isolation and roadmap.
+- `docs/`: public protocol, instance isolation and recovery, and the six files that
+  every GoreeCloud repository keeps: `CHANGELOGS.md`, `IMPLEMENTED FEATURES.md`,
+  `PLANNED FEATURES.md`, `ROADMAP.md`, `COMPETITIVE-OBJECTIVES.md` and
+  `INTEGRATIONS.md`. Update the affected ones in the same pull request.
 
 All current implementations are experimental fixtures. Do not confuse a
 candidate branch, passing tests or a synthetic control with deployment,
