@@ -1,8 +1,8 @@
 # Synthetic recovery gateway and storage contract
 
-**Internal document revision:** rev.2
+**Internal document revision:** rev.3
 
-**Last edited:** 2026-12-23T13:33:44+00:00
+**Last edited:** 2026-12-23T22:05:16+00:00
 
 The Rust gateway owns a StorageBackend and begins closed. Its dependency-free interface accepts scoped push/pull calls with the existing core's atomicity and receipt contract. Engine implements this interface in memory; the test-only process bridge and the experimental [native adapter](../adapters/postgres/README.md) implement it over PostgreSQL.
 
@@ -81,7 +81,20 @@ A refused state changes nothing and is never repaired automatically. `authority-
 
 ## Operators
 
-An operator is a person whom the owner named. Approving a device, removing one and `release` each need that person's access token on standard input. [`open-sync-operator`](../gateway/README.md#operator-check) checks it with GoreeCloud Identity before anything changes:
+An operator is a person whom the owner named. Approving a device, removing one and `release` each need that person to sign in with a browser:
+
+1. Run the command. It checks what you typed, then prints a link that works once, for five minutes.
+2. Open the link in a browser on the same computer. The page says exactly what will change.
+3. Press **Sign in with Identity** and sign in there. Someone who is already signed in has to do it again.
+4. The page says that you can go back. The terminal shows the result.
+
+**On a server without a screen,** open the link on your own computer, after running this there. `PORT` is the number in the link:
+
+```sh
+ssh -N -L PORT:127.0.0.1:PORT SERVER
+```
+
+No token is shown, typed or stored, and none is passed to another program. [`open-sync-operator`](../gateway/README.md#operator-check) receives it from Identity, checks it, ends that session again and reports only who it was. These rules apply:
 
 - **Permission:** `opensync.devices.manage`, through an app for operators. An ordinary sync sign-in is refused, also the operator's own.
 - **Recent:** the person signed in within the last five minutes.
@@ -96,7 +109,7 @@ An operator is a person whom the owner named. Approving a device, removing one a
 
 **When Identity is down,** nobody can be checked, so none of these changes is possible. There is no way around it. Devices cannot sync then either, so nothing is lost by waiting. If a device must be stopped at once, use `lock-out`, then remove the device and `release` when Identity is back.
 
-**Limits.** Someone who can write the ledger's files on the server does not need these commands. The sign-in decides who may use them and says who did; it does not protect the files. There is no sign-in program for operators yet: something else has to get the token.
+**Limits.** Someone who can write the ledger's files on the server does not need these commands. The sign-in decides who may use them and says who did; it does not protect the files. Someone who controls your account on that computer can watch or replace what you see there.
 
 ## Approved devices
 
@@ -118,6 +131,6 @@ python3 -B storage/sqlite/recovery_supervisor.py release OPTIONS OPERATOR
 python3 -B storage/sqlite/recovery_supervisor.py devices OPTIONS
 ```
 
-`OPTIONS` are the same as for `status`. `OPERATOR` is `--operator-program PATH --operator-config FILE`. In a terminal the command asks for the token without showing it. Exit code 3 means that nobody was signed in and nothing changed. `devices` prints the list and one record for every change ever made, with its operator. `remove-device` leaves the database closed until a full recovery runs. If a removal is interrupted after it was recorded, run recovery without repeating it.
+`OPTIONS` are the same as for `status`. `OPERATOR` is `--operator-program PATH --operator-config FILE`. `--operator-token-stdin` is for tests: it reads an access token from standard input instead of opening a page. Exit code 3 means that nobody was signed in and nothing changed. `devices` prints the list and one record for every change ever made, with its operator. `remove-device` leaves the database closed until a full recovery runs. If a removal is interrupted after it was recorded, run recovery without repeating it.
 
 **Limits.** The operator must check the digest with the device's owner. The change record is for people; it is not tamper evidence. There is no enrollment screen.

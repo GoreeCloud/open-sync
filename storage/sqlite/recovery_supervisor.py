@@ -143,20 +143,34 @@ class NotSignedIn(Exception):
 class OperatorCheck:
     """Asks the reviewed open-sync-operator program who is signed in."""
     ERRORS={3:("identity-unavailable","Identity is unavailable, so nobody can be checked"),
-            4:("not-signed-in","this needs a recent sign-in of an operator")}
+            4:("not-signed-in","this needs a recent sign-in of an operator"),
+            5:("sign-in-busy","another sign-in, or another program, uses the sign-in port")}
 
-    def __init__(self,program,config,*,timeout=30):
+    def __init__(self,program,config,*,timeout=30,patience=340):
         self._argv=[trusted_program(program),"--config",str(config)]
         self._timeout=timeout
+        # A little longer than the program itself waits for a person.
+        self._patience=patience
 
     def sign_in(self,token):
         """The Identity subject behind this access token, or NotSignedIn."""
-        failed=("operator-check-failed","the operator check did not work")
         if type(token) is not bytes or not 0<len(token)<=MAX_TOKEN:
             raise NotSignedIn(*self.ERRORS[4])
+        # Its reasons are for the program's own log, not for whoever sent this.
+        return self._ask([],token,self._timeout,subprocess.DEVNULL)
+
+    def sign_in_with_browser(self,change):
+        """Lets a person sign in for this one change. The link goes to standard
+        error, and the token never comes here."""
+        return self._ask(["--sign-in"],json.dumps(change).encode("ascii"),self._patience,None)
+
+    def _ask(self,how,given,timeout,errors):
+        failed=("operator-check-failed","the operator check did not work")
         try:
-            done=subprocess.run(self._argv,input=token,stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL,env={},timeout=self._timeout)
+            done=subprocess.run([*self._argv,*how],input=given,stdout=subprocess.PIPE,
+                                stderr=errors,env={},timeout=timeout)
+        except KeyboardInterrupt:
+            raise NotSignedIn("not-signed-in","stopped; nothing was changed") from None
         except (OSError,subprocess.TimeoutExpired):
             raise NotSignedIn(*failed) from None
         if done.returncode:
@@ -381,16 +395,27 @@ SIGNED_IN=("approve-device","remove-device","release")
 
 def read_token(stream):
     """From standard input only: arguments and files would leave it behind."""
-    if stream.isatty():
-        import getpass
-        return getpass.getpass("Operator access token: ").encode("ascii","replace")
     token=stream.buffer.read(MAX_TOKEN+2)
     return token[:-1] if token.endswith(b"\n") else token
 
+def described(a):
+    """What the operator is asked to sign in for. Checked first, so that nobody
+    signs in for a command that could never work."""
+    change={"action":a.command}
+    for name in ("account","device"):
+        if getattr(a,name) is not None:
+            if not ident(getattr(a,name)):raise ValueError("invalid "+name)
+            change[name]=getattr(a,name)
+    if a.collection is not None:
+        change["collections"]=[c.split("/") for c in a.collection]
+        if any(len(c)!=3 or not all(map(ident,c)) for c in change["collections"]):
+            raise ValueError("invalid collection")
+    return change
+
 def main(argv=None):
     p=argparse.ArgumentParser(description="Inspect or lock out Open Sync gateways, and "
-        "approve or remove devices. "+", ".join(SIGNED_IN)+" read an operator's access token "
-        "from standard input. Admitting a gateway is the launcher's job.")
+        "approve or remove devices. "+", ".join(SIGNED_IN)+" print a link where an operator "
+        "signs in with the browser. Admitting a gateway is the launcher's job.")
     p.add_argument("command",choices=("status","lock-out","devices",*SIGNED_IN))
     for name in ("ledger","witness","instance","fence-program","socket","database","login"):
         p.add_argument("--"+name,required=True)
@@ -398,6 +423,8 @@ def main(argv=None):
     for name in ("operator-program","operator-config","subject","account","device","digest"):
         p.add_argument("--"+name)
     p.add_argument("--collection",action="append",metavar="APP/PROFILE/NAME")
+    p.add_argument("--operator-token-stdin",action="store_true",
+        help="for tests: read an operator's access token from standard input instead")
     a=p.parse_args(argv)
     needed={"approve-device":("subject","account","device","digest","collection"),
             "remove-device":("account","device")}.get(a.command,())
@@ -407,7 +434,10 @@ def main(argv=None):
            if getattr(a,n) is not None}
     if given!=set(needed):
         p.error(a.command+" takes "+(", ".join("--"+n.replace("_","-") for n in needed) or "no other options"))
+    if a.operator_token_stdin and a.command not in SIGNED_IN:
+        p.error(a.command+" needs no operator")
     try:
+        change=described(a)
         fence=FenceCommand(a.fence_program,a.socket,a.database,a.login,a.port)
         supervisor=RecoverySupervisor(a.ledger,a.witness,a.instance,fence)
         check=OperatorCheck(a.operator_program,a.operator_config) if a.command in SIGNED_IN else None
@@ -417,7 +447,8 @@ def main(argv=None):
     def say(**found):
         print(json.dumps(found,separators=(",",":")))
     try:
-        operator=check and check.sign_in(read_token(sys.stdin))
+        operator=check and (check.sign_in(read_token(sys.stdin)) if a.operator_token_stdin
+                            else check.sign_in_with_browser(change))
         if a.command=="devices":
             with closing(supervisor._open_authority()) as authority:
                 say(**listing(authority))

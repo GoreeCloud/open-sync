@@ -55,32 +55,11 @@ impl HttpsIdentity {
         check_issuer(issuer)?;
         let key = ClientKey::load(key_file)?;
         let agent = agent(roots_file)?;
-        let url = format!("{issuer}/.well-known/openid-configuration");
-        let found = agent
-            .get(&url)
-            .call()
-            .map_err(|_| Outage)
-            .and_then(body)
-            .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| Outage))
-            .map_err(|Outage| ConnectError::Unavailable)?;
-        if found.get("issuer").and_then(Value::as_str) != Some(issuer) {
-            return Err(ConfigError("discovery names a different issuer").into());
-        }
-        let endpoint = |name| {
-            found
-                .get(name)
-                .and_then(Value::as_str)
-                .filter(|url| {
-                    url.strip_prefix(issuer).is_some_and(|r| r.starts_with('/'))
-                        && check_issuer(url).is_ok()
-                })
-                .map(str::to_owned)
-                .ok_or(ConfigError("endpoint outside the trusted issuer"))
-        };
+        let found = discover(&agent, issuer)?;
         Ok(Self {
-            keys_url: endpoint("jwks_uri")?,
-            introspection_url: endpoint("introspection_endpoint")?,
-            token_url: endpoint("token_endpoint")?,
+            keys_url: endpoint(&found, issuer, "jwks_uri")?,
+            introspection_url: endpoint(&found, issuer, "introspection_endpoint")?,
+            token_url: endpoint(&found, issuer, "token_endpoint")?,
             issuer: issuer.into(),
             client_id: client_id.into(),
             key,
@@ -164,7 +143,35 @@ impl ConsentProvider for HttpsConsent {
     }
 }
 
-fn agent(roots_file: &Path) -> Result<Agent, ConfigError> {
+/// The issuer's own description of itself. Untrusted until it names that issuer.
+pub(crate) fn discover(agent: &Agent, issuer: &str) -> Result<Value, ConnectError> {
+    check_issuer(issuer)?;
+    let url = format!("{issuer}/.well-known/openid-configuration");
+    let found = agent
+        .get(&url)
+        .call()
+        .map_err(|_| Outage)
+        .and_then(body)
+        .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| Outage))
+        .map_err(|Outage| ConnectError::Unavailable)?;
+    if found.get("issuer").and_then(Value::as_str) != Some(issuer) {
+        return Err(ConfigError("discovery names a different issuer").into());
+    }
+    Ok(found)
+}
+pub(crate) fn endpoint(found: &Value, issuer: &str, name: &str) -> Result<String, ConfigError> {
+    found
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|url| {
+            url.strip_prefix(issuer).is_some_and(|r| r.starts_with('/'))
+                && check_issuer(url).is_ok()
+        })
+        .map(str::to_owned)
+        .ok_or(ConfigError("endpoint outside the trusted issuer"))
+}
+
+pub(crate) fn agent(roots_file: &Path) -> Result<Agent, ConfigError> {
     let pem = fs::read(roots_file).map_err(|_| ConfigError("cannot read certificate roots"))?;
     let roots = parse_pem(&pem)
         .map(|item| match item {
@@ -192,7 +199,7 @@ fn agent(roots_file: &Path) -> Result<Agent, ConfigError> {
         .new_agent())
 }
 
-fn body(mut response: Response<Body>) -> Result<Vec<u8>, Outage> {
+pub(crate) fn body(mut response: Response<Body>) -> Result<Vec<u8>, Outage> {
     let json = matches!(
         response.body().mime_type(),
         Some("application/json" | "application/jwk-set+json")

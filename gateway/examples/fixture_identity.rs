@@ -7,7 +7,7 @@ use common::*;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,49 @@ struct State {
     silent: bool,
     /// People who did not agree, or who withdrew.
     withdrawn: BTreeSet<String>,
+    /// Who sits in front of the browser, and how long ago they signed in.
+    browser: Option<(String, i64)>,
+    /// One-time codes: the proof each one needs, and its token.
+    codes: BTreeMap<String, (String, String)>,
+    ended: Vec<String>,
+}
+fn now() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    i64::try_from(now.as_secs()).unwrap()
+}
+fn operator_token(issuer: &str, subject: &str, age: i64, id: &str) -> String {
+    let claims = with(operator_claims(issuer, now()), "sub", json!(subject));
+    let claims = with(claims, "auth_time", json!(now() - age));
+    sign(0, &header(), &with(claims, "jti", json!(id)))
+}
+/// Identity's sign-in page, for someone who has already typed everything.
+fn authorize(state: &mut State, issuer: &str, head: &str) -> Option<String> {
+    let query = head.lines().next()?.split(' ').nth(1)?.split_once('?')?.1;
+    let asked: BTreeMap<_, _> = query.split('&').filter_map(|p| p.split_once('=')).collect();
+    for (name, value) in [
+        ("client_id", ADMIN_CLIENT),
+        ("response_type", "code"),
+        ("code_challenge_method", "S256"),
+        ("prompt", "login"),
+        ("scope", "openid%20opensync.devices.manage"),
+    ] {
+        assert_eq!(asked[name], value);
+    }
+    let back = asked["redirect_uri"]
+        .replace("%3A", ":")
+        .replace("%2F", "/");
+    let from = issuer.replace(':', "%3A").replace('/', "%2F");
+    let what = match &state.browser {
+        None => "error=access_denied".into(),
+        Some((subject, age)) => {
+            let code = format!("code-{}", state.codes.len());
+            let token = operator_token(issuer, subject, *age, &format!("browser-{code}"));
+            let needs = asked["code_challenge"].to_string();
+            state.codes.insert(code.clone(), (needs, token));
+            format!("code={code}")
+        }
+    };
+    Some(format!("{back}?state={}&iss={from}&{what}", asked["state"]))
 }
 fn serve(
     tcp: TcpStream,
@@ -48,12 +91,15 @@ fn serve(
     let mut form = vec![0; length];
     tls.read_exact(&mut form).ok()?;
     let form = String::from_utf8(form).ok()?;
-    let state = state.lock().unwrap();
+    let mut state = state.lock().unwrap();
+    let mut location = String::new();
     let (mut delay, mut down) = (Duration::ZERO, state.down);
     let body = if head.contains("openid-configuration") {
         json!({"issuer": issuer, "jwks_uri": format!("{issuer}/certs"),
             "introspection_endpoint": format!("{issuer}/introspect"),
-            "token_endpoint": format!("{issuer}/token")})
+            "token_endpoint": format!("{issuer}/token"),
+            "authorization_endpoint": format!("{issuer}/auth"),
+            "revocation_endpoint": format!("{issuer}/revoke")})
     } else if head.contains("/certs") {
         json!({"keys": [jwk(0, "current")]})
     } else if head.starts_with("POST /service/v1/consent ") {
@@ -70,6 +116,24 @@ fn serve(
         );
         assert_eq!(ask, json!({ "purpose": PURPOSE }));
         json!({"allowed": !state.withdrawn.contains(claims["sub"].as_str()?)})
+    } else if head.contains("/auth?") {
+        location = authorize(&mut state, issuer, &head)?;
+        json!({})
+    } else if head.contains("/revoke ") {
+        let token = form.split('&').find_map(|p| p.strip_prefix("token="))?;
+        state.ended.push(token.into());
+        json!({})
+    } else if head.contains("/token ") && form.contains("grant_type=authorization_code") {
+        let given = |name: &str| form.split('&').find_map(|p| p.strip_prefix(name));
+        let proof = aws_lc_rs::digest::digest(
+            &aws_lc_rs::digest::SHA256,
+            given("code_verifier=")?.as_bytes(),
+        );
+        // A code works once, and only with the proof of who asked for it.
+        let (needs, token) = state.codes.remove(given("code=")?)?;
+        assert_eq!(b64(proof), needs);
+        down |= state.mute;
+        json!({"access_token": token, "token_type": "Bearer", "refresh_token": "refresh-1"})
     } else if head.contains("/token ") {
         let given = |name: &str| form.split('&').find_map(|p| p.strip_prefix(name));
         let token = given("subject_token=")?;
@@ -91,13 +155,15 @@ fn serve(
     };
     let status = if down {
         "503 Service Unavailable"
+    } else if !location.is_empty() {
+        "302 Found"
     } else {
         "200 OK"
     };
     drop(state);
     std::thread::sleep(delay);
     let body = body.to_string();
-    write!(tls, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).ok()?;
+    write!(tls, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nLocation: {location}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).ok()?;
     tls.conn.send_close_notify();
     tls.flush().ok()
 }
@@ -165,17 +231,18 @@ fn main() {
             }
             // An operator's token, signed in that many seconds ago.
             ["operator", subject, age] => {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-                let now = i64::try_from(now.as_secs()).unwrap();
-                let age: i64 = age.parse().unwrap();
-                let claims = with(operator_claims(&issuer, now), "sub", json!(subject));
-                let claims = with(claims, "auth_time", json!(now - age));
-                sign(
-                    0,
-                    &header(),
-                    &with(claims, "jti", json!(format!("operator-{n}"))),
-                )
+                let age = age.parse().unwrap();
+                operator_token(&issuer, subject, age, &format!("operator-{n}"))
             }
+            ["browser", "nobody"] => {
+                state.lock().unwrap().browser = None;
+                "ok".into()
+            }
+            ["browser", subject, age] => {
+                state.lock().unwrap().browser = Some((subject.into(), age.parse().unwrap()));
+                "ok".into()
+            }
+            ["ended"] => format!("[{}]", state.lock().unwrap().ended.join(" ")),
             ["revoke", token] => {
                 state.lock().unwrap().revoked.insert(token.into());
                 "ok".into()

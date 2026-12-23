@@ -4,10 +4,12 @@ launcher and commands."""
 import base64
 import contextlib
 import hashlib
+import html
 import http.client
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import socket
@@ -18,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 STORAGE=ROOT/"storage"/"sqlite"
@@ -160,6 +163,7 @@ class Program(unittest.TestCase):
         self.operators=self.root/"operators.json"
         self.operators.write_text(json.dumps({"issuer":self.identity.issuer,"audience":"opensync-api",
             "scope":"opensync.devices.manage","clients":["sync-admin"],"operators":["operator-1"],
+            "sign_in":{"client":"sync-admin","port":self.sign_in_port()},
             "key_file":str(self.root/"identity"/"client.key"),"roots_file":str(self.root/"identity"/"roots.pem")}))
         self.operators.chmod(0o600)
         # Accounts are unique per test because the database outlives it.
@@ -172,6 +176,12 @@ class Program(unittest.TestCase):
         self.proxy=None
         self.epoch=None
 
+    def sign_in_port(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1",0))
+            self.port=s.getsockname()[1]
+        return self.port
+
     def configure(self,**changes):
         self.config.write_text(json.dumps({**self.settings,**changes}))
         self.config.chmod(0o600)
@@ -183,12 +193,53 @@ class Program(unittest.TestCase):
     def supervise(self,command,*more,token=None):
         """Commands that change who may sync get a fresh operator sign-in."""
         if command in ("approve-device","remove-device","release"):
-            more=("--operator-program",PROGRAMS+"/open-sync-operator","--operator-config",str(self.operators),*more)
+            more=("--operator-program",PROGRAMS+"/open-sync-operator","--operator-config",str(self.operators),
+                "--operator-token-stdin",*more)
             if token is None:token=self.identity.ask("operator","operator-1","0")
         p=subprocess.run([sys.executable,"-B",str(STORAGE/"recovery_supervisor.py"),command,*self.options(),*more],
             input=token or "",capture_output=True,text=True,timeout=40)
         if token:self.assertNotIn(token,p.stdout+p.stderr)
         return p.returncode,p.stdout and json.loads(p.stdout)
+    def with_browser(self,command,*more):
+        """Starts a command that waits for an operator. Returns it and its link."""
+        p=subprocess.Popen([sys.executable,"-B",str(STORAGE/"recovery_supervisor.py"),command,*self.options(),
+            "--operator-program",PROGRAMS+"/open-sync-operator","--operator-config",str(self.operators),*more],
+            stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,
+            # A test runner in the background ignores Ctrl+C, and its children would too.
+            preexec_fn=lambda:signal.signal(signal.SIGINT,signal.default_int_handler))
+        def tidy():
+            if p.poll() is None:p.kill()
+            p.communicate()
+        self.addCleanup(tidy)
+        for line in p.stderr:
+            if "http://" in line:return p,line.strip()
+        self.fail("no link: "+p.stdout.read())
+    def result(self,p):
+        out,err=p.communicate(timeout=20)
+        return p.returncode,json.loads(out),err
+    def get(self,address,method="GET",**headers):
+        """(status, text, headers), as a browser on this computer would."""
+        at=urllib.parse.urlsplit(address)
+        if at.scheme=="https":
+            # The stand-in's certificate has no names that OpenSSL could follow.
+            trust=ssl._create_unverified_context()
+            link=http.client.HTTPSConnection(at.hostname,at.port,timeout=20,context=trust)
+        else:
+            self.assertEqual(at.netloc,f"127.0.0.1:{self.port}")
+            link=http.client.HTTPConnection(at.hostname,at.port,timeout=20)
+        with contextlib.closing(link):
+            link.request(method,at.path+("?"+at.query if at.query else ""),headers=headers)
+            answer=link.getresponse()
+            return answer.status,answer.read().decode(),answer.headers
+    def sign_in_there(self,link):
+        """Reads the page, presses its button and returns where Identity sends the browser."""
+        status,shown,_=self.get(link)
+        self.assertEqual(status,200)
+        button=re.findall(r'<a class="main" href="([^"]+)"',shown)
+        self.assertEqual(len(button),1)
+        status,_,headers=self.get(html.unescape(button[0]))
+        self.assertEqual(status,302)
+        return shown,headers["Location"]
     def account(self,device):
         return f"{device.person}-{self.tag}"
     def approve(self,device):
@@ -358,6 +409,102 @@ class Program(unittest.TestCase):
         rows=[(h["action"],h["operator"]) for h in self.supervise("devices")[1]["history"]]
         self.assertEqual(rows,[("provision",None),("approve","operator-1"),("recover",None),
             ("lock-out",None),("release","operator-1"),("recover",None)])
+
+    def test_an_operator_signs_in_with_the_browser(self):
+        ask,account=self.identity.ask,self.account(self.phone)
+        add=("approve-device","--subject","subject-alex","--account",account,"--device","phone",
+            "--digest",self.phone.digest,"--collection",COLLECTION)
+        ask("browser","operator-1","0")
+        p,link=self.with_browser(*add)
+        # The page says what the sign-in is for, and nothing on it comes from elsewhere.
+        status,shown,headers=self.get(link)
+        for words in ("Let phone sync?",account,"browser: settings","Sign in with Identity"):self.assertIn(words,shown)
+        self.assertNotIn(self.phone.digest,shown)
+        self.assertIn("default-src 'none'",headers["Content-Security-Policy"])
+        self.assertEqual((headers["Cache-Control"],headers["Referrer-Policy"]),("no-store","no-referrer"))
+        for name in ("page.css","art.svg","band.svg","icon.svg"):
+            self.assertEqual(self.get(f"http://127.0.0.1:{self.port}/{name}")[0],200)
+        # Whatever else arrives changes nothing and does not end the sign-in.
+        _,back=self.sign_in_there(link)
+        here=f"http://127.0.0.1:{self.port}"
+        other=re.sub("state=[^&]+","state=guessed",back)
+        elsewhere=re.sub("iss=[^&]+","iss=https%3A%2F%2Felsewhere.invalid",back)
+        for address,more in ((here+"/",{}),(link[:-1],{}),(here+"/callback",{}),(other,{}),(elsewhere,{}),
+                (back+"&code=second",{}),(back,{"Host":"localhost:%d"%self.port}),(back,{"Host":"evil.invalid"})):
+            with self.subTest(address=address,more=more):
+                status,text,_=self.get(address,**more)
+                self.assertIn(status,(400,404))
+                self.assertIn("This link does not work",text)
+        self.assertEqual(self.get(back,method="POST")[0],404)
+        self.assertEqual(p.poll(),None)
+        # Browsers open connections that they never use.
+        idle=[socket.create_connection(("127.0.0.1",self.port)) for _ in range(5)]
+        busy,_=self.supervise_busy(*add)
+        self.assertEqual(busy,(3,{"state":"sign-in-busy"}))
+        status,text,_=self.get(back)
+        self.assertEqual((status,"You are signed in" in text),(200,True))
+        for s in idle:s.close()
+        code,out,err=self.result(p)
+        self.assertEqual((code,out["state"]),(0,"approved"))
+        # Nobody has seen the token, and the session at Identity is over.
+        self.assertNotIn("eyJ",json.dumps(out)+err+text+shown)
+        self.assertEqual(ask("ended"),"[refresh-1]")
+        listed=self.supervise("devices")[1]
+        self.assertEqual([(d["account"],d["device"]) for d in listed["devices"]],[(account,"phone")])
+        self.assertEqual(listed["history"][-1]["operator"],"operator-1")
+        with self.assertRaises(ConnectionRefusedError):self.get(back)
+
+        def refused(state,status,words,*command):
+            p,link=self.with_browser(*command)
+            _,back=self.sign_in_there(link)
+            got,text,_=self.get(back)
+            self.assertEqual((got,words in text,"Nothing was changed" in text),(status,True,True))
+            code,out,_=self.result(p)
+            self.assertEqual((code,out),(3,{"state":state}))
+            self.assertEqual(self.supervise("devices")[1],listed)
+        remove=("remove-device","--account",account,"--device","phone")
+        for who,age in (("subject-alex","0"),("operator-1","400")):
+            ask("browser",who,age)
+            refused("not-signed-in",403,"not allowed",*remove)
+        self.assertEqual(ask("ended"),"[refresh-1 refresh-1 refresh-1]")
+        ask("browser","nobody")
+        refused("not-signed-in",200,"was not finished","release")
+        ask("browser","operator-1","0")
+        ask("mute","yes")
+        refused("identity-unavailable",503,"did not answer",*remove)
+        ask("mute","no")
+
+        # Stopping the command changes nothing. Mistakes are found before anyone signs in.
+        p,link=self.with_browser(*remove)
+        p.send_signal(signal.SIGINT)
+        code,out,err=self.result(p)
+        self.assertEqual((code,out,"Traceback" in err),(3,{"state":"not-signed-in"},False))
+        self.assertEqual(self.supervise("devices")[1],listed)
+        # Even a killed command takes its page with it.
+        p,link=self.with_browser(*remove)
+        p.kill()
+        def gone():
+            try:self.get(link)
+            except ConnectionRefusedError:return True
+        self.eventually(gone,5)
+        for wrong in (("remove-device","--account",account,"--device","two words"),(*add[:-1],"only-one")):
+            p=subprocess.run([sys.executable,"-B",str(STORAGE/"recovery_supervisor.py"),wrong[0],*self.options(),
+                "--operator-program",PROGRAMS+"/open-sync-operator","--operator-config",str(self.operators),*wrong[1:]],
+                capture_output=True,text=True,timeout=20)
+            self.assertEqual((p.returncode,p.stdout,"http" in p.stderr),(2,"",False))
+        p,link=self.with_browser(*remove)
+        shown,back=self.sign_in_there(link)
+        self.assertIn("Stop phone from syncing?",shown)
+        self.assertEqual(self.get(back)[0],200)
+        self.assertEqual(self.result(p)[0],0)
+        self.assertEqual(self.supervise("devices")[1]["devices"],[])
+
+    def supervise_busy(self,*command):
+        """The same command again while the first one waits."""
+        p=subprocess.run([sys.executable,"-B",str(STORAGE/"recovery_supervisor.py"),command[0],*self.options(),
+            "--operator-program",PROGRAMS+"/open-sync-operator","--operator-config",str(self.operators),*command[1:]],
+            stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=40)
+        return (p.returncode,json.loads(p.stdout)),p.stderr
 
     def test_nothing_syncs_unless_its_owner_agrees(self):
         for device in (self.phone,self.laptop,self.blair):self.approve(device)

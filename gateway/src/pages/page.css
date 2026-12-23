@@ -1,0 +1,50 @@
+/* Open Sync's sign-in for operators. The colors come from its official icon. */
+:root {
+    color-scheme: light dark;
+    --ground: #fff; --ink: #0c2219; --soft: #48594f; --line: #d5dfd9;
+    --main: #0b5d3b; --on-main: #fff; --problem: #a8261c;
+    --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+    :root {
+        --ground: #081a12; --ink: #f0f7f2; --soft: #a9bdb1; --line: #234435;
+        --main: #d9f266; --on-main: #0c2219; --problem: #ffb4ab;
+    }
+}
+*, ::before, ::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; margin: 0; background: var(--ground); color: var(--ink); font: 1.0625rem/1.5 var(--sans); }
+main { display: flex; flex-direction: column; flex: 1; width: 100%; max-width: 30rem; margin: 0 auto; padding: 1.75rem 1.5rem 1.75rem; }
+.name { display: flex; align-items: center; gap: .75rem; margin: 0 0 1.5rem; font-size: 1.125rem; font-weight: 650; }
+.name img { width: 3rem; height: 3rem; }
+h1 { margin: 0; font-size: 2.125rem; line-height: 1.15; font-weight: 680; letter-spacing: -.02em; text-wrap: balance; overflow-wrap: anywhere; }
+.lead { margin: .75rem 0 0; color: var(--soft); }
+dl { margin: 1.5rem 0 0; border-top: 1px solid var(--line); }
+dl div { display: flex; gap: 1rem; padding: .8125rem 0; border-bottom: 1px solid var(--line); }
+dt { flex: 0 0 5.5rem; color: var(--soft); }
+dd { margin: 0; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+dd span { display: block; }
+.main {
+    display: flex; align-items: center; justify-content: center; min-height: 3.625rem; margin-top: 2rem; padding: .75rem 1rem;
+    border: 2px solid transparent; border-radius: 1.125rem; background: var(--main); color: var(--on-main); font-weight: 650; text-decoration: none;
+}
+.main:hover { filter: brightness(1.12); }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+.under, .help, .lead { text-wrap: pretty; }
+.under { margin: .75rem 0 0; color: var(--soft); font-size: .9375rem; text-align: center; }
+.help { margin: auto 0 0; padding-top: 2.5rem; color: var(--soft); font-size: .9375rem; }
+.art { display: grid; place-items: center; height: clamp(8.5rem, 24vh, 13rem); padding: 1.25rem 1.5rem; background: #0b5d3b; }
+picture { display: contents; }
+source { display: none; }
+.art img { display: block; width: 100%; max-width: 25rem; height: 100%; object-fit: contain; }
+@media (max-height: 30rem) and (max-width: 59.99rem) { .art { display: none; } }
+@media (min-width: 60rem) {
+    body { display: grid; grid-template-columns: minmax(0, 47fr) minmax(0, 53fr); }
+    .art { position: sticky; top: 0; height: 100vh; }
+    .art img { width: min(74%, 62vh); max-width: none; height: auto; }
+    main { width: 100%; justify-content: center; padding: 3rem 1.5rem; }
+    .name { margin-bottom: 2.5rem; }
+    h1 { font-size: 2.5rem; }
+    .help { margin-top: 0; }
+}
+@media (forced-colors: active) { .main { border-color: LinkText; } }

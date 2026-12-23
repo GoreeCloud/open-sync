@@ -504,6 +504,20 @@ class FenceCommandTests(unittest.TestCase):
         self.root.joinpath("operator").chmod(0o722)
         with self.assertRaises(PermissionError):OperatorCheck(self.root/"operator","/config")
 
+    def test_the_browser_sign_in_gets_the_change_and_returns_only_a_name(self):
+        check=OperatorCheck(self.operator("echo '{\"version\":1,\"operator\":\"person-1\"}'"),"/config")
+        change={"action":"remove-device","account":"a","device":"d1"}
+        self.assertEqual(check.sign_in_with_browser(change),"person-1")
+        self.assertEqual((self.root/"asked").read_text(),"--config /config --sign-in\n")
+        self.assertEqual(json.loads((self.root/"token").read_text()),change)
+        for body,state in (("exit 5","sign-in-busy"),("exit 4","not-signed-in"),("exit 3","identity-unavailable"),
+                ("exit 2","operator-check-failed"),("true","operator-check-failed")):
+            self.operator(body)
+            with self.subTest(body=body),self.assertRaises(NotSignedIn) as caught:check.sign_in_with_browser(change)
+            self.assertEqual(caught.exception.state,state)
+        with self.assertRaises(NotSignedIn):
+            OperatorCheck(self.operator("exec sleep 9"),"/c",patience=.2).sign_in_with_browser(change)
+
     def test_command_line_approves_lists_and_removes_a_device(self):
         for d in ("a","w"):(self.root/d).mkdir(mode=0o700)
         paths=(self.root/"a"/"l.sqlite",self.root/"w"/"w.sqlite")
@@ -516,7 +530,7 @@ class FenceCommandTests(unittest.TestCase):
         signed=("--operator-program",str(operator),"--operator-config","/config")
         def run(command,*more,token=b"the-token\n",signed=signed):
             out,err=io.StringIO(),io.StringIO()
-            if command in ("approve-device","remove-device","release"):more=(*signed,*more)
+            if command in ("approve-device","remove-device","release"):more=(*signed,"--operator-token-stdin",*more)
             stdin=io.TextIOWrapper(io.BytesIO(token))
             with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err),patch("sys.stdin",stdin):
                 try:
