@@ -1,8 +1,8 @@
 # Native PostgreSQL adapter
 
-**Internal document revision:** rev.4
+**Internal document revision:** rev.5
 
-**Last edited:** 2026-12-23
+**Last edited:** 2026-12-23T13:00:53+00:00
 
 Experimental native `StorageBackend` for the Open Sync recovery gateway. It speaks the PostgreSQL protocol through [tokio-postgres](https://github.com/rust-postgres/rust-postgres) and calls only the three fenced gateway routines in [`storage/postgres/schema.sql`](../../storage/postgres/schema.sql). It is tested with synthetic data against disposable databases. It is not deployed, and it is not an authentication, consent or encryption layer.
 

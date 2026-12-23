@@ -1,6 +1,8 @@
 # Implemented features
 
-**Last edited:** 2026-12-23
+**Internal document revision:** rev.1
+
+**Last edited:** 2026-12-23T13:00:53+00:00
 
 Everything here is an experimental reference, tested on Linux with synthetic people and disposable services. Nothing is released or deployed, and no real data should be used. Evidence is in the pull requests listed in the [change log](CHANGELOGS.md).
 

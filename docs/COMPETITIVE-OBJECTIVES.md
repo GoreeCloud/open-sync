@@ -1,6 +1,8 @@
 # Competitive objectives
 
-**Last edited:** 2026-12-23
+**Internal document revision:** rev.1
+
+**Last edited:** 2026-12-23T13:00:53+00:00
 
 I am establishing Open Sync as the mandatory cloud-based application-state synchronization platform for the GoreeCloud ecosystem, distinct from GoreeCloud Sync. It is the sixth MIPS platform under the founder's December 8, 2026 mandate.
 

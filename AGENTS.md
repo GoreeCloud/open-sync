@@ -1,5 +1,9 @@
 # Open Sync repository engineering guidance
 
+**Internal document revision:** rev.1
+
+**Last edited:** 2026-12-23T13:00:53+00:00
+
 ## Scope and ownership
 
 This guidance applies throughout this repository. Open Sync is the GoreeCloud
@@ -33,6 +37,8 @@ private governance, infrastructure or credentials.
   every GoreeCloud repository keeps: `CHANGELOGS.md`, `IMPLEMENTED FEATURES.md`,
   `PLANNED FEATURES.md`, `ROADMAP.md`, `COMPETITIVE-OBJECTIVES.md` and
   `INTEGRATIONS.md`. Update the affected ones in the same pull request.
+- Every Markdown document has an internal revision and a last-edited time with
+  seconds and time zone. Change both with every saved change.
 
 All current implementations are experimental fixtures. Do not confuse a
 candidate branch, passing tests or a synthetic control with deployment,

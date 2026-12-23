@@ -1,6 +1,8 @@
 # Integrations
 
-**Last edited:** 2026-12-23
+**Internal document revision:** rev.1
+
+**Last edited:** 2026-12-23T13:00:53+00:00
 
 What Open Sync connects to, and how far each connection is proven. "Tested" means disposable services and synthetic people only.
 

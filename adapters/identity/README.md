@@ -1,8 +1,8 @@
 # GoreeCloud Identity adapter
 
-**Internal document revision:** rev.5
+**Internal document revision:** rev.6
 
-**Last edited:** 2026-12-22
+**Last edited:** 2026-12-23T13:00:53+00:00
 
 Experimental authentication for the Open Sync gateway. It implements the core crate's `Authenticator` with access tokens from GoreeCloud Identity, following Identity's [service access-token profile](https://github.com/GoreeCloud/identity/blob/main/docs/SERVICE-ACCESS-TOKENS.md). It is tested with synthetic keys, tokens and a local TLS server, and with a [disposable Identity engine](#test-with-the-identity-engine). It is not deployed and uses no live Identity server.
 

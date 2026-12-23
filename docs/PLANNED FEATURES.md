@@ -1,6 +1,8 @@
 # Planned features
 
-**Last edited:** 2026-12-23
+**Internal document revision:** rev.1
+
+**Last edited:** 2026-12-23T13:00:53+00:00
 
 Nothing here is finished. Parts of the later list exist as tested references; see [implemented features](IMPLEMENTED%20FEATURES.md).
 

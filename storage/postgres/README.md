@@ -1,5 +1,9 @@
 # PostgreSQL synthetic transaction fixture
 
+**Internal document revision:** rev.1
+
+**Last edited:** 2026-12-23T13:00:53+00:00
+
 This SQL fixture is not a production storage adapter or a deployment. It provisions synthetic account/application/profile/collection scopes and device grants, serializes writes per scope, stores records, ordered events and exact replay receipts in one transaction, and preserves tombstones. The test harness verifies rollback, replay, isolation, input limits, pagination and grant revocation, then abruptly stops and restarts the isolated database and verifies retained receipts, tombstones and revocation.
 
 Run only against the harness-created container, never a live database. Docker is required; pre-pull the digest-pinned PostgreSQL 16 image in test.sh, then run bash storage/postgres/test.sh. The harness exposes no port, uses no host mounts, disables networking, bounds container resources and removes its own container and anonymous volume on exit. The PostgreSQL image is third-party test infrastructure; no image or third-party source is bundled. Its upstream license is PostgreSQL License, with image components carrying their own licenses.
