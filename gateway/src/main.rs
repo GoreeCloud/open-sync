@@ -175,7 +175,12 @@ fn obey(endpoint: &mut Option<Endpoint>, service: Running) -> Result<(), Stop> {
                     let (endpoint, service) = (waiting.take(), service.clone());
                     std::thread::spawn(move || {
                         if let Some(endpoint) = endpoint {
-                            endpoint.serve(service);
+                            endpoint.serve(move |body| {
+                                let request = wire::parse(body)?;
+                                let mut turn =
+                                    service.client().unwrap_or_else(|_| std::process::exit(70));
+                                Some(turn.answer(request))
+                            });
                         }
                     });
                 }

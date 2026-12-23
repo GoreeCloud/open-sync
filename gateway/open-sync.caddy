@@ -1,0 +1,20 @@
+# Caddy settings for a site in front of the gateway's private socket:
+#
+#   sync.example.invalid {
+#       import /etc/caddy/open-sync.caddy /run/open-sync/gateway.sock
+#   }
+#
+# Whole requests and answers are collected here, so that a slow device never
+# occupies one of the gateway's few connections. The sizes cover its largest
+# request and answer.
+request_body {
+	max_size 3MB
+}
+reverse_proxy unix/{args[0]} {
+	request_buffers 3MB
+	response_buffers 10MB
+	transport http {
+		dial_timeout 5s
+		response_header_timeout 60s
+	}
+}

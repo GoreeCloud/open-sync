@@ -1,4 +1,4 @@
-//! One JSON request and one JSON answer per connection, each on one line.
+//! What a request body may say. The answer is JSON as well.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use open_sync_core::{gateway, Collection, Mutation, Operation, MAX_BATCH, MAX_PAYLOAD};
 use open_sync_identity::{Credentials, DeviceDigest, DeviceSecret, MAX_TOKEN_BYTES};

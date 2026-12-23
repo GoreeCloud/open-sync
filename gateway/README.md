@@ -1,10 +1,10 @@
 # Open Sync gateway program
 
-**Internal document revision:** rev.2
+**Internal document revision:** rev.3
 
 **Last edited:** 2026-12-23
 
-`open-sync-gateway` joins the [PostgreSQL adapter](../adapters/postgres/README.md), the [Identity adapter](../adapters/identity/README.md) and the core gateway into one program. Devices reach it through a private Unix socket on the same machine. It is experimental, tested with synthetic people and disposable services, and not deployed.
+`open-sync-gateway` joins the [PostgreSQL adapter](../adapters/postgres/README.md), the [Identity adapter](../adapters/identity/README.md) and the core gateway into one program. It speaks HTTP on a private Unix socket. Devices elsewhere reach it through an [HTTPS proxy](#https-proxy). It is experimental, tested with synthetic people and disposable services, and not deployed.
 
 ## Start and stop
 
@@ -58,11 +58,20 @@ The socket's directory must be private to one user. That user's programs can con
 
 ## Requests
 
-One connection carries one request and one answer, each a line of JSON.
+Send `POST /v1` with `Content-Type: application/json`. One connection carries one request.
 
 ```json
 {"token": "ACCESS TOKEN", "device": "ID", "secret": "64 HEX DIGITS", "ask": "epoch"}
 ```
+
+The token and the secret belong in the body only, because proxies log addresses and headers. A request with anything after `/v1` is refused.
+
+**Status 200** means that the gateway answered. The answer holds `ok` or `error`. **Any other status**, or none, means that the request was not understood or did not arrive:
+
+| Status | Meaning |
+| --- | --- |
+| 400, 404, 405, 413, 415, 431 | Wrong address, method, type, size or content. Do not repeat it |
+| 408, 502, 503, 504 | Too slow, or the gateway is not running. Try again later. Treat a `push` like `uncertain` |
 
 | `ask` | Answer in `ok` |
 | --- | --- |
@@ -80,25 +89,48 @@ One connection carries one request and one answer, each a line of JSON.
 | --- | --- |
 | `unauthenticated` | Sign in again. If that does not help, the device is not approved |
 | `insufficient_scope`, `denied` | Ask the operator |
-| `identity_unavailable`, `busy`, `retry` | Try the same request again later |
+| `identity_unavailable`, `retry` | Try the same request again later |
 | `uncertain` | Send exactly the same changes again. They may already be stored |
 | `conflict` | Resolve it. The answer names the change and the revisions |
-| `replay_mismatch`, `invalid`, `malformed` | Fix the request. Do not repeat it |
+| `replay_mismatch`, `invalid` | Fix the request. Do not repeat it |
 | `catch_up_first`, `invalid_position` | Begin, pull to the end and acknowledge |
 | `stale_batch`, `stale_epoch`, `closed` | A recovery happened. Get the epoch and catch up; queued work needs review |
 | `capacity` | The collection is full |
 
+## HTTPS proxy
+
+Devices on other machines need a proxy that ends HTTPS and runs as the socket's owner. [`open-sync.caddy`](open-sync.caddy) holds the settings for [Caddy](https://caddyserver.com/), tested with 2.11.9:
+
+```caddyfile
+{
+    servers {
+        timeouts {
+            read_header 5s
+            read_body 60s
+        }
+    }
+}
+sync.example.invalid {
+    import /etc/caddy/open-sync.caddy /run/open-sync/gateway.sock
+}
+```
+
+- **Keep the buffers.** The proxy collects each whole request and answer. Without that, a few slow devices could occupy every place in the gateway.
+- **Keep the timeouts.** Caddy itself waits for slow senders without a limit.
+- **Logs:** Caddy's access log shows addresses, headers and sizes, never tokens or content.
+- **Not ready for the public internet.** There is no limit per address or per person yet, and each waiting request can use up to 3 MB in the proxy, and each answer up to 10 MB.
+
 ## Limits
 
-- **Requests are served one at a time**, and each waits for Identity and the database. At most eight connections are open; a request must arrive within ten seconds.
-- **Local only.** There is no network listener, TLS for clients, rate limit per person or consent check.
+- **Requests are served one at a time**, and each waits for Identity and the database. Eight connections are open at most and the next ones wait in line. A request must arrive within ten seconds, and its answer must be read within another ten.
+- **Local only.** There is no network listener, rate limit or consent check. HTTPS needs the proxy.
 - **The operator is not authenticated.** Issuing and admitting a recovery happen in one process here, so the signature between them adds no protection.
 - Linux only. No service unit or installer.
 - Reviewed only by its author.
 
 ## Test
 
-Rust 1.99.1, declaring 1.89 as its minimum, with its own lockfile. On December 23, 2026 none of the 153 locked packages had a known advisory in OSV.
+Rust 1.99.1, declaring 1.89 as its minimum, with its own lockfile. On December 23, 2026 none of the 160 locked packages had a known advisory in OSV.
 
 ```sh
 cargo clippy --locked --all-targets -- -D warnings
@@ -108,4 +140,4 @@ cargo build --locked --bins --examples
 bash test.sh
 ```
 
-`test.sh` needs Docker and the pinned PostgreSQL image. It runs the real launcher, program and operator commands against a disposable database and a stand-in Identity server.
+`test.sh` needs Docker, OpenSSL and the pinned PostgreSQL and Caddy images. It runs the real launcher, program and operator commands against a disposable database, a stand-in Identity server and a disposable proxy without a network.
