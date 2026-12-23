@@ -1,18 +1,21 @@
 # Change log
 
-**Internal document revision:** rev.1
+**Internal document revision:** rev.2
 
-**Last edited:** 2026-12-23T13:00:53+00:00
+**Last edited:** 2026-12-23T13:33:44+00:00
 
 There is no release yet, so changes are listed by the day they were merged, newest first. No version numbers, no upgrade path: every database and ledger so far was disposable.
 
 ## Breaking changes
 
+- **Operators, December 23, 2026:** the recovery ledger and its witness have format 3, and older ones are refused. Approving, removing and releasing need an operator's sign-in. A lock-out no longer ends with the next start.
 - **HTTP interface, December 23, 2026:** the gateway speaks HTTP instead of one JSON line for each connection. The JSON itself is unchanged.
 - **Database grants, December 23, 2026:** the recovery fence table and the answer of `open-sync-fence` have a new format. There is no migration.
 
 ## 2026-12-23
 
+- Require a signed-in operator to approve or remove a device or end a lock-out
+- Give every document a revision and a full timestamp ([#47](https://github.com/GoreeCloud/open-sync/pull/47))
 - Let people take turns at the gateway, with limits for each person and device ([#46](https://github.com/GoreeCloud/open-sync/pull/46))
 - Keep the six files every GoreeCloud repository has ([#45](https://github.com/GoreeCloud/open-sync/pull/45))
 - Serve devices over HTTP behind a private socket ([#44](https://github.com/GoreeCloud/open-sync/pull/44))

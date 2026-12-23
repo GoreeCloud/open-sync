@@ -13,6 +13,8 @@ pub const AUDIENCE: &str = "opensync-api";
 pub const READ: &str = "opensync.state.read";
 pub const WRITE: &str = "opensync.state.write";
 pub const CLIENT: &str = "sync-desktop";
+pub const MANAGE: &str = "opensync.devices.manage";
+pub const ADMIN_CLIENT: &str = "sync-admin";
 
 pub fn key(index: usize) -> &'static RsaKeyPair {
     static KEYS: OnceLock<Vec<RsaKeyPair>> = OnceLock::new();
@@ -46,6 +48,19 @@ pub fn claims(issuer: &str, now: i64) -> Value {
         "scope": format!("openid {READ} {WRITE}"),
         "iat": now, "exp": now + 300, "auth_time": now - 60,
     })
+}
+/// An operator's token. Never good for reading or writing anyone's data.
+pub fn operator_claims(issuer: &str, now: i64) -> Value {
+    let mut claims = claims(issuer, now);
+    for (name, value) in [
+        ("sub", "operator-1".into()),
+        ("client_id", ADMIN_CLIENT.into()),
+        ("azp", ADMIN_CLIENT.into()),
+        ("scope", format!("openid {MANAGE}")),
+    ] {
+        claims = with(claims, name, json!(value));
+    }
+    claims
 }
 /// Sets a field, or removes it when the value is null.
 pub fn with(mut base: Value, name: &str, value: Value) -> Value {

@@ -5,6 +5,7 @@
 //! new epoch, and it stops as soon as the launcher goes away.
 mod config;
 mod door;
+mod private_json;
 mod server;
 mod service;
 mod turns;

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from recovery_authority import (RecoveryAuthority, Snapshot, StaleState, UnknownDevice,
+from recovery_authority import (LockedOut, RecoveryAuthority, Snapshot, StaleState, UnknownDevice,
     enrollment_document, MAX_INT, MAX_GRANT_BYTES)
 
 D1=("account","d1","browser","default","settings")
@@ -93,7 +93,7 @@ os._exit(17)
         with self.a.tx():
             self.a.db.execute("UPDATE authority SET epoch=?,revision=?",(MAX_INT,MAX_INT))
             self.a.db.execute("DELETE FROM history")
-            self.a.db.execute("INSERT INTO history VALUES(?,?,'recover',NULL,NULL,0)",(MAX_INT,MAX_INT))
+            self.a.db.execute("INSERT INTO history VALUES(?,?,'recover',NULL,NULL,0,NULL)",(MAX_INT,MAX_INT))
         # A single remaining record cannot stand for that many changes.
         with self.assertRaises(ValueError):self.a.current()
         real=self.a._read
@@ -248,6 +248,22 @@ class DeviceTests(unittest.TestCase):
         self.assertTrue(all(type(row[5]) is int for row in rows))
         # No digest is ever recorded there.
         self.assertNotIn(digest(1),str(rows))
+
+    def test_a_lock_out_lasts_until_a_named_release(self):
+        self.family()
+        held=self.a.lock_out(0)
+        self.assertEqual((held.epoch,held.held,len(held.devices)),(1,True,3))
+        with self.assertRaises(LockedOut):self.a.reserve(1)
+        with self.assertRaises(StaleState):self.a.release(0,"operator-1")
+        with self.assertRaisesRegex(ValueError,"invalid operator"):self.a.release(1,"not an ident")
+        self.assertIs(self.a.remove_device(1,"a","d1","operator-1").held,True)
+        other=RecoveryAuthority(self.path,"fixture-instance")
+        self.addCleanup(other.close)
+        self.assertIs(other.current().held,True)
+        self.assertIs(self.a.release(2,"operator-2").held,False)
+        self.assertEqual(self.a.reserve(3).epoch,4)
+        self.assertEqual([(r[2],r[6]) for r in self.a.history()][4:],[("lock-out",None),
+            ("remove","operator-1"),("release","operator-2"),("recover",None)])
 
     def test_damaged_devices_or_history_admit_nobody(self):
         self.family()

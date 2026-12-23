@@ -50,7 +50,9 @@ def signed_bytes(challenge,snapshot):
             or canonical_grants(snapshot.grants)!=snapshot.grants
             or type(snapshot.devices) is not tuple
             or canonical_devices(snapshot.devices)!=snapshot.devices
-            or not integer(snapshot.revision,snapshot.epoch)):
+            or not integer(snapshot.revision,snapshot.epoch)
+            # Nothing may be opened during a deliberate lock-out.
+            or snapshot.held is not False):
         raise ValueError("invalid recovery snapshot")
     payload=json.dumps([DOMAIN,*fields,snapshot.epoch,snapshot.revision,
                         snapshot.grants,snapshot.devices],

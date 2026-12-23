@@ -25,6 +25,8 @@ DIGEST=re.compile(r"[0-9a-f]{64}")
 
 class StaleState(ValueError):
     """Someone else changed the authority first, or its numbers ran out."""
+class LockedOut(ValueError):
+    """Closed on purpose. Only an operator's release ends it."""
 class UnknownDevice(LookupError):
     """Not enrolled. An interrupted removal may already have removed it."""
 
@@ -37,6 +39,8 @@ class Snapshot:
     devices: tuple=()
     # Counts every change; the epoch only counts those that lock gateways out.
     revision: int=0
+    # Locked out on purpose: no recovery may open a gateway until a release.
+    held: bool=False
 
 def canonical_grants(grants):
     if not isinstance(grants,(tuple,list)) or len(grants)>MAX_PRINCIPALS*MAX_COLLECTIONS:
@@ -93,19 +97,34 @@ def next_epoch(old,expected_epoch,**changes):
 class Changes:
     """Every way the authority can change; each is one recorded action.
 
-    Subclasses supply _change(make,action,account,device), which must apply
-    make(old) atomically or not at all.
+    Subclasses supply _change(make,action,account,device,operator), which must
+    apply make(old) atomically or not at all. operator is the Identity subject
+    of the person who asked for it, checked by the caller, or None.
     """
     def reserve(self,expected_epoch):
         """Carry forward the independently stored current state."""
-        return self._change(lambda old:next_epoch(old,expected_epoch),"recover")
+        def make(old):
+            if old.held:
+                raise LockedOut("locked out until an operator releases it")
+            return next_epoch(old,expected_epoch)
+        return self._change(make,"recover")
 
-    def replace_grants(self,expected_epoch,grants):
+    def lock_out(self,expected_epoch):
+        """Consume a new epoch and stay closed until release()."""
+        return self._change(lambda old:next_epoch(old,expected_epoch,held=True),"lock-out")
+
+    def release(self,expected_epoch,operator):
+        """End a lock-out. The new epoch still has to be opened by a recovery."""
+        return self._change(lambda old:next_epoch(old,expected_epoch,held=False),"release",
+                            operator=operator)
+
+    def replace_grants(self,expected_epoch,grants,operator=None):
         """Consume a new epoch and replace the complete reviewed grants."""
         grants=canonical_grants(grants)
-        return self._change(lambda old:next_epoch(old,expected_epoch,grants=grants),"replace")
+        return self._change(lambda old:next_epoch(old,expected_epoch,grants=grants),"replace",
+                            operator=operator)
 
-    def approve_device(self,expected_revision,subject,account,device,digest,collections):
+    def approve_device(self,expected_revision,subject,account,device,digest,collections,operator=None):
         """Add one new device and its grants within the current epoch.
 
         Only ever adds. If this change were rolled back the device would simply
@@ -121,9 +140,9 @@ class Changes:
             return replace(old,revision=old.revision+1,
                 devices=canonical_devices((*old.devices,(account,device,subject,digest))),
                 grants=canonical_grants((*old.grants,*((account,device,*c) for c in collections))))
-        return self._change(make,"approve",account,device)
+        return self._change(make,"approve",account,device,operator)
 
-    def remove_device(self,expected_epoch,account,device):
+    def remove_device(self,expected_epoch,account,device,operator=None):
         """Consume a new epoch and drop the device with all its grants.
 
         The new epoch locks out running gateways and makes a later rollback of
@@ -135,7 +154,7 @@ class Changes:
                 raise UnknownDevice("device is not enrolled")
             return next_epoch(old,expected_epoch,devices=keep,
                 grants=tuple(row for row in old.grants if row[:2]!=(account,device)))
-        return self._change(make,"remove",account,device)
+        return self._change(make,"remove",account,device,operator)
 
 def private_file(path):
     info=path.lstat()
@@ -171,10 +190,11 @@ class RecoveryAuthority(Changes):
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE authority (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                version INTEGER NOT NULL CHECK(version=2),
+                version INTEGER NOT NULL CHECK(version=3),
                 instance TEXT NOT NULL,
                 epoch INTEGER NOT NULL CHECK(epoch>=0),
                 revision INTEGER NOT NULL CHECK(revision>=0),
+                held INTEGER NOT NULL CHECK(held IN (0,1)),
                 grants TEXT NOT NULL,
                 devices TEXT NOT NULL)""")
             db.execute("""CREATE TABLE history (
@@ -182,10 +202,11 @@ class RecoveryAuthority(Changes):
                 epoch INTEGER NOT NULL,
                 action TEXT NOT NULL,
                 account TEXT, device TEXT,
-                at INTEGER NOT NULL)""")
-            db.execute("INSERT INTO authority VALUES(1,2,?,0,0,?,?)",
+                at INTEGER NOT NULL,
+                operator TEXT)""")
+            db.execute("INSERT INTO authority VALUES(1,3,?,0,0,0,?,?)",
                        (instance,cls._encode(first.grants),cls._encode(first.devices)))
-            db.execute("INSERT INTO history VALUES(0,0,'provision',NULL,NULL,?)",(int(time.time()),))
+            db.execute("INSERT INTO history VALUES(0,0,'provision',NULL,NULL,?,NULL)",(int(time.time()),))
             db.execute("COMMIT")
         finally:
             db.close()
@@ -263,7 +284,7 @@ class RecoveryAuthority(Changes):
         # Filter storage type and serialized size in SQLite before transferring
         # a damaged value to Python's JSON decoder. Limit the singleton read
         # as well; a malformed table must not cause an unbounded row fetch.
-        rows=self.db.execute("""SELECT singleton,version,instance,epoch,revision,
+        rows=self.db.execute("""SELECT singleton,version,instance,epoch,revision,held,
             CASE WHEN typeof(grants)='text' AND
                 length(CAST(grants AS BLOB)) BETWEEN 2 AND ? THEN grants END,
             CASE WHEN typeof(devices)='text' AND
@@ -271,9 +292,9 @@ class RecoveryAuthority(Changes):
             FROM authority LIMIT 2""",(MAX_GRANT_BYTES,MAX_DEVICE_BYTES)).fetchall()
         if len(rows)!=1:
             raise ValueError("missing or duplicate authority state")
-        one,version,instance,epoch,revision,grants,devices=rows[0]
-        if ((one,version,instance)!=(1,2,self.instance) or not integer(epoch)
-                or not integer(revision,epoch)):
+        one,version,instance,epoch,revision,held,grants,devices=rows[0]
+        if ((one,version,instance)!=(1,3,self.instance) or not integer(epoch)
+                or not integer(revision,epoch) or type(held) is not int or held not in (0,1)):
             raise ValueError("authority instance, version or epoch mismatch")
         # Every change left exactly one record, and the last one is this state.
         kept=self.db.execute("""SELECT count(*),max(revision),
@@ -281,31 +302,33 @@ class RecoveryAuthority(Changes):
         if kept!=(revision+1,revision,epoch):
             raise ValueError("authority history mismatch")
         return Snapshot(instance,epoch,self._decode(grants,canonical_grants),
-                        self._decode(devices,canonical_devices),revision)
+                        self._decode(devices,canonical_devices),revision,held==1)
 
     def current(self):
         with self.tx():
             return self._read()
 
     def history(self):
-        """Oldest first: (revision, epoch, action, account, device, Unix time).
+        """Oldest first: (revision, epoch, action, account, device, Unix time, operator).
 
         A record for people. It is not tamper evidence.
         """
         with self.tx():
             self._read()
-            return self.db.execute("""SELECT revision,epoch,action,account,device,at
+            return self.db.execute("""SELECT revision,epoch,action,account,device,at,operator
                 FROM history ORDER BY revision""").fetchall()
 
-    def _change(self,make,action,account=None,device=None,confirm=None):
+    def _change(self,make,action,account=None,device=None,operator=None,confirm=None):
+        if operator is not None and not ident(operator):
+            raise ValueError("invalid operator")
         with self.tx():
             old=self._read()
             new=make(old)
-            self.db.execute("""UPDATE authority SET epoch=?,revision=?,grants=?,devices=?
-                WHERE singleton=1""",(new.epoch,new.revision,self._encode(new.grants),
+            self.db.execute("""UPDATE authority SET epoch=?,revision=?,held=?,grants=?,devices=?
+                WHERE singleton=1""",(new.epoch,new.revision,int(new.held),self._encode(new.grants),
                                       self._encode(new.devices)))
-            self.db.execute("INSERT INTO history VALUES(?,?,?,?,?,?)",
-                            (new.revision,new.epoch,action,account,device,int(time.time())))
+            self.db.execute("INSERT INTO history VALUES(?,?,?,?,?,?,?)",
+                            (new.revision,new.epoch,action,account,device,int(time.time()),operator))
             if confirm is not None:
                 confirm(old,new)
         return new

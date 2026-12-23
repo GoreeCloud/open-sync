@@ -163,9 +163,16 @@ finally:
             db.execute("UPDATE authority SET devices=replace(devices,?,?)",("1"*64,"2"*64))
         with self.assertRaisesRegex(ValueError,"witness mismatch"):self.reopen()
 
+    def test_a_lock_out_cannot_be_lifted_in_one_store(self):
+        a=self.provision()
+        a.lock_out(0);a.close()
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            db.execute("UPDATE authority SET held=0")
+        with self.assertRaisesRegex(ValueError,"witness mismatch"):self.reopen()
+
     def test_invented_change_record_is_refused(self):
         a=self.provision();a.close()
         with closing(sqlite3.connect(self.ledger)) as db, db:
             db.execute("UPDATE authority SET revision=1")
-            db.execute("INSERT INTO history VALUES(1,0,'approve','account','d9',0)")
+            db.execute("INSERT INTO history VALUES(1,0,'approve','account','d9',0,NULL)")
         with self.assertRaisesRegex(ValueError,"witness mismatch"):self.reopen()

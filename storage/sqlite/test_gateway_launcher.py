@@ -62,7 +62,7 @@ class LauncherTests(unittest.TestCase):
         finally:a.close()
 
     def approve(self,device="d1",byte="1"):
-        return self.s.approve("subject-1","a",device,byte*64,[D1[2:]])
+        return self.s.approve("operator-1","subject-1","a",device,byte*64,[D1[2:]])
 
     def test_hands_over_the_reserved_epoch_and_later_approvals(self):
         self.approve()
@@ -138,6 +138,7 @@ class LauncherTests(unittest.TestCase):
         l=running()
         self.s.lock_out()
         self.assertEqual(l.check(),"superseded")
+        self.s.release("operator-1")
         l=running()
         self.mode.write_text("closed")
         self.assertEqual(l.check(),"superseded")
@@ -152,6 +153,22 @@ class LauncherTests(unittest.TestCase):
         l=running()
         os.truncate(self.paths[1],0)
         self.assertEqual(l.check(),"authority-unusable")
+
+    def test_a_restart_never_ends_a_lock_out(self):
+        self.launcher().launch()
+        self.s.lock_out()
+        self.log.unlink()
+        for _ in range(2):
+            with self.assertRaises(RecoveryHalted) as caught:self.launcher().launch()
+            self.assertEqual(caught.exception.report.state,"locked-out")
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.epochs(),(2,2))
+        self.s.release("operator-1")
+        self.assertEqual(self.launcher().launch().authority_epoch,4)
+        # After removing a device the restart needs nobody.
+        self.approve()
+        self.s.remove("operator-1","a","d1")
+        self.assertEqual(self.launcher().launch().authority_epoch,6)
 
     def test_blocked_recovery_never_starts_the_program(self):
         self.launcher().launch()

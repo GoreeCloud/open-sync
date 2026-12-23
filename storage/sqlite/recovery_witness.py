@@ -16,8 +16,8 @@ from recovery_authority import Changes, RecoveryAuthority, private_file
 from queue_store import private_parent, integer
 
 def fingerprint(snapshot):
-    body=json.dumps(["open-sync-recovery-witness-v2",snapshot.instance,snapshot.epoch,
-                     snapshot.revision,snapshot.grants,snapshot.devices],separators=(",",":"))
+    body=json.dumps(["open-sync-recovery-witness-v3",snapshot.instance,snapshot.epoch,
+                     snapshot.revision,snapshot.held,snapshot.grants,snapshot.devices],separators=(",",":"))
     return hashlib.sha256(body.encode("ascii")).hexdigest()
 
 def locations(ledger,witness):
@@ -146,11 +146,11 @@ class WitnessedAuthority(Changes):
             self.db.execute("UPDATE witness SET epoch=?,digest=? WHERE singleton=1",
                             (new.epoch,fingerprint(new)))
 
-    def _change(self,make,action,account=None,device=None):
+    def _change(self,make,action,account=None,device=None,operator=None):
         # Stage the ledger update, commit the witness independently, then commit
         # the ledger. An interrupted cross-store transition is intentionally NOT
         # repaired.
-        return self.authority._change(make,action,account,device,confirm=self._commit_witness)
+        return self.authority._change(make,action,account,device,operator,confirm=self._commit_witness)
 
     def close(self):
         try:

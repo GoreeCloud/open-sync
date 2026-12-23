@@ -24,7 +24,7 @@ import time
 from queue_store import integer
 from recovery_admission import RecoveryIssuer
 from recovery_authority import enrollment_document
-from recovery_supervisor import (BLOCKING, FenceCommand, FenceError, FenceRefused,
+from recovery_supervisor import (BLOCKING, WAITING, FenceCommand, FenceError, FenceRefused,
     FenceUncertain, FenceWrongInstance, RecoveryHalted, RecoverySupervisor,
     Report, trusted_program)
 
@@ -122,9 +122,13 @@ class Launcher:
         self.epoch=None
 
     def launch(self):
-        """Returns the recovery report. Nothing changes unless the program is ready."""
+        """Returns the recovery report. Nothing changes unless the program is ready.
+
+        An ordinary restart needs nobody. A lock-out stays one until an operator
+        releases it.
+        """
         found=self.supervisor.assess()
-        if found.state in BLOCKING:
+        if found.state in BLOCKING|WAITING:
             raise RecoveryHalted(found)
         self.gateway=self._start(self._program,self._config,found.authority_epoch)
         # One process issues and admits here, so the key lives only this long.

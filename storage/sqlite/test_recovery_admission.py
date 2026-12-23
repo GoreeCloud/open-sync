@@ -46,6 +46,15 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(len(self.applied),1)
         self.assertEqual(self.closed,1)
 
+    def test_nothing_is_admitted_during_a_lock_out(self):
+        envelope=self.envelope()
+        self.a.lock_out(1)
+        with self.assertRaises(ValueError):self.accept(envelope)
+        with self.assertRaisesRegex(ValueError,"invalid recovery snapshot"):self.envelope()
+        self.assertEqual((self.applied,self.closed),([],1))
+        self.a.release(2,"operator-1")
+        self.assertEqual(self.accept(self.envelope()).epoch,3)
+
     def test_tampered_grants_epoch_or_mac_never_applied(self):
         for field in ("grants","epoch","mac"):
             envelope=self.envelope()
