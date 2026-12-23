@@ -4,12 +4,14 @@
 //! standard input and output. It stays closed until the launcher hands over a
 //! new epoch, and it stops as soon as the launcher goes away.
 mod config;
+mod door;
 mod server;
 mod service;
 mod turns;
 mod wire;
 
 use config::Config;
+use door::Door;
 use open_sync_identity::{ConnectError, HttpsIdentity, IdentityAuthenticator, Policy, SystemClock};
 use open_sync_postgres::{AdmissionError, PostgresBackend};
 use serde::Deserialize;
@@ -21,7 +23,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
-use turns::Turns;
 
 /// The launcher gives up after 30 seconds without an answer, and it may have to
 /// wait for one request: Identity, twice for a key change, and the database.
@@ -145,7 +146,7 @@ fn run(endpoint: Endpoint, service: Running) -> Result<(), Stop> {
     result
 }
 fn obey(endpoint: &mut Option<Endpoint>, service: Running) -> Result<(), Stop> {
-    let service = Arc::new(Turns::new(service));
+    let door = Arc::new(Door::new(service));
     let mut orders = std::io::stdin().lock();
     tell(&json!({"ready": true}))?;
     loop {
@@ -159,37 +160,30 @@ fn obey(endpoint: &mut Option<Endpoint>, service: Running) -> Result<(), Stop> {
         }
         let order = serde_json::from_slice(&line)
             .map_err(|_| Stop::Launcher("unreadable order from the launcher"))?;
-        let mut held = service
-            .launcher()
-            .map_err(|_| Stop::Launcher("a request failed unexpectedly"))?;
+        let broken = |_| Stop::Launcher("a request failed unexpectedly");
         let done = match (order, &mut *endpoint) {
             (Order::Status, _) => {
-                let status = held.status();
-                drop(held);
-                tell(&status)?;
+                tell(&door.status().map_err(broken)?)?;
                 continue;
             }
             (Order::Open(from), waiting @ Some(_)) => {
-                let done = held.open(&from);
+                let done = door.open(&from).map_err(broken)?;
                 if done.is_ok() {
-                    let (endpoint, service) = (waiting.take(), service.clone());
+                    let (endpoint, door) = (waiting.take(), door.clone());
                     std::thread::spawn(move || {
                         if let Some(endpoint) = endpoint {
                             endpoint.serve(move |body| {
-                                let request = wire::parse(body)?;
-                                let mut turn =
-                                    service.client().unwrap_or_else(|_| std::process::exit(70));
-                                Some(turn.answer(request))
+                                let answer = door.ask(wire::parse(body)?);
+                                Some(answer.unwrap_or_else(|_| std::process::exit(70)))
                             });
                         }
                     });
                 }
                 done
             }
-            (Order::Update(from), None) => held.update(&from),
+            (Order::Update(from), None) => door.update(&from).map_err(broken)?,
             _ => return Err(Stop::Launcher("order out of sequence")),
         };
-        drop(held);
         match done {
             Ok(()) => tell(&json!({"done": true}))?,
             Err(refused) => {

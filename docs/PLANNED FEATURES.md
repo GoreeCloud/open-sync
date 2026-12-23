@@ -8,10 +8,10 @@ Nothing here is finished. Parts of the later list exist as tested references; se
 
 | Feature | Needs first | Done when |
 | --- | --- | --- |
-| Limits for each person and device | HTTP interface | One signed-in person cannot use up another person's share, shown by a test |
 | Operator sign-in | GoreeCloud Identity | Approving, removing and recovering each need a signed-in operator and leave a record of who did it |
 | Consent check | GoreeShield contract | A collection syncs only while its owner's consent is active, and withdrawing it stops the next request |
 | Encryption by the device | A reviewed, maintained library and a recovery policy | The server stores only what it cannot read, and a lost device does not mean lost data |
+| Limits for strangers | A choice for the HTTPS proxy | A flood from one address cannot stop the family's devices, shown by a test |
 | First client library | The items above | A real app passes the shared conformance tests offline and online |
 
 ## Later

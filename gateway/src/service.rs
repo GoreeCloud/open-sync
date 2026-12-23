@@ -79,7 +79,8 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
             .map_err(|_| Refused("enrollments"))
     }
 
-    pub fn open(&mut self, from: &Handover) -> Result<(), Refused> {
+    /// Both return the devices that are now approved.
+    pub fn open(&mut self, from: &Handover) -> Result<Enrollments, Refused> {
         let enrollments = self.enrollments(from)?;
         let granted = from.granted()?;
         let principals = granted
@@ -94,14 +95,14 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
             })?;
         self.gateway
             .authenticator_mut()
-            .replace_enrollments(enrollments);
+            .replace_enrollments(enrollments.clone());
         (self.epoch, self.granted) = (from.epoch, granted);
-        Ok(())
+        Ok(enrollments)
     }
 
     /// Adds devices approved since. Anything taken away needs a new epoch, so
     /// a handover that removes or changes something is refused.
-    pub fn update(&mut self, from: &Handover) -> Result<(), Refused> {
+    pub fn update(&mut self, from: &Handover) -> Result<Enrollments, Refused> {
         if !self.gateway.is_open() || from.epoch != self.epoch {
             return Err(Refused("epoch"));
         }
@@ -124,9 +125,9 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
         }
         self.gateway
             .authenticator_mut()
-            .replace_enrollments(enrollments);
+            .replace_enrollments(enrollments.clone());
         self.granted = granted;
-        Ok(())
+        Ok(enrollments)
     }
 
     /// For the launcher: fixed reasons and counts, nothing about callers.
@@ -237,12 +238,12 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use open_sync_core::Engine;
     use open_sync_identity::{DeviceSecret, Outage, Policy, SystemClock};
 
-    struct Nobody;
+    pub struct Nobody;
     impl IdentityProvider for Nobody {
         fn fetch_keys(&mut self) -> Result<Vec<u8>, Outage> {
             Err(Outage)
@@ -251,7 +252,7 @@ mod tests {
             Err(Outage)
         }
     }
-    fn service() -> Service<Engine, Nobody, SystemClock> {
+    pub fn service() -> Service<Engine, Nobody, SystemClock> {
         let policy = Policy::new(
             "https://identity.example.invalid/a",
             "opensync-api",
@@ -263,7 +264,7 @@ mod tests {
         let checks = IdentityAuthenticator::new(policy, Nobody, SystemClock::default());
         Service::new(Engine::default(), checks, "home", 4).unwrap()
     }
-    fn handover(epoch: u64, devices: &[(&str, &str)]) -> Handover {
+    pub fn handover(epoch: u64, devices: &[(&str, &str)]) -> Handover {
         let rows: Vec<_> = devices
             .iter()
             .enumerate()
@@ -288,17 +289,18 @@ mod tests {
         let mut s = service();
         assert_eq!(s.status()["open"], false);
         let early = s.update(&handover(5, &[]));
-        assert_eq!(early, Err(Refused("epoch")));
+        assert_eq!(early.err(), Some(Refused("epoch")));
         let old = s.open(&handover(4, &[("d1", "x")]));
-        assert_eq!(old, Err(Refused("grants")));
+        assert_eq!(old.err(), Some(Refused("grants")));
         let mut mixed = handover(5, &[("d1", "x")]);
         mixed.enrollments = handover(6, &[("d1", "x")]).enrollments;
-        assert_eq!(s.open(&mixed), Err(Refused("enrollments")));
+        assert_eq!(s.open(&mixed).err(), Some(Refused("enrollments")));
         let twice = handover(5, &[("d1", "x"), ("d1", "x")]);
         assert!(s.open(&twice).is_err());
         let mut repeated = handover(5, &[("d1", "x")]);
         repeated.grants.push(repeated.grants[0].clone());
-        assert_eq!(s.open(&repeated), Err(Refused("repeated grant")));
+        let refused = s.open(&repeated).err();
+        assert_eq!(refused, Some(Refused("repeated grant")));
         assert_eq!(s.status()["open"], false);
         s.open(&handover(5, &[("d1", "x")])).unwrap();
         assert_eq!(s.status()["open"], true);

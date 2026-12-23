@@ -71,7 +71,7 @@ pub struct Enrollment {
 }
 
 /// The complete, checked set. The default is empty and admits nobody.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Enrollments(BTreeMap<(String, String), (String, DeviceDigest)>);
 impl Enrollments {
     /// One person owns one account, and no secret is shared between devices.
@@ -152,6 +152,18 @@ impl Enrollments {
             .ok_or(damaged)?;
         Self::new(list)
     }
+    /// Whose device holds this secret. Enough to decide who waits for whom, but
+    /// not who is calling: that also needs a live sign-in.
+    pub fn owner(&self, device: &str, secret: &DeviceSecret) -> Option<&str> {
+        let given = secret.digest();
+        self.0
+            .iter()
+            .filter(|((_, name), _)| name == device)
+            .find(|(_, (_, digest))| {
+                constant_time::verify_slices_are_equal(&given.0, &digest.0).is_ok()
+            })
+            .map(|(_, (account, _))| account.as_str())
+    }
     pub(crate) fn account(
         &self,
         subject: &str,
@@ -162,5 +174,33 @@ impl Enrollments {
         constant_time::verify_slices_are_equal(&secret.digest().0, &expected.0)
             .ok()
             .map(|()| account.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_names_its_owner_only_together_with_its_device() {
+        let secret = |n: u8| DeviceSecret::from_bytes([n; 32]);
+        let enrolled = |person: &str, device: &str, n| Enrollment {
+            subject: format!("subject-{person}"),
+            account: person.into(),
+            device: device.into(),
+            digest: secret(n).digest(),
+        };
+        let all = Enrollments::new(vec![
+            enrolled("alex", "phone", 1),
+            enrolled("alex", "laptop", 2),
+            enrolled("blair", "phone", 3),
+        ])
+        .unwrap();
+        assert_eq!(all.owner("phone", &secret(1)), Some("alex"));
+        assert_eq!(all.owner("phone", &secret(3)), Some("blair"));
+        assert_eq!(all.owner("laptop", &secret(2)), Some("alex"));
+        for (device, n) in [("laptop", 1), ("phone", 2), ("phone", 4), ("tablet", 1)] {
+            assert_eq!(all.owner(device, &secret(n)), None, "{device} {n}");
+        }
     }
 }

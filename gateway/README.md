@@ -1,6 +1,6 @@
 # Open Sync gateway program
 
-**Internal document revision:** rev.3
+**Internal document revision:** rev.4
 
 **Last edited:** 2026-12-23
 
@@ -90,12 +90,23 @@ The token and the secret belong in the body only, because proxies log addresses 
 | `unauthenticated` | Sign in again. If that does not help, the device is not approved |
 | `insufficient_scope`, `denied` | Ask the operator |
 | `identity_unavailable`, `retry` | Try the same request again later |
+| `busy` | This device or person has enough requests waiting already. Nothing changed. Ask again after `retry_after` seconds |
 | `uncertain` | Send exactly the same changes again. They may already be stored |
 | `conflict` | Resolve it. The answer names the change and the revisions |
 | `replay_mismatch`, `invalid` | Fix the request. Do not repeat it |
 | `catch_up_first`, `invalid_position` | Begin, pull to the end and acknowledge |
 | `stale_batch`, `stale_epoch`, `closed` | A recovery happened. Get the epoch and catch up; queued work needs review |
 | `capacity` | The collection is full |
+
+## Fair turns
+
+Requests are served one at a time, and people take turns.
+
+- **Whose turn:** the person served longest ago is next, with their device served longest ago. So a request waits for the launcher, the request being served, and at most one request of each other person who is waiting.
+- **How many can wait:** two requests for each device and four for each person, counting the one being served. More are refused as `busy`.
+- **Strangers:** a request without the secret of an approved device is refused at once. It takes no turn, and Identity is not asked about it.
+
+There is no limit on requests per minute, so a device that is catching up is never slowed down while nobody else is waiting. These rules protect people from each other's devices. They do not protect the program from a flood by strangers; that is the proxy's job.
 
 ## HTTPS proxy
 
@@ -118,12 +129,12 @@ sync.example.invalid {
 - **Keep the buffers.** The proxy collects each whole request and answer. Without that, a few slow devices could occupy every place in the gateway.
 - **Keep the timeouts.** Caddy itself waits for slow senders without a limit.
 - **Logs:** Caddy's access log shows addresses, headers and sizes, never tokens or content.
-- **Not ready for the public internet.** There is no limit per address or per person yet, and each waiting request can use up to 3 MB in the proxy, and each answer up to 10 MB.
+- **Not ready for the public internet.** There is no limit per address yet, and each waiting request can use up to 3 MB in the proxy, and each answer up to 10 MB.
 
 ## Limits
 
-- **Requests are served one at a time**, and each waits for Identity and the database. Eight connections are open at most and the next ones wait in line. A request must arrive within ten seconds, and its answer must be read within another ten.
-- **Local only.** There is no network listener, rate limit or consent check. HTTPS needs the proxy.
+- **Requests are served one at a time**, and each waits for Identity and the database. Sixteen connections are open at most and the next ones wait in line. A request must arrive within ten seconds, and its answer must be read within another ten.
+- **Local only.** There is no network listener or consent check. HTTPS needs the proxy.
 - **The operator is not authenticated.** Issuing and admitting a recovery happen in one process here, so the signature between them adds no protection.
 - Linux only. No service unit or installer.
 - Reviewed only by its author.

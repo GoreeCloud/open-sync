@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[derive(Default)]
 struct State {
     down: bool,
+    /// Before each answer about a token.
+    delay: Duration,
     revoked: BTreeSet<String>,
 }
 fn payload(token: &str) -> Value {
@@ -43,12 +45,14 @@ fn serve(
     tls.read_exact(&mut form).ok()?;
     let form = String::from_utf8(form).ok()?;
     let state = state.lock().unwrap();
+    let mut delay = Duration::ZERO;
     let body = if head.contains("openid-configuration") {
         json!({"issuer": issuer, "jwks_uri": format!("{issuer}/certs"),
             "introspection_endpoint": format!("{issuer}/introspect")})
     } else if head.contains("/certs") {
         json!({"keys": [jwk(0, "current")]})
     } else {
+        delay = state.delay;
         let token = form.split('&').find_map(|p| p.strip_prefix("token="))?;
         if state.revoked.contains(token) {
             json!({"active": false})
@@ -62,6 +66,7 @@ fn serve(
         "200 OK"
     };
     drop(state);
+    std::thread::sleep(delay);
     let body = body.to_string();
     write!(tls, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).ok()?;
     tls.conn.send_close_notify();
@@ -131,6 +136,11 @@ fn main() {
             }
             ["revoke", token] => {
                 state.lock().unwrap().revoked.insert(token.into());
+                "ok".into()
+            }
+            ["slow", milliseconds] => {
+                let delay = Duration::from_millis(milliseconds.parse().unwrap());
+                state.lock().unwrap().delay = delay;
                 "ok".into()
             }
             ["down", value] => {
