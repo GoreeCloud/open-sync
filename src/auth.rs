@@ -5,9 +5,9 @@
 //! one call first. Authentication only says who is calling: the gateway's grant
 //! snapshot, epoch and bootstrap rules still decide what the caller may do.
 use crate::gateway::{
-    Cursor, Gateway, GatewayError, QueuedBatch, ScopedPage, Session, StorageBackend,
+    Cursor, Gateway, GatewayError, Position, QueuedBatch, Session, StorageBackend,
 };
-use crate::{Collection, Mutation, Principal, Receipt};
+use crate::{Collection, Mutation, Page, Principal, Receipt};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Access {
@@ -65,6 +65,13 @@ impl From<GatewayError> for RequestError {
     }
 }
 
+/// A page and where the caller's next pull starts.
+#[derive(Debug, Eq, PartialEq)]
+pub struct CallerPage {
+    pub page: Page,
+    pub next: Position,
+}
+
 pub struct AuthenticatedGateway<B: StorageBackend, A: Authenticator> {
     gateway: Gateway<B>,
     authenticator: A,
@@ -78,6 +85,9 @@ impl<B: StorageBackend, A: Authenticator> AuthenticatedGateway<B, A> {
     }
 
     // --- Trusted supervisor -------------------------------------------------
+    pub fn is_open(&self) -> bool {
+        self.gateway.is_open()
+    }
     pub fn begin_recovery(&mut self) {
         self.gateway.begin_recovery();
     }
@@ -116,20 +126,26 @@ impl<B: StorageBackend, A: Authenticator> AuthenticatedGateway<B, A> {
         &mut self,
         credentials: &A::Credentials,
         c: &Collection,
-        cursor: &Cursor,
+        at: &Position,
     ) -> Result<(), RequestError> {
         let s = self.session(credentials, Access::Read)?;
-        Ok(self.gateway.acknowledge_bootstrap(&s, c, cursor)?)
+        let cursor = Cursor::resume(&s, c, at);
+        Ok(self.gateway.acknowledge_bootstrap(&s, c, &cursor)?)
     }
     pub fn pull(
         &mut self,
         credentials: &A::Credentials,
         c: &Collection,
-        cursor: Option<&Cursor>,
+        from: Option<&Position>,
         limit: usize,
-    ) -> Result<ScopedPage, RequestError> {
+    ) -> Result<CallerPage, RequestError> {
         let s = self.session(credentials, Access::Read)?;
-        Ok(self.gateway.pull(&s, c, cursor, limit)?)
+        let cursor = from.map(|at| Cursor::resume(&s, c, at));
+        let found = self.gateway.pull(&s, c, cursor.as_ref(), limit)?;
+        Ok(CallerPage {
+            next: found.next.position(),
+            page: found.page,
+        })
     }
     /// `epoch` is the one the work was queued under, not the current one.
     pub fn push(
@@ -322,5 +338,37 @@ mod tests {
         assert_eq!(g.admit(grant("d3")), Err(GatewayError::Closed));
         g.reconcile(2, vec![grant("d1")]).unwrap();
         g.admit(grant("d2")).unwrap();
+    }
+    #[test]
+    fn a_position_works_only_where_and_when_it_was_given() {
+        let mut g = open(&["d1", "d2"]);
+        let refused = |e| Err(RequestError::Gateway(e));
+        assert!(g.is_open());
+        ready(&mut g, "a/d1");
+        g.push(&"a/d1", 1, &c(), vec![m("one", 0)]).unwrap();
+        let mine = g.pull(&"a/d1", &c(), None, 1).unwrap().next;
+        assert_eq!((mine.epoch, mine.position), (1, 1));
+        assert!(g.pull(&"a/d1", &c(), Some(&mine), 1).is_ok());
+        for wrong in [Position { epoch: 0, ..mine }, Position { epoch: 2, ..mine }] {
+            let found = g.pull(&"a/d1", &c(), Some(&wrong), 1);
+            assert_eq!(found, refused(GatewayError::StaleEpoch));
+        }
+        let guessed = Position {
+            generation: mine.generation + 1,
+            ..mine
+        };
+        let found = g.pull(&"a/d1", &c(), Some(&guessed), 1);
+        assert_eq!(found, refused(GatewayError::InvalidCursor));
+        // Catching up can only be confirmed at the end that was really reached.
+        let half = g.pull(&"a/d2", &c(), None, 1).unwrap().next;
+        for position in [0, 2] {
+            assert_eq!(
+                g.acknowledge_bootstrap(&"a/d2", &c(), &Position { position, ..half }),
+                refused(GatewayError::BootstrapRequired).map(|_: CallerPage| ())
+            );
+        }
+        g.acknowledge_bootstrap(&"a/d2", &c(), &half).unwrap();
+        g.begin_recovery();
+        assert!(!g.is_open());
     }
 }

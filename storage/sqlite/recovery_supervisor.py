@@ -71,19 +71,24 @@ def fence_status(value):
         raise FenceUncertain
     return FenceStatus(value["instance"],value["epoch"],value["open_here"])
 
+def trusted_program(program):
+    """An absolute path to a program that no other user can replace."""
+    program=Path(program)
+    info=program.lstat()
+    if (not program.is_absolute() or not stat.S_ISREG(info.st_mode)
+            or info.st_uid not in (0,os.getuid()) or info.st_mode&0o022):
+        raise PermissionError("trusted program required")
+    return str(program)
+
 class FenceCommand:
     """Runs the reviewed open-sync-fence program; it holds the recovery login."""
     ERRORS={2:FenceUnqualified,3:FenceRefused,4:FenceUncertain,5:FenceWrongInstance}
 
     def __init__(self,program,socket,database,login,port=5432,deadline=10):
-        program=Path(program)
-        info=program.lstat()
-        if (not program.is_absolute() or not stat.S_ISREG(info.st_mode)
-                or info.st_uid not in (0,os.getuid()) or info.st_mode&0o022):
-            raise PermissionError("trusted fence program required")
+        program=trusted_program(program)
         if not integer(deadline,1) or deadline>60:
             raise ValueError("invalid fence deadline")
-        self._argv=[str(program),"--socket",str(socket),"--port",str(port),
+        self._argv=[program,"--socket",str(socket),"--port",str(port),
                     "--database",database,"--login",login,"--deadline",str(deadline)]
         self._timeout=deadline+5
 

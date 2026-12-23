@@ -90,6 +90,36 @@ pub struct Cursor {
     generation: u64,
 }
 
+/// The part of a cursor that a client keeps between calls. It carries no scope
+/// and grants nothing: it is only ever applied to the caller's own device and
+/// collection, where the epoch and generation must still match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Position {
+    pub epoch: u64,
+    pub generation: u64,
+    pub position: u64,
+}
+impl Cursor {
+    pub(crate) fn position(&self) -> Position {
+        Position {
+            epoch: self.epoch,
+            generation: self.generation,
+            position: self.position,
+        }
+    }
+    pub(crate) fn resume(s: &Session, c: &Collection, at: &Position) -> Self {
+        Self {
+            instance: s.instance.clone(),
+            account: s.account.clone(),
+            device: s.device.clone(),
+            collection: c.clone(),
+            epoch: at.epoch,
+            position: at.position,
+            generation: at.generation,
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct ScopedPage {
     pub page: Page,
@@ -188,6 +218,12 @@ impl<B: StorageBackend> Gateway<B> {
             generation: 0,
             revoked: BTreeSet::new(),
         })
+    }
+
+    /// False before the first reconciliation, during a recovery, and for good
+    /// once storage reports that a newer epoch owns it.
+    pub fn is_open(&self) -> bool {
+        self.active
     }
 
     /// Close first and discard old grants. Only a strictly newer epoch may reopen.

@@ -66,7 +66,9 @@ A refused state changes nothing and is never repaired automatically. `authority-
 
 **Commands.** `status` and `lock-out` are available on the command line. `lock-out` stops every gateway and leaves the database closed. Admitting a gateway needs its admission key and is a library call, `RecoverySupervisor.recover`.
 
-**Limits.** The witness and ledger use format 2, which also holds [approved devices](#approved-devices). A format 1 ledger is refused; none was ever deployed. Trusted local supervisor only. It does not authenticate the operator, and there is no production gateway launcher or key custody.
+**Launcher.** [`gateway_launcher.py`](../gateway/README.md) runs the recovery and then one gateway program, and stops it when a newer epoch appears.
+
+**Limits.** The witness and ledger use format 2, which also holds [approved devices](#approved-devices). A format 1 ledger is refused; none was ever deployed. Trusted local supervisor only. It does not authenticate the operator, and there is no production deployment or key custody.
 
 ## Approved devices
 
@@ -89,4 +91,4 @@ python3 -B storage/sqlite/recovery_supervisor.py remove-device OPTIONS --account
 
 `OPTIONS` are the same as for `status`. `devices` prints the list and one record for every change ever made. `remove-device` leaves the database closed until a full recovery runs. If a removal is interrupted after it was recorded, run recovery without repeating it.
 
-**Limits.** The operator is not authenticated and must check the digest with the device's owner. The change record is for people; it is not tamper evidence. PostgreSQL keeps its own grants, which must be changed separately. There is no enrollment screen, and no launcher passes the list to a running gateway yet.
+**Limits.** The operator is not authenticated and must check the digest with the device's owner. The change record is for people; it is not tamper evidence. PostgreSQL keeps its own grants, which must be changed separately. There is no enrollment screen.

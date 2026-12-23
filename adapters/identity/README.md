@@ -1,6 +1,6 @@
 # GoreeCloud Identity adapter
 
-**Internal document revision:** rev.4
+**Internal document revision:** rev.5
 
 **Last edited:** 2026-12-22
 
@@ -41,7 +41,7 @@ Signing keys are cached for five minutes. An unknown key ID causes at most one d
 
 ## Limits
 
-- Devices are approved with an operator command. There is no enrollment screen, and nothing passes a new list to a running gateway yet.
+- Devices are approved with an operator command. There is no enrollment screen. The [gateway program](../../gateway/README.md) receives new approvals while it runs.
 - A device secret is a bearer secret: anyone who copies it and also has a live token can act as that device. It stands in until Identity defines sender-bound tokens.
 - Keys and secrets are not wiped from memory after use. A new key file is read only at a restart.
 - Shared accounts, service accounts, intermediaries and sender-bound tokens are refused.

@@ -21,7 +21,8 @@ local test pipes. A separate disposable PostgreSQL contract is also exercised
 through a fixture-only Rust process bridge. This is not a native database
 driver, authenticated network transport or application SDK. Experimental
 [PostgreSQL](adapters/postgres/README.md) and
-[Identity sign-in](adapters/identity/README.md) adapters are tested separately.
+[Identity sign-in](adapters/identity/README.md) adapters are joined in one
+local [gateway program](gateway/README.md).
 
 The integrated reference includes instance/scope-bound state,
 epoch-bound bootstrap and dispatch, exact receipt/retry and conflict handling,
