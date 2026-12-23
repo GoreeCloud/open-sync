@@ -10,8 +10,8 @@
 //! the exact original batch, which the database resolves by mutation ID.
 use open_sync_core::gateway::StorageBackend;
 use open_sync_core::{
-    Collection, Error, Event, Mutation, Operation, Page, Principal, Receipt, MAX_BATCH,
-    MAX_COLLECTION_EVENTS, MAX_PAGE, MAX_PAYLOAD,
+    Collection, Error, Event, Mutation, Operation, Page, Principal, Receipt, MAX_BATCH, MAX_PAGE,
+    MAX_PAYLOAD, MAX_POSITION,
 };
 use std::fmt;
 use std::future::Future;
@@ -335,11 +335,11 @@ fn valid_id(s: &str) -> bool {
 fn cell<'a, T: FromSql<'a>>(row: &'a Row, i: usize) -> Result<T, Error> {
     row.try_get(i).map_err(|_| Error::BackendUncertain)
 }
-/// Cursors and revisions are both bounded by the collection history limit.
+/// Cursors and revisions are both bounded by the last possible position.
 fn history(value: i64) -> Result<u64, Error> {
     u64::try_from(value)
         .ok()
-        .filter(|v| *v <= MAX_COLLECTION_EVENTS as u64)
+        .filter(|v| *v <= MAX_POSITION)
         .ok_or(Error::BackendUncertain)
 }
 
@@ -379,12 +379,7 @@ fn conflict(detail: &str, batch: &[Mutation]) -> Option<Error> {
     let object = value.as_object().filter(|o| o.len() == 4)?;
     let id = object.get("mutation_id")?.as_str()?;
     let record = object.get("record")?.as_str()?;
-    let number = |key: &str| {
-        object
-            .get(key)?
-            .as_u64()
-            .filter(|v| *v <= MAX_COLLECTION_EVENTS as u64)
-    };
+    let number = |key: &str| object.get(key)?.as_u64().filter(|v| *v <= MAX_POSITION);
     let current_revision = number("current_revision")?;
     let committed_revision = number("committed_revision")?;
     let sent = batch.iter().find(|m| m.id == id)?;
@@ -471,14 +466,8 @@ fn page(rows: &[Row], after: u64, limit: usize) -> Result<Page, Error> {
     // An empty page is one header row whose event columns are all NULL.
     let empty = cell::<Option<i64>>(first, 2)?.is_none();
     let rows = if empty { &rows[1..] } else { rows };
-    if rows.len() > limit
-        || after.checked_add(rows.len() as u64) != Some(next_cursor)
-        || (has_more && rows.is_empty())
-    {
-        return Err(Error::BackendUncertain);
-    }
     let mut events = Vec::with_capacity(rows.len());
-    for (expected, row) in (after + 1..).zip(rows) {
+    for row in rows {
         let cursor = history(cell(row, 2)?)?;
         let record: String = cell(row, 3)?;
         let revision = history(cell(row, 4)?)?;
@@ -490,12 +479,7 @@ fn page(rows: &[Row], after: u64, limit: usize) -> Result<Page, Error> {
             ("delete", None) => Operation::Delete,
             _ => return Err(Error::BackendUncertain),
         };
-        if cursor != expected
-            || !valid_id(&record)
-            || revision == 0
-            || revision > cursor
-            || schema != 1
-        {
+        if !valid_id(&record) || schema != 1 {
             return Err(Error::BackendUncertain);
         }
         events.push(Event {
@@ -506,11 +490,14 @@ fn page(rows: &[Row], after: u64, limit: usize) -> Result<Page, Error> {
             operation,
         });
     }
-    Ok(Page {
+    let page = Page {
         events,
         next_cursor,
         has_more,
-    })
+    };
+    page.follows(after, limit)
+        .then_some(page)
+        .ok_or(Error::BackendUncertain)
 }
 
 impl StorageBackend for PostgresBackend {
@@ -571,7 +558,7 @@ impl StorageBackend for PostgresBackend {
         if limit == 0 || limit > MAX_PAGE {
             return Err(Error::Invalid);
         }
-        if after > MAX_COLLECTION_EVENTS as u64 {
+        if after > MAX_POSITION {
             return Err(Error::InvalidCursor);
         }
         let position = i64::try_from(after).map_err(|_| Error::InvalidCursor)?;
@@ -658,7 +645,7 @@ mod tests {
             detail("one", "r", "1", "1"),
             detail("one", "r", "-1", "0"),
             detail("one", "r", "1.5", "0"),
-            detail("one", "r", "9999", "0"),
+            detail("one", "r", "4503599627370496", "0"),
             "{}".into(),
             "not json".into(),
         ] {
@@ -687,7 +674,7 @@ mod tests {
             vec![(0, 1)],
             vec![(1, 2)],
             vec![(-1, 1)],
-            vec![(2049, 1)],
+            vec![(1 << 52, 1)],
         ] {
             assert_eq!(receipts(&bad, &batch), Err(Error::BackendUncertain));
         }

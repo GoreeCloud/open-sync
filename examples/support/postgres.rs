@@ -1,8 +1,8 @@
 //! Disposable PostgreSQL conformance adapter only. Not a native driver or service.
 use open_sync_core::gateway::StorageBackend;
 use open_sync_core::{
-    Collection, Error, Event, Mutation, Operation, Page, Principal, Receipt, MAX_BATCH,
-    MAX_COLLECTION_EVENTS, MAX_PAGE, MAX_PAYLOAD,
+    Collection, Error, Event, Mutation, Operation, Page, Principal, Receipt, MAX_BATCH, MAX_PAGE,
+    MAX_PAYLOAD, MAX_POSITION,
 };
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -48,7 +48,7 @@ fn unhex(s: &str) -> Result<Vec<u8>, Error> {
 fn num(s: &str) -> Result<u64, Error> {
     s.parse::<u64>()
         .ok()
-        .filter(|v| *v <= MAX_COLLECTION_EVENTS as u64)
+        .filter(|v| *v <= MAX_POSITION)
         .ok_or(Error::BackendUncertain)
 }
 fn error(lines: &[&str]) -> Error {
@@ -171,20 +171,11 @@ fn page(text: &str, after: u64, limit: usize) -> Result<Page, Error> {
         ),
         _ => return Err(error(&lines)),
     };
-    if lines.len() - 1 > limit
-        || after.checked_add((lines.len() - 1) as u64) != Some(next_cursor)
-        || (has_more && (lines.len() == 1 || next_cursor == MAX_COLLECTION_EVENTS as u64))
-    {
-        return Err(Error::BackendUncertain);
-    }
     let mut events = Vec::new();
-    for (i, line) in lines[1..].iter().enumerate() {
+    for line in &lines[1..] {
         match line.split('|').collect::<Vec<_>>().as_slice() {
             ["e", cursor, record, rev, "1", op, body] if valid_id(record) => {
                 let (cursor, revision) = (num(cursor)?, num(rev)?);
-                if cursor != after + i as u64 + 1 || revision == 0 {
-                    return Err(Error::BackendUncertain);
-                }
                 let operation = match (*op, *body) {
                     ("put", b) => Operation::Put(unhex(b)?),
                     ("delete", "-") => Operation::Delete,
@@ -201,11 +192,14 @@ fn page(text: &str, after: u64, limit: usize) -> Result<Page, Error> {
             _ => return Err(Error::BackendUncertain),
         }
     }
-    Ok(Page {
+    let page = Page {
         events,
         next_cursor,
         has_more,
-    })
+    };
+    page.follows(after, limit)
+        .then_some(page)
+        .ok_or(Error::BackendUncertain)
 }
 impl FixtureBackend {
     pub fn new(cid: String) -> Self {
@@ -326,7 +320,7 @@ impl StorageBackend for FixtureBackend {
         if limit == 0 || limit > MAX_PAGE {
             return Err(Error::Invalid);
         }
-        if after > MAX_COLLECTION_EVENTS as u64 {
+        if after > MAX_POSITION {
             return Err(Error::InvalidCursor);
         }
         let e = self.bound()?;
@@ -357,8 +351,17 @@ mod tests {
         assert_eq!(error(&["conflict|m|r|1|2"]), Error::BackendUncertain);
         assert_eq!(error(&["retry"]), Error::RetryTransaction);
         assert_eq!(error(&["stale"]), Error::StaleEpoch);
+        assert!(page("page|2|false\ne|2|r|1|1|put|01", 0, 1).is_ok());
+        for bad in [
+            "page|3|false\ne|2|r|1|1|put|01",
+            "page|1|false\ne|1|r|2|1|put|01",
+            "page|2|true",
+            "page|2|false",
+        ] {
+            assert_eq!(page(bad, 0, 1), Err(Error::BackendUncertain), "{bad}");
+        }
         assert_eq!(
-            page("page|2|false\ne|2|r|1|1|put|01", 0, 1),
+            page("page|2|false\ne|2|r|1|1|put|01", 2, 1),
             Err(Error::BackendUncertain)
         );
         assert_eq!(

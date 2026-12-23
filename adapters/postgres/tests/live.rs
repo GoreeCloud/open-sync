@@ -202,9 +202,12 @@ fn commits_replays_conflicts_and_pages_match_the_contract() {
         b.push(&q, &c, &more).unwrap(),
         vec![receipt(2, 2), receipt(3, 3), receipt(4, 1)]
     );
-    let page = b.pull(&p, &c, 1, 2).unwrap();
-    assert!(page.has_more && page.next_cursor == 3 && page.events.len() == 2);
-    assert_eq!(page.events[1].operation, Operation::Delete);
+    // Positions 1 and 2 held versions of the record that is now deleted.
+    assert_eq!(f.events("native-contract"), "2");
+    let page = b.pull(&p, &c, 1, 1).unwrap();
+    assert!(page.has_more && page.next_cursor == 3 && page.events.len() == 1);
+    assert_eq!(page.events[0].operation, Operation::Delete);
+    assert_eq!(b.pull(&p, &c, 0, 1).unwrap(), page);
     let last = b.pull(&p, &c, 3, 2).unwrap();
     assert!(!last.has_more && last.next_cursor == 4);
     assert_eq!(last.events[0].operation, Operation::Put(vec![7; 3]));
@@ -365,7 +368,48 @@ fn server_crash_is_uncertain_and_exact_retry_is_idempotent() {
     f.start();
     assert_eq!(b.push(&p, &c, &first).unwrap(), vec![receipt(1, 1)]);
     assert_eq!(b.push(&p, &c, &second).unwrap(), vec![receipt(2, 2)]);
-    assert_eq!(f.events("native-crash"), "2");
+    assert_eq!(f.events("native-crash"), "1");
+    assert_eq!(b.pull(&p, &c, 0, 2).unwrap().events[0].revision, 2);
+}
+
+#[test]
+#[ignore = "needs the disposable database from test.sh"]
+fn replacing_a_record_never_fills_up_and_an_absent_device_catches_up() {
+    let f = Fixture::new();
+    let (p, q, c) = f.account("native-forget");
+    let mut b = f.backend();
+    let batch = |n: u64| -> Vec<_> {
+        (n * 32..n * 32 + 32)
+            .map(|i| put(&format!("m{i}"), i, i as u8))
+            .collect()
+    };
+    let gone = |id, base, op| m(id, "gone", base, op);
+    b.push(&q, &c, &[gone("a", 0, Operation::Put(vec![1]))])
+        .unwrap();
+    b.push(&q, &c, &[gone("b", 1, Operation::Delete)]).unwrap();
+    for n in 0..66 {
+        let last = b.push(&p, &c, &batch(n)).unwrap();
+        assert_eq!(last[31], receipt(n * 32 + 34, n * 32 + 32));
+        // The whole last batch can be retried, whatever has been replaced since.
+        assert_eq!(b.push(&p, &c, &batch(n)).unwrap(), last);
+    }
+    assert_eq!(f.events("native-forget"), "2");
+    assert_eq!(
+        b.push(&p, &c, &batch(0)),
+        Err(Error::Conflict {
+            mutation_id: "m0".into(),
+            record: "r".into(),
+            current_revision: 2112,
+            committed_revision: 2112,
+        })
+    );
+    let page = b.pull(&q, &c, 1, 100).unwrap();
+    assert!(!page.has_more && page.next_cursor == 2114 && page.events.len() == 2);
+    assert_eq!(page.events[0].operation, Operation::Delete);
+    assert_eq!(page.events[1].revision, 2112);
+    // The other device's only receipts are far older and still there.
+    let kept = b.push(&q, &c, &[gone("b", 1, Operation::Delete)]);
+    assert_eq!(kept.unwrap(), vec![receipt(2, 2)]);
 }
 
 #[test]

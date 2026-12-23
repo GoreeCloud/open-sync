@@ -199,9 +199,10 @@ fence, independent physical custody, or the lifetime of an external gateway.
 
 ### Receipt history bounds
 
-The synthetic Rust and PostgreSQL reference histories cap each collection at
-2,048 events. Each event increases exactly one record revision by one, so a
-valid receipt satisfies 1 <= revision <= cursor <= 2048. The SQLite ACK
+Each change increases exactly one record revision by one, so a valid receipt
+satisfies 1 <= revision <= cursor <= 2^52 - 1, the last possible position.
+A collection holds at most 2,048 records and forgets replaced versions; see
+the [rules](../../docs/PROTOCOL.md#forgetting-replaced-versions). The SQLite ACK
 admission and continuity snapshot now share this check. A malformed batch is
 refused before receipt persistence; its exact pending dispatch remains
 available for retry. An impossible retained receipt prevents a locally-settled
@@ -211,17 +212,27 @@ This is reference protocol consistency, not authenticated receipt provenance
 or proof of convergence. Production history retention and cursor formats
 require a separately qualified contract.
 
+### Changes held (schema v6)
+
+Positions can skip versions that the server has forgotten, so between two
+pages a client may hold fewer changes than its position. Version 6 stores the
+number it does hold. The revisions of all stored records must add up to it at
+any time, so a lost or altered record is still noticed at once. On the last
+page the number must equal the position. A version 1-5 file is upgraded only
+if it passes its own older check, where both were always equal. Older code
+refuses a version 6 file.
+
 ### Durable replica and staging shape validation
 
 Before reopening, publishing, dispatching, exposing a snapshot or advancing
 recovery state, the reference validates both record tables inside the same
 transaction. Record identifiers must be nonempty ASCII protocol identifiers;
 each live row must contain a nonempty BLOB of at most 65,536 bytes, and a
-tombstone must contain NULL. Revision counts remain bounded by the reference
-history; duplicate records, oversized aggregate payloads (8 MiB per table)
+tombstone must contain NULL. Revisions remain bounded by the last possible
+position; duplicate records, oversized aggregate payloads (8 MiB per table)
 and unexpected inactive staging rows fail closed. The previous complete
 replica may remain hidden during a new bootstrap, while only the active
-prefix must match the current checkpoint. Valid maximum-sized snapshots and
+prefix must match the changes held. Valid maximum-sized snapshots and
 tombstones remain supported.
 
 The checks use SQLite metadata, predicates and aggregates without returning

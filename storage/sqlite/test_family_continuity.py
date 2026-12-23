@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from queue_store import Queue, MAX_EVENTS
+from queue_store import Queue, MAX_POSITION
 from test_queue import SCOPE, m
 
 
@@ -184,7 +184,7 @@ class FamilyContinuityTests(unittest.TestCase):
         token,_=self.q.issue_attempt(1)
         self.q.acknowledge(SCOPE,1,[("one",3,3)],attempt=token)
         self.ready()
-        for cursor in (2,MAX_EVENTS+1):
+        for cursor in (2,MAX_POSITION+1):
             with self.subTest(cursor=cursor):
                 self.q.db.execute("UPDATE queue SET receipt_cursor=?",(cursor,))
                 before=self.path.read_bytes()

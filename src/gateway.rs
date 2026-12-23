@@ -442,19 +442,10 @@ impl<B: StorageBackend> Gateway<B> {
             .backend
             .pull(&p, c, after, limit)
             .map_err(|e| self.backend_error(e))?;
-        // A faulty backend must not manufacture readiness or skip history.
-        let expected = after
-            .checked_add(page.events.len() as u64)
-            .ok_or(GatewayError::InvalidCursor)?;
-        if page.events.len() > limit
-            || page.next_cursor != expected
-            || page
-                .events
-                .iter()
-                .enumerate()
-                .any(|(i, e)| e.cursor != after + i as u64 + 1)
-            || (page.has_more && page.events.is_empty())
-        {
+        // A faulty backend must not manufacture readiness or go back. Positions may
+        // skip replaced versions, so only the client, which holds every record, can
+        // prove that nothing current was left out.
+        if !page.follows(after, limit) {
             return Err(GatewayError::InvalidCursor);
         }
         if !ready {
@@ -756,14 +747,14 @@ mod tests {
         let mut engine = Engine::default();
         let mut second = m();
         second.id = "two".into();
-        second.base_revision = 1;
+        second.record = "other".into();
         engine.push(&principal, &c, &[m(), second]).unwrap();
         let mut g = Gateway::new(engine, "fixture-instance", 0).unwrap();
         g.reconcile(1, vec![principal]).unwrap();
         let s = g.synthetic_session("a", "d").unwrap();
         let mut fresh = m();
         fresh.id = "three".into();
-        fresh.base_revision = 2;
+        fresh.base_revision = 1;
         let batch = QueuedBatch::synthetic(&s, &c, vec![fresh]).unwrap();
         assert_eq!(g.push(&s, &c, &batch), Err(GatewayError::BootstrapRequired));
         let first = g.pull(&s, &c, None, 1).unwrap();
@@ -854,7 +845,7 @@ mod tests {
         let mut store = Engine::default();
         let mut second = m();
         second.id = "two".into();
-        second.base_revision = 1;
+        second.record = "other".into();
         store.push(&principal, &c, &[m(), second]).unwrap();
         let mut g = Gateway::new(store, "fixture-instance", 0).unwrap();
         g.reconcile(1, vec![principal]).unwrap();
@@ -907,5 +898,62 @@ mod tests {
             Gateway::new(Engine::default(), "", 0),
             Err(GatewayError::InvalidInstance)
         ));
+    }
+
+    /// Storage that answers every pull with one prepared page.
+    struct Scripted(crate::Page);
+    impl StorageBackend for Scripted {
+        fn bind_epoch(&mut self, _: &str, _: u64) -> Result<(), Error> {
+            Ok(())
+        }
+        fn push(
+            &mut self,
+            _: &Principal,
+            _: &Collection,
+            _: &[Mutation],
+        ) -> Result<Vec<Receipt>, Error> {
+            Err(Error::BackendUncertain)
+        }
+        fn pull(
+            &mut self,
+            _: &Principal,
+            _: &Collection,
+            _: u64,
+            _: usize,
+        ) -> Result<crate::Page, Error> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn storage_that_goes_back_or_jumps_ahead_is_refused() {
+        let c = c("browser");
+        let event = |cursor| crate::Event {
+            cursor,
+            record: "r".into(),
+            revision: 1,
+            schema_version: 1,
+            operation: Operation::Delete,
+        };
+        for (cursors, next_cursor, has_more, fine) in [
+            (vec![7, 9], 9, true, true),
+            (vec![9, 7], 7, false, false),
+            (vec![7, 7], 7, false, false),
+            (vec![7], 9, false, false),
+            (vec![], 1, false, false),
+            (vec![], 0, true, false),
+        ] {
+            let page = crate::Page {
+                events: cursors.into_iter().map(event).collect(),
+                next_cursor,
+                has_more,
+            };
+            let mut g = Gateway::new(Scripted(page), "fixture-instance", 0).unwrap();
+            g.reconcile(1, vec![p("a", "d", vec![c.clone()])]).unwrap();
+            let s = g.synthetic_session("a", "d").unwrap();
+            let answer = g.pull(&s, &c, None, 10);
+            assert_eq!(answer.is_ok(), fine, "{answer:?}");
+            assert_eq!(g.bootstrap.is_empty(), !fine);
+        }
     }
 }

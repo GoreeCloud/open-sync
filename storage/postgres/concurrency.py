@@ -140,7 +140,8 @@ def main():
                 push("d2", mutation("m5", "r", 2, "05")), "rollback", None, "ROLLBACK;")
     assert json.loads(b) == [{"cursor": 3, "revision": 3}]
     assert sql("SELECT count(*) FROM open_sync.receipts WHERE mutation_id='m4';") == "0"
-    assert sql("SELECT count(*) FROM open_sync.events e JOIN open_sync.scopes s ON s.id=e.scope_id WHERE s.account='race';") == "3"
+    assert sql("SELECT count(*) FROM open_sync.events e JOIN open_sync.scopes s ON s.id=e.scope_id WHERE s.account='race';") == "1"
+    assert sql("SELECT cursor FROM open_sync.scopes WHERE account='race';") == "3"
     # Revocation committed before a waiting push: lock grant row explicitly.
     admin = contender = None
     try:
