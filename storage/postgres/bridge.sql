@@ -4,7 +4,7 @@ CREATE SCHEMA fixture_bridge;
 REVOKE ALL ON SCHEMA fixture_bridge FROM PUBLIC;
 GRANT USAGE ON SCHEMA fixture_bridge TO open_sync_gateway;
 -- Disposable fixture only: restart epoch numbering for the client scenarios.
-UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL,instance=NULL;
+UPDATE open_sync.recovery_fence SET epoch=0,grants_epoch=0,origin=NULL,instance=NULL;
 CREATE FUNCTION fixture_bridge.bind(i text,e bigint)
 RETURNS SETOF text LANGUAGE plpgsql SECURITY INVOKER
 SET search_path=pg_catalog,open_sync,pg_temp AS $$

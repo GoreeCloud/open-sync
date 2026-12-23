@@ -65,6 +65,9 @@ CREATE TABLE recovery_fence (
     epoch bigint NOT NULL CHECK (epoch >= 0),
     origin text,
     instance text CHECK (instance ~ '^[A-Za-z0-9_.-]{1,96}$'),
+    -- The epoch whose complete grants are in place. Until it catches up with
+    -- epoch, nobody is admitted.
+    grants_epoch bigint NOT NULL DEFAULT 0 CHECK (grants_epoch BETWEEN 0 AND epoch),
     CHECK ((epoch = 0) = (origin IS NULL) AND (epoch = 0) = (instance IS NULL))
 );
 INSERT INTO recovery_fence(epoch) VALUES (0);
@@ -85,9 +88,57 @@ DECLARE f recovery_fence%ROWTYPE;
 BEGIN
     SELECT * INTO f FROM recovery_fence FOR SHARE;
     IF NOT FOUND OR p_epoch IS NULL OR p_epoch < 1 OR f.epoch IS DISTINCT FROM p_epoch
+        OR f.origin IS DISTINCT FROM database_origin() OR f.grants_epoch <> p_epoch THEN
+        RAISE EXCEPTION 'stale epoch' USING ERRCODE='GC003';
+    END IF;
+END $$;
+
+-- Recovery authority only. Sets the complete grants of the epoch it just opened,
+-- as [account, device, app, profile, collection] rows, and only then admits
+-- gateways. Within one epoch it can be repeated and can add grants, but never
+-- take one away: that needs a new epoch, which locks out running gateways.
+-- Rows of removed grants stay, inactive, because receipts refer to them.
+CREATE FUNCTION set_grants(p_instance text, p_epoch bigint, p_grants jsonb) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+DECLARE f recovery_fence%ROWTYPE; bad boolean;
+BEGIN
+    LOCK TABLE recovery_fence IN EXCLUSIVE MODE;
+    SELECT * INTO f FROM recovery_fence FOR UPDATE;
+    IF f.instance IS DISTINCT FROM p_instance AND f.epoch > 0 THEN
+        RAISE EXCEPTION 'wrong instance' USING ERRCODE='GC004';
+    END IF;
+    IF NOT FOUND OR p_epoch IS NULL OR p_epoch < 1 OR f.epoch <> p_epoch
         OR f.origin IS DISTINCT FROM database_origin() THEN
         RAISE EXCEPTION 'stale epoch' USING ERRCODE='GC003';
     END IF;
+    IF p_grants IS NULL OR jsonb_typeof(p_grants) <> 'array' OR jsonb_array_length(p_grants) > 4096 THEN
+        RAISE EXCEPTION 'invalid grants' USING ERRCODE='22023';
+    END IF;
+    SELECT bool_or(CASE WHEN jsonb_typeof(g) <> 'array' THEN true
+        ELSE jsonb_array_length(g) <> 5 OR EXISTS (SELECT 1 FROM jsonb_array_elements(g) v
+            WHERE jsonb_typeof(v) <> 'string' OR v #>> '{}' !~ '^[A-Za-z0-9_.-]{1,96}$') END)
+        OR count(*) <> count(DISTINCT g) INTO bad FROM jsonb_array_elements(p_grants) g;
+    IF bad THEN
+        RAISE EXCEPTION 'invalid grants' USING ERRCODE='22023';
+    END IF;
+    -- Lock order stays fence, scope, grant.
+    INSERT INTO scopes(account, app, profile, collection)
+        SELECT DISTINCT g->>0, g->>2, g->>3, g->>4 FROM jsonb_array_elements(p_grants) g
+        ON CONFLICT DO NOTHING;
+    UPDATE grants t SET active = false FROM scopes s
+        WHERE s.id = t.scope_id AND t.active
+            AND jsonb_build_array(s.account, t.device, s.app, s.profile, s.collection)
+                NOT IN (SELECT jsonb_array_elements(p_grants));
+    IF FOUND AND f.grants_epoch = p_epoch THEN
+        -- Rolls back the whole call.
+        RAISE EXCEPTION 'grants removed within one epoch' USING ERRCODE='22023';
+    END IF;
+    INSERT INTO grants(scope_id, device)
+        SELECT s.id, g->>1 FROM jsonb_array_elements(p_grants) g
+        JOIN scopes s ON (s.account, s.app, s.profile, s.collection) = (g->>0, g->>2, g->>3, g->>4)
+        ON CONFLICT (scope_id, device) DO UPDATE SET active = true WHERE NOT grants.active;
+    UPDATE recovery_fence SET grants_epoch = p_epoch WHERE grants_epoch <> p_epoch;
+    RETURN p_epoch;
 END $$;
 
 -- Recovery authority only. The table lock waits for every admitted transaction
@@ -240,9 +291,11 @@ BEGIN
     RETURN jsonb_build_object('events',page,'next_cursor',next_cursor,'has_more',next_cursor<s.cursor);
 END $$;
 -- Recovery authority only; takes no lock and reveals no synchronized data.
-CREATE FUNCTION recovery_fence_status(OUT instance text, OUT epoch bigint, OUT open_here boolean)
+CREATE FUNCTION recovery_fence_status(OUT instance text, OUT epoch bigint, OUT open_here boolean,
+                                      OUT granted boolean)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
-    SELECT f.instance, f.epoch, coalesce(f.origin = database_origin(), false) FROM recovery_fence f
+    SELECT f.instance, f.epoch, coalesce(f.origin = database_origin(), false),
+        f.epoch > 0 AND f.grants_epoch = f.epoch FROM recovery_fence f
 $$;
 
 -- The only routines a gateway may call. The unfenced ones stay owner-only.
@@ -277,5 +330,6 @@ GRANT EXECUTE ON FUNCTION confirm_epoch(text,bigint) TO open_sync_gateway;
 GRANT EXECUTE ON FUNCTION fenced_push(bigint,text,text,text,text,text,jsonb) TO open_sync_gateway;
 GRANT EXECUTE ON FUNCTION fenced_pull(bigint,text,text,text,text,text,bigint,integer) TO open_sync_gateway;
 GRANT EXECUTE ON FUNCTION advance_recovery_epoch(text,bigint) TO open_sync_recovery;
+GRANT EXECUTE ON FUNCTION set_grants(text,bigint,jsonb) TO open_sync_recovery;
 GRANT EXECUTE ON FUNCTION recovery_fence_status() TO open_sync_recovery;
 COMMIT;

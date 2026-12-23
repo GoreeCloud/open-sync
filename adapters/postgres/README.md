@@ -1,8 +1,8 @@
 # Native PostgreSQL adapter
 
-**Internal document revision:** rev.3
+**Internal document revision:** rev.4
 
-**Last edited:** 2026-12-22
+**Last edited:** 2026-12-23
 
 Experimental native `StorageBackend` for the Open Sync recovery gateway. It speaks the PostgreSQL protocol through [tokio-postgres](https://github.com/rust-postgres/rust-postgres) and calls only the three fenced gateway routines in [`storage/postgres/schema.sql`](../../storage/postgres/schema.sql). It is tested with synthetic data against disposable databases. It is not deployed, and it is not an authentication, consent or encryption layer.
 
@@ -24,7 +24,7 @@ GRANT open_sync_gateway TO open_sync_native;
 
 ## Recovery fence program
 
-`open-sync-fence` lets the recovery authority inspect or advance the fence over the same kind of private local socket. It uses its own login, which must belong to `open_sync_recovery` and to no other Open Sync role.
+`open-sync-fence` lets the recovery authority inspect or advance the fence, and set the grants of its epoch, over the same kind of private local socket. It uses its own login, which must belong to `open_sync_recovery` and to no other Open Sync role.
 
 ```sql
 CREATE ROLE open_sync_recoverer LOGIN NOINHERIT;
@@ -33,9 +33,13 @@ GRANT open_sync_recovery TO open_sync_recoverer;
 
 ```sh
 open-sync-fence --socket DIR --port 5432 --database NAME --login open_sync_recoverer --deadline 10 status
+open-sync-fence ... advance --instance ID --epoch N
+open-sync-fence ... grant --instance ID --epoch N < GRANTS
 ```
 
-It prints one JSON object on success. Exit codes: 2 configuration, login or server refused; 3 the database is already at this or a newer epoch; 4 unavailable or uncertain, so repeat the exact call; 5 the database belongs to another instance. Use it through the [recovery supervisor](../../docs/RECOVERY-GATEWAY.md#recovery-supervisor), which reserves the epoch first. Advancing by hand with a number the ledger never reserved leaves the ledger behind the database.
+`grant` reads the complete list from standard input, as JSON rows of `[account, device, app, profile, collection]`. Nobody can connect after an `advance` until it has run. Within one epoch it can be repeated and can only add.
+
+It prints one JSON object on success. Exit codes: 2 configuration, login or server refused; 3 the database is at another epoch; 4 unavailable or uncertain, so repeat the exact call; 5 the database belongs to another instance. Use it through the [recovery supervisor](../../docs/RECOVERY-GATEWAY.md#recovery-supervisor), which reserves the epoch first. Advancing by hand with a number the ledger never reserved leaves the ledger behind the database.
 
 ## Outcomes
 

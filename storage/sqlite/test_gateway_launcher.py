@@ -80,9 +80,24 @@ class LauncherTests(unittest.TestCase):
         later=self.orders()[2:]
         self.assertEqual([o if o=="status" else list(o) for o in later],["status",["update"],"status","status"])
         self.assertEqual([g[1] for g in later[1]["update"]["grants"]],["d1","d2"])
+        self.assertEqual([g[1] for g in self.fence.grants],["d1","d2"])
         self.assertEqual(l.gateway.exit_code,None)
         l.close()
         self.assertEqual(l.gateway.exit_code,0)
+
+    def test_an_unclear_database_answer_delays_a_new_device_only(self):
+        l=self.launcher()
+        l.launch()
+        self.approve()
+        self.fence.lose_grants=1
+        self.assertIsNone(l.check())
+        self.assertEqual(self.orders()[2:],["status"])
+        self.assertIsNone(l.check())
+        self.assertEqual(list(self.orders()[3]),["update"])
+        # A definite refusal is different.
+        self.approve("d2","2")
+        self.fence.grants.append(("x",)*5)
+        self.assertEqual(l.check(),"gateway-failed")
 
     def test_nothing_changes_when_the_program_cannot_start(self):
         for mode in ("exit","late","long"):
@@ -141,7 +156,7 @@ class LauncherTests(unittest.TestCase):
     def test_blocked_recovery_never_starts_the_program(self):
         self.launcher().launch()
         self.log.unlink()
-        self.fence._save(FenceStatus(INSTANCE,9,True))
+        self.fence._save(FenceStatus(INSTANCE,9,True,True))
         with self.assertRaises(RecoveryHalted):self.launcher().launch()
         self.assertFalse(self.log.exists())
 

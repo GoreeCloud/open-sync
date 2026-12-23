@@ -64,7 +64,8 @@ class Persistent(Integration):
     def fence(self,epoch):
         """Advance the database as the separate recovery authority."""
         try:
-            sql(f"SET ROLE open_sync_recovery; SELECT open_sync.advance_recovery_epoch('fixture-instance',{epoch});")
+            sql(f"""SET ROLE open_sync_recovery; SELECT open_sync.advance_recovery_epoch('fixture-instance',{epoch});
+                RESET ROLE; UPDATE open_sync.recovery_fence SET grants_epoch=epoch;""")
         except subprocess.CalledProcessError as exc:
             # The gateway under test must still see and refuse the stale epoch.
             if "stale epoch" not in exc.stderr:
@@ -76,7 +77,7 @@ class Persistent(Integration):
         return super().call(cmd)
     def setUp(self):
         verify()
-        sql("UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL,instance=NULL;")
+        sql("UPDATE open_sync.recovery_fence SET epoch=0,grants_epoch=0,origin=NULL,instance=NULL;")
         self.synthetic_account="pgref-"+uuid.uuid4().hex
         sql(f"""INSERT INTO open_sync.scopes(account,app,profile,collection)
         VALUES ('{self.synthetic_account}','browser','default','settings');
@@ -217,6 +218,7 @@ class Persistent(Integration):
         self.assertEqual(run("status"),(0,"open"))
         self.assertEqual(run("lock-out"),(0,"locked-out"))
         self.assertIn("StaleEpoch",self.call("delta d1 0"))
+        self.assertEqual(run("status"),(0,"locked-out"))
         sql("UPDATE open_sync.recovery_fence SET instance='another-instance';")
         self.assertEqual(run("status"),(1,"wrong-database"))
         self.assertEqual(run("lock-out"),(1,"wrong-database"))
@@ -228,7 +230,7 @@ class Persistent(Integration):
             self.assertEqual(run("lock-out"),(1,"database-unavailable"))
         finally:
             self.start_database()
-        self.assertEqual(run("status"),(0,"open"))
+        self.assertEqual(run("status"),(0,"locked-out"))
 
     def test_unavailable_database_preserves_queue_and_checkpoint(self):
         self.bootstrap()

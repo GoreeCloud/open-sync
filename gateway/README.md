@@ -1,6 +1,6 @@
 # Open Sync gateway program
 
-**Internal document revision:** rev.1
+**Internal document revision:** rev.2
 
 **Last edited:** 2026-12-23
 
@@ -20,7 +20,7 @@ python3 -B storage/sqlite/gateway_launcher.py \
 1. The launcher compares the ledger, the witness and the database. If recovery is not allowed, it stops here.
 2. It starts the program, which claims its socket and connects to Identity and the database. If any of that fails, the launcher stops and **nothing has changed**: an older gateway keeps running.
 3. It runs a [recovery](../docs/RECOVERY-GATEWAY.md#recovery-supervisor): a new epoch, older gateways locked out, and the grants and [approved devices](../docs/RECOVERY-GATEWAY.md#approved-devices) handed over. Only then does the program answer devices.
-4. It looks at the ledger every few seconds. A newly approved device can join without a restart. After a removal, a lock-out or any other newer epoch, it stops.
+4. It looks at the ledger every few seconds. A newly approved device is added to the database's grants and can join without a restart. After a removal, a lock-out or any other newer epoch, it stops.
 
 The launcher does not start again by itself, because a lock-out must stay a lock-out. If the launcher ends for any reason, even by force, the program ends too.
 
@@ -91,7 +91,6 @@ One connection carries one request and one answer, each a line of JSON.
 ## Limits
 
 - **Requests are served one at a time**, and each waits for Identity and the database. At most eight connections are open; a request must arrive within ten seconds.
-- **PostgreSQL has its own grants.** Approving a device in the ledger does not add them. Until both agree, the device gets `denied`.
 - **Local only.** There is no network listener, TLS for clients, rate limit per person or consent check.
 - **The operator is not authenticated.** Issuing and admitting a recovery happen in one process here, so the signature between them adds no protection.
 - Linux only. No service unit or installer.

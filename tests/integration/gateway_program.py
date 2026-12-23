@@ -81,7 +81,7 @@ class Program(unittest.TestCase):
         info=json.loads(docker("inspect",CID))[0]
         if not info["Name"].startswith("/open-sync-fixture-") or info["HostConfig"]["NetworkMode"]!="none":
             raise RuntimeError("not an isolated Open Sync fixture")
-        sql("UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL,instance=NULL;")
+        sql("UPDATE open_sync.recovery_fence SET epoch=0,grants_epoch=0,origin=NULL,instance=NULL;")
         temp=tempfile.TemporaryDirectory(prefix="osg-")
         self.addCleanup(temp.cleanup)
         self.root=pathlib.Path(temp.name)
@@ -122,14 +122,15 @@ class Program(unittest.TestCase):
     def account(self,device):
         return f"{device.person}-{self.tag}"
     def approve(self,device):
-        """The operator's command, and the database's own separate grant."""
+        """One command. Everything else follows from the ledger."""
         code,out=self.supervise("approve-device","--subject","subject-"+device.person,"--account",self.account(device),
             "--device",device.name,"--digest",device.digest,"--collection",COLLECTION)
         self.assertEqual((code,out["state"]),(0,"approved"))
-        sql(f"""INSERT INTO open_sync.scopes(account,app,profile,collection)
-            VALUES('{self.account(device)}','browser','default','settings') ON CONFLICT DO NOTHING;
-            INSERT INTO open_sync.grants(scope_id,device) SELECT id,'{device.name}' FROM open_sync.scopes
-            WHERE account='{self.account(device)}';""")
+    def granted(self):
+        """Active grants of this test's accounts, as the database sees them."""
+        return sql(f"""SELECT string_agg(s.account||'/'||g.device,' ' ORDER BY s.account,g.device)
+            FROM open_sync.grants g JOIN open_sync.scopes s ON s.id=g.scope_id
+            WHERE g.active AND s.account LIKE '%-{self.tag}';""")
     def launch(self):
         p=subprocess.Popen([sys.executable,"-B",str(STORAGE/"gateway_launcher.py"),*self.options(),
             "--gateway-program",PROGRAMS+"/open-sync-gateway","--config",str(self.config),"--interval","1"],
@@ -191,9 +192,12 @@ class Program(unittest.TestCase):
         self.assertEqual(blair.write("hers")["ok"]["receipts"][0]["position"],1)
 
         # A new device joins the running gateway. Nobody else notices.
+        alex,hers=self.account(phone),self.account(blair)
+        self.assertEqual(self.granted(),f"{alex}/phone {hers}/phone")
         self.assertEqual(laptop.read(),{"error":"unauthenticated"})
         self.approve(laptop)
         self.eventually(lambda:laptop.read()==["one"])
+        self.assertEqual(self.granted(),f"{alex}/laptop {alex}/phone {hers}/phone")
         self.assertIn("ok",laptop.write("two"))
         self.assertIn("ok",phone.write("three"))
         self.assertEqual(phone.read(),["one","two","three"])
@@ -213,8 +217,10 @@ class Program(unittest.TestCase):
         self.assertEqual((code,out["state"]),(0,"locked-out"))
         self.assertEqual(self.ended(first),("superseded",1))
         self.unreachable()
+        self.assertEqual(self.supervise("status")[1]["state"],"locked-out")
         self.serve()
         self.assertEqual(self.epoch,old+2)
+        self.assertEqual(self.granted(),f"{alex}/phone {hers}/phone")
         self.assertEqual(laptop.read(),{"error":"unauthenticated"})
         self.assertEqual(phone.read(),["one","two","three"])
         self.assertEqual(phone.write("queued-before",epoch=old),{"error":"stale_batch"})

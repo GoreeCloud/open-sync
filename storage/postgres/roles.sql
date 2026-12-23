@@ -4,6 +4,9 @@ SET search_path=pg_catalog,open_sync,pg_temp;
 -- any gateway, including one presenting the epoch stored in the fence row.
 SELECT epoch AS stored, epoch+1 AS next FROM open_sync.recovery_fence \gset
 SELECT set_config('fixture.stored',:'stored',false), set_config('fixture.epoch',:'next',false) \g /dev/null
+SELECT coalesce(jsonb_agg(jsonb_build_array(s.account,g.device,s.app,s.profile,s.collection)),'[]') AS active
+ FROM open_sync.grants g JOIN open_sync.scopes s ON s.id=g.scope_id WHERE g.active \gset
+SELECT set_config('fixture.grants',:'active',false) \g /dev/null
 SET ROLE open_sync_gateway;
 DO $$
 DECLARE e bigint;
@@ -21,6 +24,11 @@ BEGIN
  EXCEPTION WHEN insufficient_privilege THEN NULL;
  END;
  BEGIN
+  PERFORM open_sync.set_grants('fixture',current_setting('fixture.epoch')::bigint,'[]');
+  RAISE EXCEPTION 'gateway changed grants' USING ERRCODE='XX000';
+ EXCEPTION WHEN insufficient_privilege THEN NULL;
+ END;
+ BEGIN
   PERFORM open_sync.recovery_fence_status();
   RAISE EXCEPTION 'gateway read recovery status' USING ERRCODE='XX000';
  EXCEPTION WHEN insufficient_privilege THEN NULL;
@@ -29,8 +37,14 @@ END $$;
 SET ROLE open_sync_recovery;
 DO $$
 DECLARE e bigint := current_setting('fixture.epoch')::bigint; bad bigint; f record; who text;
+        g jsonb := current_setting('fixture.grants')::jsonb;
 BEGIN
  SELECT * INTO f FROM open_sync.recovery_fence_status();
+ BEGIN
+  PERFORM open_sync.set_grants('fixture',e,g);
+  RAISE EXCEPTION 'grants set before the epoch' USING ERRCODE='XX000';
+ EXCEPTION WHEN SQLSTATE 'GC003' THEN NULL;
+ END;
  IF f.open_here OR f.epoch <> e-1 OR (f.instance IS NULL) <> (e = 1) THEN
   RAISE EXCEPTION 'closed fence misreported';
  END IF;
@@ -45,8 +59,8 @@ BEGIN
   RAISE EXCEPTION 'advance or exact retry failed';
  END IF;
  SELECT * INTO f FROM open_sync.recovery_fence_status();
- IF (f.instance,f.epoch,f.open_here) IS DISTINCT FROM ('fixture'::text,e,true) THEN
-  RAISE EXCEPTION 'open fence misreported';
+ IF (f.instance,f.epoch,f.open_here) IS DISTINCT FROM ('fixture'::text,e,true) OR f.granted THEN
+  RAISE EXCEPTION 'advanced fence misreported';
  END IF;
  -- A database never changes hands, not even for a newer epoch.
  BEGIN
@@ -77,6 +91,55 @@ BEGIN
   UPDATE open_sync.recovery_fence SET epoch=e;
   RAISE EXCEPTION 'recovery role wrote the fence directly' USING ERRCODE='XX000';
  EXCEPTION WHEN insufficient_privilege THEN NULL;
+ END;
+END $$;
+SET ROLE open_sync_gateway;
+DO $$
+BEGIN
+ PERFORM open_sync.confirm_epoch('fixture',current_setting('fixture.epoch')::bigint);
+ RAISE EXCEPTION 'gateway admitted before its grants' USING ERRCODE='XX000';
+EXCEPTION WHEN SQLSTATE 'GC003' THEN NULL;
+END $$;
+SET ROLE open_sync_recovery;
+DO $$
+DECLARE e bigint := current_setting('fixture.epoch')::bigint; f record; wrong jsonb;
+        g jsonb := current_setting('fixture.grants')::jsonb; row jsonb;
+BEGIN
+ IF jsonb_array_length(g) = 0 THEN RAISE EXCEPTION 'fixture has no active grants'; END IF;
+ row := g->0;
+ BEGIN
+  PERFORM open_sync.set_grants('another',e,g);
+  RAISE EXCEPTION 'another instance set grants' USING ERRCODE='XX000';
+ EXCEPTION WHEN SQLSTATE 'GC004' THEN NULL;
+ END;
+ FOR wrong IN SELECT * FROM (VALUES (NULL::jsonb),('{}'),('"x"'),('[1]'),('[[]]'),
+   ('[["a","d","app","p"]]'),('[["a","d","app","p","c","x"]]'),('[["a","d","app","p",1]]'),
+   ('[["a","d","app","p",null]]'),('[["a b","d","app","p","c"]]'),('[["","d","app","p","c"]]'),
+   (g || jsonb_build_array(row)),
+   ((SELECT jsonb_agg(jsonb_build_array('a','d'||n,'app','p','c')) FROM generate_series(1,4097) n))) v LOOP
+  BEGIN
+   PERFORM open_sync.set_grants('fixture',e,wrong);
+   RAISE EXCEPTION 'invalid grants accepted: %',left(wrong::text,60) USING ERRCODE='XX000';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  END;
+ END LOOP;
+ SELECT * INTO f FROM open_sync.recovery_fence_status();
+ IF f.granted THEN RAISE EXCEPTION 'refused grants opened the epoch'; END IF;
+ IF open_sync.set_grants('fixture',e,g) <> e OR open_sync.set_grants('fixture',e,g) <> e THEN
+  RAISE EXCEPTION 'grants or exact retry failed';
+ END IF;
+ SELECT * INTO f FROM open_sync.recovery_fence_status();
+ IF NOT f.granted THEN RAISE EXCEPTION 'granted epoch misreported'; END IF;
+ -- Taking a grant away needs a new epoch.
+ BEGIN
+  PERFORM open_sync.set_grants('fixture',e,g - 0);
+  RAISE EXCEPTION 'grant removed within one epoch' USING ERRCODE='XX000';
+ EXCEPTION WHEN invalid_parameter_value THEN NULL;
+ END;
+ BEGIN
+  PERFORM open_sync.set_grants('fixture',e+1,g);
+  RAISE EXCEPTION 'grants set for a later epoch' USING ERRCODE='XX000';
+ EXCEPTION WHEN SQLSTATE 'GC003' THEN NULL;
  END;
 END $$;
 SET ROLE open_sync_gateway;

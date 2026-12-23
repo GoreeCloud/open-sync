@@ -3,7 +3,8 @@
 Order: compare the stores, start the program and let it reach Identity and the
 database, only then reserve a new epoch, lock out older gateways and hand over
 the grants and approved devices. Afterwards the ledger is watched: a newly
-approved device is passed on, and any newer epoch ends this gateway.
+approved device is added to the database's grants and passed on, and any newer
+epoch ends this gateway.
 
 The program is a child that stops when this process goes away. Trusted local
 operator only. Experimental: synthetic data, no deployment.
@@ -23,7 +24,8 @@ import time
 from queue_store import integer
 from recovery_admission import RecoveryIssuer
 from recovery_authority import enrollment_document
-from recovery_supervisor import (BLOCKING, FenceCommand, RecoveryHalted, RecoverySupervisor,
+from recovery_supervisor import (BLOCKING, FenceCommand, FenceError, FenceRefused,
+    FenceUncertain, FenceWrongInstance, RecoveryHalted, RecoverySupervisor,
     Report, trusted_program)
 
 MAX_REPLY=64*1024
@@ -148,13 +150,27 @@ class Launcher:
         if now.epoch!=self.epoch:
             return "superseded"
         try:
-            if now.revision!=self.gateway.revision:
+            if now.revision!=self.gateway.revision and self._grant(now):
                 self.gateway.update(now)
             if not self.gateway.status()["open"]:
                 return "superseded"
-        except GatewayFailed:
+        except (FenceRefused,FenceWrongInstance):
+            return "superseded"
+        except (GatewayFailed,FenceError):
             return "gateway-failed"
         return None
+
+    def _grant(self,now):
+        """The database first, so that the gateway never knows a device it refuses.
+
+        An unclear answer is not a failure: everyone else is still being served,
+        and the next look repeats exactly the same change.
+        """
+        try:
+            self.supervisor.fence.grant(self.supervisor.instance,now.epoch,now.grants)
+        except FenceUncertain:
+            return False
+        return True
 
     def close(self):
         if self.gateway is not None:

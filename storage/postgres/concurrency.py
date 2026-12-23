@@ -111,6 +111,9 @@ def fence_race():
                 p.kill()
                 p.communicate(timeout=5)
     assert sql("SELECT cursor FROM open_sync.scopes WHERE account='race';") == "4"
+    # Advanced but not yet granted: the new epoch admits nobody either.
+    finish(launch(push("d1", mutation("f1", "r", 3, "07"), new) + "\n\\q", "fence-early"), expect="GC003")
+    sql("UPDATE open_sync.recovery_fence SET grants_epoch=epoch;")
     # Exact replay of a committed write is refused at the old epoch, kept at the new.
     replay = mutation("f1", "r", 3, "07")
     finish(launch(push("d1", replay, old) + "\n\\q", "fence-old"), expect="GC003")
