@@ -1,6 +1,17 @@
 # Roadmap
 
-Status: planned; no delivery dates or readiness claims.
+**Last edited:** 2026-12-23
+
+No delivery dates or readiness claims. Work is under way on steps 1, 2 and 6; the order of the next pieces is in [planned features](PLANNED%20FEATURES.md).
+
+| Step | State |
+| --- | --- |
+| 1 | Protocol and Identity contract tested; app registry, consent and threat model open |
+| 2 | Tested as a reference on one machine, with an HTTPS proxy; deployment open |
+| 3, 4, 5, 7 | Not started, apart from the offline queue reference in Python |
+| 6 | Isolation, offline recovery and restore tested with disposable services; the rest open |
+
+**Before any release:** a vulnerability check of the exact release, all applicable platform integrations, and recovery proven outside a test.
 
 1. Specify application registry, data classification, identity contracts, consent, threat model, versioned protocol, and reference test vectors.
 2. Build a native self-hosted sync service and transactional persistence, authenticated app-scoped namespaces, durable mutation receipts, cursor-based pull, tombstones and replay prevention.
