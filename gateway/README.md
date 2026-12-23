@@ -1,8 +1,8 @@
 # Open Sync gateway program
 
-**Internal document revision:** rev.5
+**Internal document revision:** rev.6
 
-**Last edited:** 2026-12-23T13:00:53+00:00
+**Last edited:** 2026-12-23T13:33:44+00:00
 
 `open-sync-gateway` joins the [PostgreSQL adapter](../adapters/postgres/README.md), the [Identity adapter](../adapters/identity/README.md) and the core gateway into one program. It speaks HTTP on a private Unix socket. Devices elsewhere reach it through an [HTTPS proxy](#https-proxy). It is experimental, tested with synthetic people and disposable services, and not deployed.
 
@@ -22,7 +22,7 @@ python3 -B storage/sqlite/gateway_launcher.py \
 3. It runs a [recovery](../docs/RECOVERY-GATEWAY.md#recovery-supervisor): a new epoch, older gateways locked out, and the grants and [approved devices](../docs/RECOVERY-GATEWAY.md#approved-devices) handed over. Only then does the program answer devices.
 4. It looks at the ledger every few seconds. A newly approved device is added to the database's grants and can join without a restart. After a removal, a lock-out or any other newer epoch, it stops.
 
-The launcher does not start again by itself, because a lock-out must stay a lock-out. If the launcher ends for any reason, even by force, the program ends too.
+The launcher does not start again by itself. A service manager may restart it: a [lock-out](../docs/RECOVERY-GATEWAY.md#operators) stays one until an operator releases it. If the launcher ends for any reason, even by force, the program ends too.
 
 It prints one JSON object per line.
 
@@ -30,7 +30,8 @@ It prints one JSON object per line.
 | --- | --- | --- |
 | `serving` | | Devices can connect |
 | `stopped` | 0 | Interrupted by the operator |
-| `superseded` | 1 | A newer epoch exists. Start again unless the lock-out was intended |
+| `superseded` | 1 | A newer epoch exists, for example after a device was removed. Start again |
+| `locked-out`, `restored-database`, `new-database` | 1 | A person has to decide. An operator's `release` allows the next start |
 | `gateway-failed`, `authority-unusable` | 1 | The program or the ledger failed. Look into it first |
 | Any [recovery state](../docs/RECOVERY-GATEWAY.md#recovery-supervisor) | 1 | Recovery was not allowed |
 | `not-started` | 3 | `configuration`, `unavailable`, `already-running` or `gateway`. The program's fixed error text is on standard error |
@@ -55,6 +56,20 @@ One JSON file that only its owner can change. Every setting is required, and an 
 ```
 
 The socket's directory must be private to one user. That user's programs can connect, but each request still needs a sign-in and a device secret.
+
+## Operator check
+
+`open-sync-operator --config FILE` reads one access token from standard input and says whose it is, if that person is an [operator](../docs/RECOVERY-GATEWAY.md#operators) who signed in within the last five minutes. The recovery commands run it; it changes nothing itself.
+
+```json
+{
+  "issuer": "https://identity.example.invalid/realms/personal", "audience": "opensync-api",
+  "scope": "opensync.devices.manage", "clients": ["OPERATOR APP"], "operators": ["IDENTITY SUBJECT"],
+  "key_file": "FILE", "roots_file": "FILE"
+}
+```
+
+Only its owner may be able to change the file, because it names the operators. Exit codes: 2 configuration, 3 Identity is unavailable, 4 not an operator with a recent sign-in. Standard error gives a fixed reason and never the token.
 
 ## Requests
 
@@ -135,7 +150,7 @@ sync.example.invalid {
 
 - **Requests are served one at a time**, and each waits for Identity and the database. Sixteen connections are open at most and the next ones wait in line. A request must arrive within ten seconds, and its answer must be read within another ten.
 - **Local only.** There is no network listener or consent check. HTTPS needs the proxy.
-- **The operator is not authenticated.** Issuing and admitting a recovery happen in one process here, so the signature between them adds no protection.
+- **One process issues and admits a recovery,** so the signature between them adds no protection here.
 - Linux only. No service unit or installer.
 - Reviewed only by its author.
 

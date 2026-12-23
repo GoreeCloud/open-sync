@@ -6,6 +6,7 @@ rust-version = "1.89"
 license = "Apache-2.0"
 description = "Experimental Open Sync gateway program for a private local socket"
 publish = false
+default-run = "open-sync-gateway"
 
 # Standalone like the adapters, so that the core keeps no dependencies.
 [workspace]

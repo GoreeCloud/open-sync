@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[derive(Default)]
 struct State {
     down: bool,
+    /// Everything works except questions about a token.
+    mute: bool,
     /// Before each answer about a token.
     delay: Duration,
     revoked: BTreeSet<String>,
@@ -45,7 +47,7 @@ fn serve(
     tls.read_exact(&mut form).ok()?;
     let form = String::from_utf8(form).ok()?;
     let state = state.lock().unwrap();
-    let mut delay = Duration::ZERO;
+    let (mut delay, mut down) = (Duration::ZERO, state.down);
     let body = if head.contains("openid-configuration") {
         json!({"issuer": issuer, "jwks_uri": format!("{issuer}/certs"),
             "introspection_endpoint": format!("{issuer}/introspect")})
@@ -53,6 +55,7 @@ fn serve(
         json!({"keys": [jwk(0, "current")]})
     } else {
         delay = state.delay;
+        down |= state.mute;
         let token = form.split('&').find_map(|p| p.strip_prefix("token="))?;
         if state.revoked.contains(token) {
             json!({"active": false})
@@ -60,7 +63,7 @@ fn serve(
             live(&payload(token))
         }
     };
-    let status = if state.down {
+    let status = if down {
         "503 Service Unavailable"
     } else {
         "200 OK"
@@ -134,6 +137,19 @@ fn main() {
                     &with(claims, "jti", json!(format!("token-{n}"))),
                 )
             }
+            // An operator's token, signed in that many seconds ago.
+            ["operator", subject, age] => {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                let now = i64::try_from(now.as_secs()).unwrap();
+                let age: i64 = age.parse().unwrap();
+                let claims = with(operator_claims(&issuer, now), "sub", json!(subject));
+                let claims = with(claims, "auth_time", json!(now - age));
+                sign(
+                    0,
+                    &header(),
+                    &with(claims, "jti", json!(format!("operator-{n}"))),
+                )
+            }
             ["revoke", token] => {
                 state.lock().unwrap().revoked.insert(token.into());
                 "ok".into()
@@ -141,6 +157,10 @@ fn main() {
             ["slow", milliseconds] => {
                 let delay = Duration::from_millis(milliseconds.parse().unwrap());
                 state.lock().unwrap().delay = delay;
+                "ok".into()
+            }
+            ["mute", value] => {
+                state.lock().unwrap().mute = value == "yes";
                 "ok".into()
             }
             ["down", value] => {

@@ -1,8 +1,8 @@
 # Integrations
 
-**Internal document revision:** rev.1
+**Internal document revision:** rev.2
 
-**Last edited:** 2026-12-23T13:00:53+00:00
+**Last edited:** 2026-12-23T13:33:44+00:00
 
 What Open Sync connects to, and how far each connection is proven. "Tested" means disposable services and synthetic people only.
 
@@ -10,7 +10,7 @@ What Open Sync connects to, and how far each connection is proven. "Tested" mean
 
 | System | Role for Open Sync | State |
 | --- | --- | --- |
-| GoreeCloud Identity | Signs people in | **Tested.** The whole gateway program runs with tokens from the built Identity engine. No live server or registered app. See the [adapter](../adapters/identity/README.md) |
+| GoreeCloud Identity | Signs people and operators in | **Tested.** The whole gateway program runs with tokens from the built Identity engine. No live server or registered app. See the [adapter](../adapters/identity/README.md) |
 | Open Sync | Keeps app state | **Tested reference.** See [implemented features](IMPLEMENTED%20FEATURES.md) |
 | GoreeShield | Privacy and consent | **Missing.** There is no consent check |
 | Wardveil | Security events | **Missing.** The gateway only counts refusals |

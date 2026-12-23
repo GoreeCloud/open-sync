@@ -11,10 +11,12 @@ mod client_key;
 mod enrollment;
 mod https;
 mod keys;
+mod operator;
 mod token;
 
 pub use enrollment::{DeviceDigest, DeviceSecret, Enrollment, Enrollments};
 pub use https::{ConnectError, HttpsIdentity};
+pub use operator::OperatorCheck;
 pub use token::Policy;
 
 use open_sync_core::auth::{Access, AuthError, Authenticator, Caller};
@@ -93,11 +95,53 @@ pub(crate) fn unavailable(reason: &'static str) -> Refusal {
     }
 }
 
-pub struct IdentityAuthenticator<P: IdentityProvider, C: Clock = SystemClock> {
-    policy: Policy,
+/// Both halves of checking a token. What the caller still has to check goes in
+/// between, so that Identity is only asked about tokens that could be accepted.
+pub(crate) struct Checks<P: IdentityProvider, C: Clock> {
     provider: P,
     clock: C,
     keys: keys::KeyCache,
+}
+impl<P: IdentityProvider, C: Clock> Checks<P, C> {
+    pub(crate) fn new(provider: P, clock: C) -> Self {
+        Self {
+            provider,
+            clock,
+            keys: keys::KeyCache::default(),
+        }
+    }
+    pub(crate) fn offline(
+        &mut self,
+        rules: &token::Rules,
+        raw: &str,
+        scope: &str,
+    ) -> Result<token::Verified, Refusal> {
+        let kid = token::key_id(raw)?;
+        let key = self
+            .keys
+            .get(&kid, &mut self.provider, self.clock.monotonic())?;
+        rules.verify(raw, &key, self.clock.unix_seconds(), scope)
+    }
+    pub(crate) fn online(
+        &mut self,
+        rules: &token::Rules,
+        raw: &str,
+        verified: &token::Verified,
+        scope: &str,
+    ) -> Result<(), Refusal> {
+        let answer = self
+            .provider
+            .introspect(raw)
+            .map_err(|Outage| unavailable("introspection"))?;
+        let answer: Value =
+            serde_json::from_slice(&answer).map_err(|_| unavailable("introspection"))?;
+        rules.confirm_live(&answer, verified, scope)
+    }
+}
+
+pub struct IdentityAuthenticator<P: IdentityProvider, C: Clock = SystemClock> {
+    policy: Policy,
+    checks: Checks<P, C>,
     enrollments: Enrollments,
     last_refusal: Option<Refusal>,
 }
@@ -106,9 +150,7 @@ impl<P: IdentityProvider, C: Clock> IdentityAuthenticator<P, C> {
     pub fn new(policy: Policy, provider: P, clock: C) -> Self {
         Self {
             policy,
-            provider,
-            clock,
-            keys: keys::KeyCache::default(),
+            checks: Checks::new(provider, clock),
             enrollments: Enrollments::default(),
             last_refusal: None,
         }
@@ -125,24 +167,13 @@ impl<P: IdentityProvider, C: Clock> IdentityAuthenticator<P, C> {
     fn check(&mut self, given: &Credentials, access: Access) -> Result<Caller, Refusal> {
         let scope = self.policy.scope(access);
         let raw = &given.access_token;
-        let kid = token::key_id(raw)?;
-        let key = self
-            .keys
-            .get(&kid, &mut self.provider, self.clock.monotonic())?;
-        let verified = self
-            .policy
-            .verify(raw, &key, self.clock.unix_seconds(), scope)?;
+        let rules = &self.policy.rules;
+        let verified = self.checks.offline(rules, raw, scope)?;
         let account = self
             .enrollments
             .account(&verified.subject, &given.device, &given.device_secret)
             .ok_or(rejected("device"))?;
-        let answer = self
-            .provider
-            .introspect(raw)
-            .map_err(|Outage| unavailable("introspection"))?;
-        let answer: Value =
-            serde_json::from_slice(&answer).map_err(|_| unavailable("introspection"))?;
-        self.policy.confirm_live(&answer, &verified, scope)?;
+        self.checks.online(rules, raw, &verified, scope)?;
         Ok(Caller {
             account: account.to_owned(),
             device: given.device.clone(),

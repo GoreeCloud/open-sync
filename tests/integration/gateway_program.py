@@ -155,6 +155,11 @@ class Program(unittest.TestCase):
                 "write_scope":"opensync.state.write","clients":["sync-desktop"],
                 "key_file":str(self.root/"identity"/"client.key"),"roots_file":str(self.root/"identity"/"roots.pem")}}
         self.configure()
+        self.operators=self.root/"operators.json"
+        self.operators.write_text(json.dumps({"issuer":self.identity.issuer,"audience":"opensync-api",
+            "scope":"opensync.devices.manage","clients":["sync-admin"],"operators":["operator-1"],
+            "key_file":str(self.root/"identity"/"client.key"),"roots_file":str(self.root/"identity"/"roots.pem")}))
+        self.operators.chmod(0o600)
         # Accounts are unique per test because the database outlives it.
         self.tag=os.urandom(4).hex()
         self.phone=Device(self,"alex","phone")
@@ -173,9 +178,14 @@ class Program(unittest.TestCase):
         return ["--ledger",str(self.paths[0]),"--witness",str(self.paths[1]),"--instance",INSTANCE,
             "--fence-program",PROGRAMS+"/open-sync-fence","--socket",DATABASE,
             "--database","opensync_fixture","--login","open_sync_recoverer"]
-    def supervise(self,command,*more):
+    def supervise(self,command,*more,token=None):
+        """Commands that change who may sync get a fresh operator sign-in."""
+        if command in ("approve-device","remove-device","release"):
+            more=("--operator-program",PROGRAMS+"/open-sync-operator","--operator-config",str(self.operators),*more)
+            if token is None:token=self.identity.ask("operator","operator-1","0")
         p=subprocess.run([sys.executable,"-B",str(STORAGE/"recovery_supervisor.py"),command,*self.options(),*more],
-            capture_output=True,text=True,timeout=40)
+            input=token or "",capture_output=True,text=True,timeout=40)
+        if token:self.assertNotIn(token,p.stdout+p.stderr)
         return p.returncode,p.stdout and json.loads(p.stdout)
     def account(self,device):
         return f"{device.person}-{self.tag}"
@@ -284,10 +294,10 @@ class Program(unittest.TestCase):
         # Removing the laptop ends this gateway. The next one no longer knows it.
         old=self.epoch
         code,out=self.supervise("remove-device","--account",self.account(laptop),"--device","laptop")
-        self.assertEqual((code,out["state"]),(0,"locked-out"))
+        self.assertEqual((code,out["state"]),(0,"closed"))
         self.assertEqual(self.ended(first),("superseded",1))
         self.unreachable()
-        self.assertEqual(self.supervise("status")[1]["state"],"locked-out")
+        self.assertEqual(self.supervise("status")[1]["state"],"closed")
         self.serve()
         self.assertEqual(self.epoch,old+2)
         self.assertEqual(self.granted(),f"{alex}/phone {hers}/phone")
@@ -295,6 +305,57 @@ class Program(unittest.TestCase):
         self.assertEqual(phone.read(),["one","two","three"])
         self.assertEqual(phone.write("queued-before",epoch=old),{"error":"stale_batch"})
         self.assertIn("ok",phone.write("four"))
+
+    def test_only_a_signed_in_operator_changes_who_may_sync(self):
+        self.approve(self.phone)
+        gateway=self.serve()
+        phone=self.phone.sign_in()
+        self.assertEqual(phone.read(),[])
+        self.assertIn("ok",phone.write("one"))
+        ask=self.identity.ask
+        revoked=ask("operator","operator-1","0")
+        self.assertEqual(ask("revoke",revoked),"ok")
+        account=self.account(phone)
+        remove=("remove-device","--account",account,"--device","phone")
+        add=("approve-device","--subject","subject-blair","--account",self.account(self.blair),"--device","phone",
+            "--digest",self.blair.digest,"--collection",COLLECTION)
+        def refused(state,token):
+            before=self.supervise("devices")
+            for command in (remove,add,("release",)):
+                self.assertEqual(self.supervise(*command,token=token),(3,{"state":state}))
+            self.assertEqual(self.supervise("devices"),before)
+        # A family member's sign-in, someone who was not named, an old, an
+        # ended, a changed and a missing sign-in.
+        for token in (phone.token,ask("operator","subject-alex","0"),ask("operator","operator-1","400"),
+                revoked,ask("operator","operator-1","0")+"x","nonsense"):
+            with self.subTest(token=token[:12]):refused("not-signed-in",token)
+        good=ask("operator","operator-1","0")
+        # Gone altogether, or only when asked about the token itself.
+        for outage in ("down","mute"):
+            ask(outage,"yes")
+            refused("identity-unavailable",good)
+            ask(outage,"no")
+        # An operator's token opens no one's data.
+        self.assertEqual(phone.ask("epoch",token=good),{"error":"unauthenticated"})
+        self.assertEqual(phone.read(),["one"])
+        self.assertEqual(gateway.poll(),None)
+
+        # Locking out works without Identity, and survives every restart.
+        ask("down","yes")
+        self.assertEqual(self.supervise("lock-out")[1]["state"],"locked-out")
+        ask("down","no")
+        self.assertEqual(self.ended(gateway),("superseded",1))
+        for _ in range(2):
+            p,said=self.launch()
+            self.assertEqual((said["state"],p.wait(timeout=20)),("locked-out",1))
+        self.unreachable()
+        self.assertEqual(self.supervise("release",token=phone.token)[0],3)
+        self.assertEqual(self.supervise("release")[1]["state"],"closed")
+        self.serve()
+        self.assertEqual(phone.read(),["one"])
+        rows=[(h["action"],h["operator"]) for h in self.supervise("devices")[1]["history"]]
+        self.assertEqual(rows,[("provision",None),("approve","operator-1"),("recover",None),
+            ("lock-out",None),("release","operator-1"),("recover",None)])
 
     def test_the_real_client_queue_syncs_through_the_program(self):
         self.approve(self.phone);self.approve(self.laptop)

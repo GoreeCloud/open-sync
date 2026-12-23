@@ -5,10 +5,14 @@ the database, set the database's grants, then admit one new gateway. Each run co
 crash anywhere is handled by running it again. Disagreement between the
 ledger, the witness and the database is reported and never repaired here.
 
-Trusted local supervisor only. Synthetic reference: no authentication of the
-operator, no remote database and no production gateway launcher.
+Approving or removing a device and ending a lock-out need a signed-in
+operator. Locking out does not, because it only takes access away, and an
+ordinary restart does not either. Whoever may write the ledger's files is
+trusted; the sign-in decides who may use these commands and names them.
+Synthetic reference: no remote database and no production deployment.
 """
 import argparse
+from contextlib import closing
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -21,11 +25,12 @@ import time
 
 from queue_store import ident, integer
 from recovery_admission import RecoveryAdmission
-from recovery_authority import StaleState, UnknownDevice
+from recovery_authority import LockedOut, StaleState, UnknownDevice
 from recovery_witness import WitnessedAuthority
 
 ATTEMPTS=3
 MAX_OUTPUT=4096
+MAX_TOKEN=8192
 
 class FenceError(Exception):
     """Base class. Never carries server text, paths or credentials."""
@@ -57,6 +62,8 @@ class Report:
 # States in which recovery must not touch anything.
 BLOCKING=frozenset(("authority-unusable","database-unavailable","database-unqualified",
                     "wrong-database","authority-behind"))
+# States that a person has to end, with release().
+WAITING=frozenset(("locked-out","new-database","restored-database"))
 
 class RecoveryHalted(Exception):
     def __init__(self,report):
@@ -127,6 +134,43 @@ class FenceCommand:
             raise FenceUncertain
         return got
 
+class NotSignedIn(Exception):
+    """Nothing was changed. The text is fixed and safe to log."""
+    def __init__(self,state,text):
+        super().__init__(text)
+        self.state=state
+
+class OperatorCheck:
+    """Asks the reviewed open-sync-operator program who is signed in."""
+    ERRORS={3:("identity-unavailable","Identity is unavailable, so nobody can be checked"),
+            4:("not-signed-in","this needs a recent sign-in of an operator")}
+
+    def __init__(self,program,config,*,timeout=30):
+        self._argv=[trusted_program(program),"--config",str(config)]
+        self._timeout=timeout
+
+    def sign_in(self,token):
+        """The Identity subject behind this access token, or NotSignedIn."""
+        failed=("operator-check-failed","the operator check did not work")
+        if type(token) is not bytes or not 0<len(token)<=MAX_TOKEN:
+            raise NotSignedIn(*self.ERRORS[4])
+        try:
+            done=subprocess.run(self._argv,input=token,stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL,env={},timeout=self._timeout)
+        except (OSError,subprocess.TimeoutExpired):
+            raise NotSignedIn(*failed) from None
+        if done.returncode:
+            raise NotSignedIn(*self.ERRORS.get(done.returncode,failed))
+        try:
+            if len(done.stdout)>MAX_OUTPUT:
+                raise ValueError
+            found=json.loads(done.stdout)
+        except (ValueError,RecursionError):
+            raise NotSignedIn(*failed) from None
+        if type(found) is not dict or set(found)!={"version","operator"} or found["version"]!=1 or not ident(found["operator"]):
+            raise NotSignedIn(*failed)
+        return found["operator"]
+
 class RecoverySupervisor:
     def __init__(self,ledger,witness,instance,fence,*,pause=time.sleep):
         if not ident(instance) or instance in (".",".."):
@@ -147,7 +191,8 @@ class RecoverySupervisor:
         try:
             authority=self._authority()
             try:
-                epoch=authority.current().epoch
+                now=authority.current()
+                epoch=now.epoch
             finally:
                 authority.close()
         except (ValueError,OSError,sqlite3.Error):
@@ -165,27 +210,32 @@ class RecoverySupervisor:
             # The authority was rolled back or replaced. Reusing its numbers
             # could repeat an epoch, so a person has to decide.
             state="authority-behind"
+        elif now.held:
+            state="locked-out"
         elif db.epoch==0:
-            state="never-opened"
+            # An empty database under a used ledger was swapped or lost.
+            state="new-database" if epoch else "never-opened"
         elif not db.open_here:
             state="restored-database"
         elif db.epoch<epoch:
             state="interrupted-recovery"
         elif not db.granted:
-            # Deliberately, or because a recovery stopped before its grants.
-            state="locked-out"
+            # After a removal or a release, or a recovery stopped before its grants.
+            state="closed"
         else:
             state="open"
         return Report(state,epoch,db.epoch)
 
-    def _lock_out(self,authority,change):
+    def _advance(self,authority,change,halt=BLOCKING):
         found=self.assess()
-        if found.state in BLOCKING:
+        if found.state in halt:
             raise RecoveryHalted(found)
         self._step("assessed")
         old=found.authority_epoch
         try:
             new=change(authority,old)
+        except LockedOut:
+            raise RecoveryHalted(Report("locked-out",old,found.database_epoch,"reserve")) from None
         except ValueError:
             raise RecoveryHalted(Report("concurrent-recovery",old,found.database_epoch,"reserve")) from None
         self._step("reserved")
@@ -209,36 +259,59 @@ class RecoverySupervisor:
             except FenceError:
                 raise RecoveryHalted(Report("database-unqualified",epoch,None,step)) from None
 
-    def lock_out(self,remove=None):
-        """Refuse every existing gateway and leave the database closed.
+    def _close(self,change,state):
+        """A new epoch for the ledger and the database, and nobody admitted."""
+        with closing(self._open_authority()) as authority:
+            _,new=self._advance(authority,change)
+            return Report(state,new.epoch,new.epoch,"fence")
 
-        With remove=(account,device), that device is removed in the same step.
-        Opening it again always takes recover(), which uses a newer epoch.
+    def lock_out(self):
+        """Refuse every existing gateway and stay closed, across restarts too.
+
+        Needs no operator: it only takes access away. Only release() ends it.
         """
-        authority=self._open_authority()
-        try:
-            _,new=self._lock_out(authority,self._transition(None,remove))
-            return Report("locked-out",new.epoch,new.epoch,"fence")
-        finally:
-            authority.close()
+        return self._close(lambda a,epoch:a.lock_out(epoch),"locked-out")
+
+    def release(self,operator):
+        """End a lock-out, or accept a new or restored database.
+
+        The database stays closed until the next recovery.
+        """
+        self._named(operator)
+        return self._close(lambda a,epoch:a.release(epoch,operator),"closed")
+
+    def remove(self,operator,account,device):
+        """Remove one device and refuse every existing gateway.
+
+        The next recovery opens again without it.
+        """
+        self._named(operator)
+        return self._close(lambda a,epoch:a.remove_device(epoch,account,device,operator),"closed")
 
     @staticmethod
-    def _transition(grants,remove):
+    def _named(operator):
+        if not ident(operator):
+            raise ValueError("a signed-in operator is required")
+
+    @classmethod
+    def _transition(cls,grants,remove,operator):
         if grants is not None and remove is not None:
             raise ValueError("replace grants or remove a device, not both")
+        if grants is None and remove is None:
+            return lambda a,epoch:a.reserve(epoch)
+        cls._named(operator)
         if remove is not None:
             account,device=remove
-            return lambda a,epoch:a.remove_device(epoch,account,device)
-        if grants is not None:
-            return lambda a,epoch:a.replace_grants(epoch,grants)
-        return lambda a,epoch:a.reserve(epoch)
+            return lambda a,epoch:a.remove_device(epoch,account,device,operator)
+        return lambda a,epoch:a.replace_grants(epoch,grants,operator)
 
-    def approve(self,subject,account,device,digest,collections):
+    def approve(self,operator,subject,account,device,digest,collections):
         """Record one new device. Returns the new snapshot.
 
         Nothing is locked out. A running gateway does not know the device until
         its supervisor hands over the new enrollments and grant.
         """
+        self._named(operator)
         authority=self._open_authority()
         try:
             revision=authority.current().revision
@@ -247,7 +320,7 @@ class RecoverySupervisor:
             if found.state in BLOCKING:
                 raise RecoveryHalted(found)
             try:
-                return authority.approve_device(revision,subject,account,device,digest,collections)
+                return authority.approve_device(revision,subject,account,device,digest,collections,operator)
             except StaleState:
                 raise RecoveryHalted(Report("concurrent-recovery",found.authority_epoch,
                                             found.database_epoch,"approve")) from None
@@ -260,17 +333,19 @@ class RecoverySupervisor:
         except (ValueError,OSError,sqlite3.Error):
             raise RecoveryHalted(Report("authority-unusable")) from None
 
-    def recover(self,issuer,key,gateway,grants=None,remove=None):
+    def recover(self,issuer,key,gateway,grants=None,remove=None,operator=None):
         """Run every step. gateway.open(snapshot) must raise unless it opened.
 
-        remove=(account,device) removes that device as part of this recovery.
+        A deliberate lock-out and a new or restored database need release()
+        first. grants= replaces every grant and remove=(account,device) removes
+        that device as part of this recovery; both need the operator.
 
         gateway.close() is called on any failure from admission onwards. A
         halted or interrupted run is never resumed: run recover() again.
         """
         authority=self._open_authority()
         try:
-            old,new=self._lock_out(authority,self._transition(grants,remove))
+            old,new=self._advance(authority,self._transition(grants,remove,operator),BLOCKING|WAITING)
             self._settle("grant",new.epoch,lambda:self.fence.grant(self.instance,new.epoch,new.grants))
             self._step("granted")
             admission=RecoveryAdmission(key,self.instance,old)
@@ -298,57 +373,75 @@ def listing(authority):
     return {"epoch":now.epoch,"revision":now.revision,
         "devices":[{"account":a,"device":d,"subject":s,"collections":grants.get((a,d),[])}
                    for a,d,s,_ in now.devices],
-        "history":[dict(zip(("revision","epoch","action","account","device","at"),row))
+        "locked_out":now.held,
+        "history":[dict(zip(("revision","epoch","action","account","device","at","operator"),row))
                    for row in authority.history()]}
+
+SIGNED_IN=("approve-device","remove-device","release")
+
+def read_token(stream):
+    """From standard input only: arguments and files would leave it behind."""
+    if stream.isatty():
+        import getpass
+        return getpass.getpass("Operator access token: ").encode("ascii","replace")
+    token=stream.buffer.read(MAX_TOKEN+2)
+    return token[:-1] if token.endswith(b"\n") else token
 
 def main(argv=None):
     p=argparse.ArgumentParser(description="Inspect or lock out Open Sync gateways, and "
-        "approve or remove devices. Admitting a gateway needs its admission key and is a library call.")
-    p.add_argument("command",choices=("status","lock-out","devices","approve-device","remove-device"))
+        "approve or remove devices. "+", ".join(SIGNED_IN)+" read an operator's access token "
+        "from standard input. Admitting a gateway is the launcher's job.")
+    p.add_argument("command",choices=("status","lock-out","devices",*SIGNED_IN))
     for name in ("ledger","witness","instance","fence-program","socket","database","login"):
         p.add_argument("--"+name,required=True)
     p.add_argument("--port",type=int,default=5432)
-    for name in ("subject","account","device","digest"):
+    for name in ("operator-program","operator-config","subject","account","device","digest"):
         p.add_argument("--"+name)
     p.add_argument("--collection",action="append",metavar="APP/PROFILE/NAME")
     a=p.parse_args(argv)
     needed={"approve-device":("subject","account","device","digest","collection"),
             "remove-device":("account","device")}.get(a.command,())
-    given={n for n in ("subject","account","device","digest","collection") if getattr(a,n) is not None}
+    if a.command in SIGNED_IN:
+        needed=("operator_program","operator_config",*needed)
+    given={n for n in ("operator_program","operator_config","subject","account","device","digest","collection")
+           if getattr(a,n) is not None}
     if given!=set(needed):
-        p.error(a.command+" takes "+(", ".join("--"+n for n in needed) or "no device options"))
+        p.error(a.command+" takes "+(", ".join("--"+n.replace("_","-") for n in needed) or "no other options"))
     try:
         fence=FenceCommand(a.fence_program,a.socket,a.database,a.login,a.port)
         supervisor=RecoverySupervisor(a.ledger,a.witness,a.instance,fence)
+        check=OperatorCheck(a.operator_program,a.operator_config) if a.command in SIGNED_IN else None
     except (ValueError,OSError):
         print("invalid supervisor configuration",file=sys.stderr)
         return 2
+    def say(**found):
+        print(json.dumps(found,separators=(",",":")))
     try:
+        operator=check and check.sign_in(read_token(sys.stdin))
         if a.command=="devices":
-            authority=supervisor._open_authority()
-            try:
-                print(json.dumps(listing(authority),separators=(",",":")))
-            finally:
-                authority.close()
+            with closing(supervisor._open_authority()) as authority:
+                say(**listing(authority))
             return 0
         if a.command=="approve-device":
-            new=supervisor.approve(a.subject,a.account,a.device,a.digest,
+            new=supervisor.approve(operator,a.subject,a.account,a.device,a.digest,
                                    [tuple(c.split("/")) for c in a.collection])
-            print(json.dumps({"state":"approved","authority_epoch":new.epoch,
-                              "revision":new.revision},separators=(",",":")))
+            say(state="approved",authority_epoch=new.epoch,revision=new.revision)
             return 0
-        if a.command=="status":
-            report=supervisor.assess()
-        else:
-            report=supervisor.lock_out((a.account,a.device) if a.command=="remove-device" else None)
+        report={"status":supervisor.assess,"lock-out":supervisor.lock_out,
+                "release":lambda:supervisor.release(operator),
+                "remove-device":lambda:supervisor.remove(operator,a.account,a.device)}[a.command]()
         halted=report.state in BLOCKING
+    except NotSignedIn as exc:
+        print(exc,file=sys.stderr)
+        say(state=exc.state)
+        return 3
     except RecoveryHalted as exc:
         report,halted=exc.report,True
     except (UnknownDevice,ValueError) as exc:
         # These messages are fixed texts; they never repeat the input.
         print(exc,file=sys.stderr)
         return 2
-    print(json.dumps(asdict(report),separators=(",",":")))
+    say(**asdict(report))
     return 1 if halted else 0
 
 if __name__=="__main__":

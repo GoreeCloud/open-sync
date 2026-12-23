@@ -1,8 +1,8 @@
 # Synthetic recovery gateway and storage contract
 
-**Internal document revision:** rev.1
+**Internal document revision:** rev.2
 
-**Last edited:** 2026-12-23T13:00:53+00:00
+**Last edited:** 2026-12-23T13:33:44+00:00
 
 The Rust gateway owns a StorageBackend and begins closed. Its dependency-free interface accepts scoped push/pull calls with the existing core's atomicity and receipt contract. Engine implements this interface in memory; the test-only process bridge and the experimental [native adapter](../adapters/postgres/README.md) implement it over PostgreSQL.
 
@@ -58,10 +58,12 @@ A gateway that the database refuses with `StaleEpoch` closes itself. Its offline
 | State | Meaning | Recovery allowed |
 | --- | --- | --- |
 | `open` | All three agree | Yes |
-| `never-opened` | New database | Yes |
+| `never-opened` | New ledger and new database | Yes |
 | `interrupted-recovery` | An epoch was reserved but never reached the database, or an older database is in place | Yes |
-| `locked-out` | Closed on purpose, or a recovery stopped before its grants were set | Yes |
-| `restored-database` | Logical restore on another server or database | Yes |
+| `closed` | A device was removed, a lock-out was released, or a recovery stopped before its grants were set | Yes |
+| `locked-out` | Closed on purpose | After `release` |
+| `restored-database` | Logical restore on another server or database | After `release` |
+| `new-database` | An empty database under a ledger that was already in use | After `release` |
 | `authority-unusable` | Ledger or witness is missing, unsafe or disagrees with the other | No |
 | `authority-behind` | The database is ahead: the ledger and witness were rolled back or replaced | No |
 | `wrong-database` | The database belongs to another instance | No |
@@ -71,11 +73,30 @@ A refused state changes nothing and is never repaired automatically. `authority-
 
 **Interruptions.** Every run uses a new epoch, so the answer to any crash is to run recovery again. Before the lock-out step the previous gateway is still the owner; after it, nobody can use the database until a recovery completes. The one exception is a crash between the ledger and witness commits, which leaves `authority-unusable` for a person to resolve.
 
-**Commands.** `status` and `lock-out` are available on the command line. `lock-out` stops every gateway and leaves the database closed. Admitting a gateway needs its admission key and is a library call, `RecoverySupervisor.recover`.
+**Commands.** `status`, `devices` and `lock-out` need no sign-in. `lock-out` stops every gateway, and it lasts: no restart ends it, only an operator's `release`. `release` also accepts a restored or new database, because a person has to decide which data is right. Neither opens a gateway; that is the launcher's job.
 
 **Launcher.** [`gateway_launcher.py`](../gateway/README.md) runs the recovery and then one gateway program, and stops it when a newer epoch appears.
 
-**Limits.** The witness and ledger use format 2, which also holds [approved devices](#approved-devices). A format 1 ledger is refused; none was ever deployed. Trusted local supervisor only. It does not authenticate the operator, and there is no production deployment or key custody.
+**Limits.** The witness and ledger use format 3, which adds lock-outs and [operators](#operators). Older formats are refused; none was ever deployed. Trusted local supervisor only, without production deployment or key custody.
+
+## Operators
+
+An operator is a person whom the owner named. Approving a device, removing one and `release` each need that person's access token on standard input. [`open-sync-operator`](../gateway/README.md#operator-check) checks it with GoreeCloud Identity before anything changes:
+
+- **Permission:** `opensync.devices.manage`, through an app for operators. An ordinary sync sign-in is refused, also the operator's own.
+- **Recent:** the person signed in within the last five minutes.
+- **Still valid:** Identity confirms the token at that moment.
+- **Recorded:** the ledger keeps the operator's Identity subject with each change, never the token.
+
+| Action | Needs an operator | Why |
+| --- | --- | --- |
+| Approve or remove a device, end a lock-out, accept a restored or new database | Yes | It decides who may sync, or which data counts |
+| Lock out | No | It only takes access away, and must work when Identity does not |
+| Ordinary restart | No | It changes nothing about who may sync, so the family is back after a power cut |
+
+**When Identity is down,** nobody can be checked, so none of these changes is possible. There is no way around it. Devices cannot sync then either, so nothing is lost by waiting. If a device must be stopped at once, use `lock-out`, then remove the device and `release` when Identity is back.
+
+**Limits.** Someone who can write the ledger's files on the server does not need these commands. The sign-in decides who may use them and says who did; it does not protect the files. There is no sign-in program for operators yet: something else has to get the token.
 
 ## Approved devices
 
@@ -91,11 +112,12 @@ Removing a device also removes its grants. After any new epoch the remaining dev
 A call needs both a listed device and a current grant. A damaged, incomplete or out-of-date list is refused whole and admits nobody. `enrollment_document` writes the list and the [Identity adapter](../adapters/identity/README.md#enrollments) reads it for exactly one instance and epoch.
 
 ```sh
-python3 -B storage/sqlite/recovery_supervisor.py approve-device OPTIONS --subject ID --account ID --device ID --digest HEX --collection APP/PROFILE/NAME
+python3 -B storage/sqlite/recovery_supervisor.py approve-device OPTIONS OPERATOR --subject ID --account ID --device ID --digest HEX --collection APP/PROFILE/NAME
+python3 -B storage/sqlite/recovery_supervisor.py remove-device OPTIONS OPERATOR --account ID --device ID
+python3 -B storage/sqlite/recovery_supervisor.py release OPTIONS OPERATOR
 python3 -B storage/sqlite/recovery_supervisor.py devices OPTIONS
-python3 -B storage/sqlite/recovery_supervisor.py remove-device OPTIONS --account ID --device ID
 ```
 
-`OPTIONS` are the same as for `status`. `devices` prints the list and one record for every change ever made. `remove-device` leaves the database closed until a full recovery runs. If a removal is interrupted after it was recorded, run recovery without repeating it.
+`OPTIONS` are the same as for `status`. `OPERATOR` is `--operator-program PATH --operator-config FILE`. In a terminal the command asks for the token without showing it. Exit code 3 means that nobody was signed in and nothing changed. `devices` prints the list and one record for every change ever made, with its operator. `remove-device` leaves the database closed until a full recovery runs. If a removal is interrupted after it was recorded, run recovery without repeating it.
 
-**Limits.** The operator is not authenticated and must check the digest with the device's owner. The change record is for people; it is not tamper evidence. There is no enrollment screen.
+**Limits.** The operator must check the digest with the device's owner. The change record is for people; it is not tamper evidence. There is no enrollment screen.

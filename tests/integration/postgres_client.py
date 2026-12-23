@@ -41,7 +41,7 @@ class Crash(RecoverySupervisor):
     def _step(self,name):
         if name==sys.argv[6]:os._exit(17)
 Crash(sys.argv[2],sys.argv[3],"fixture-instance",
-      FenceCommand(sys.argv[4],sys.argv[5],"opensync_fixture","open_sync_recoverer")).lock_out()
+      FenceCommand(sys.argv[4],sys.argv[5],"opensync_fixture","open_sync_recoverer")).release("operator-1")
 """
 class SupervisedGateway:
     """Launches the fixture gateway for the supervisor under test."""
@@ -190,7 +190,7 @@ class Persistent(Integration):
         for p in paths:shutil.copy2(p,saved/p.name)
         previous=self.proc
         grants=[(self.account(),"d1",*self.scope[3:])]
-        self.assertEqual(recover(grants=grants).authority_epoch,5)
+        self.assertEqual(recover(grants=grants,operator="operator-1").authority_epoch,5)
         current=self.proc
         self.proc=previous
         self.stop_gateway()

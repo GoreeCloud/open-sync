@@ -9,16 +9,23 @@ const TOKEN_TYPE: &str = "at+jwt";
 const MAX_LIFETIME_SECONDS: i64 = 300;
 const CLOCK_TOLERANCE_SECONDS: i64 = 5;
 
-/// One service's fixed expectations. Nothing here is ever read from a token.
-pub struct Policy {
+/// Whose tokens a service accepts, and for whom. Nothing here is ever read
+/// from a token.
+pub(crate) struct Rules {
     issuer: String,
     audience: String,
+    person_clients: BTreeSet<String>,
+}
+/// What devices need to read and write.
+pub struct Policy {
+    pub(crate) rules: Rules,
     read_scope: String,
     write_scope: String,
-    person_clients: BTreeSet<String>,
 }
 pub(crate) struct Verified {
     pub subject: String,
+    /// When the person last signed in, not when the token was issued.
+    pub signed_in: i64,
     client: String,
     token_id: String,
 }
@@ -33,29 +40,14 @@ impl Policy {
         write_scope: &str,
         person_clients: &[&str],
     ) -> Result<Self, ConfigError> {
-        check_issuer(issuer)?;
-        let service = audience
-            .strip_suffix("-api")
-            .filter(|s| (2..=32).contains(&s.len()) && word(s))
-            .ok_or(ConfigError("audience must be <service>-api"))?;
-        for scope in [read_scope, write_scope] {
-            let parts: Vec<_> = scope.split('.').collect();
-            if parts.len() != 3 || parts[0] != service || !parts.iter().all(|p| word(p)) {
-                return Err(ConfigError("scope must be <service>.<resource>.<action>"));
-            }
-        }
+        let rules = Rules::new(issuer, audience, &[read_scope, write_scope], person_clients)?;
         if read_scope == write_scope {
             return Err(ConfigError("read and write need different scopes"));
         }
-        if person_clients.is_empty() || person_clients.iter().any(|c| c.trim().is_empty()) {
-            return Err(ConfigError("at least one named client is required"));
-        }
         Ok(Self {
-            issuer: issuer.into(),
-            audience: audience.into(),
+            rules,
             read_scope: read_scope.into(),
             write_scope: write_scope.into(),
-            person_clients: person_clients.iter().map(|c| (*c).into()).collect(),
         })
     }
     pub(crate) fn scope(&self, access: Access) -> &str {
@@ -63,6 +55,35 @@ impl Policy {
             Access::Read => &self.read_scope,
             Access::Write => &self.write_scope,
         }
+    }
+}
+
+impl Rules {
+    pub(crate) fn new(
+        issuer: &str,
+        audience: &str,
+        scopes: &[&str],
+        person_clients: &[&str],
+    ) -> Result<Self, ConfigError> {
+        check_issuer(issuer)?;
+        let service = audience
+            .strip_suffix("-api")
+            .filter(|s| (2..=32).contains(&s.len()) && word(s))
+            .ok_or(ConfigError("audience must be <service>-api"))?;
+        for scope in scopes {
+            let parts: Vec<_> = scope.split('.').collect();
+            if parts.len() != 3 || parts[0] != service || !parts.iter().all(|p| word(p)) {
+                return Err(ConfigError("scope must be <service>.<resource>.<action>"));
+            }
+        }
+        if person_clients.is_empty() || person_clients.iter().any(|c| c.trim().is_empty()) {
+            return Err(ConfigError("at least one named client is required"));
+        }
+        Ok(Self {
+            issuer: issuer.into(),
+            audience: audience.into(),
+            person_clients: person_clients.iter().map(|c| (*c).into()).collect(),
+        })
     }
 
     pub(crate) fn verify(
@@ -128,12 +149,11 @@ impl Policy {
             return Err(rejected("unregistered_client"));
         }
         // Only a person's sign-in has an authentication time.
-        if integer("auth_time").is_none() {
-            return Err(rejected("caller_type"));
-        }
+        let signed_in = integer("auth_time").ok_or(rejected("caller_type"))?;
         require_scope(Some(granted), scope)?;
         Ok(Verified {
             subject: subject.into(),
+            signed_in,
             client: client.into(),
             token_id: token_id.into(),
         })
