@@ -23,6 +23,9 @@ private governance, infrastructure or credentials.
 - `adapters/identity/`: experimental GoreeCloud Identity token and device checks,
   with their own toolchain pin and lockfile. Keep the claim rules aligned with
   Identity's service access-token profile.
+- `gateway/`: experimental program that joins both adapters for a private local
+  socket, run by `storage/sqlite/gateway_launcher.py`. Own toolchain pin and
+  lockfile. It must stay closed until a recovery hands over a new epoch.
 - `storage/sqlite/`: private offline queue, replica, recovery authority/witness,
   continuity observation, broker and local ownership reference.
 - `tests/integration/`: synthetic cross-language client/gateway conformance.
@@ -78,6 +81,7 @@ OPEN_SYNC_GATEWAY_FIXTURE="$PWD/target/debug/examples/postgres_gateway" bash sto
 
 For the native adapter, follow [its test instructions](adapters/postgres/README.md#test).
 For the Identity adapter, follow [its test instructions](adapters/identity/README.md#test).
+For the gateway program, follow [its test instructions](gateway/README.md#test).
 
 ## Review and definition of done
 

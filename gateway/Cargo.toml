@@ -1,0 +1,24 @@
+[package]
+name = "open-sync-gateway"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Experimental Open Sync gateway program for a private local socket"
+publish = false
+
+# Standalone like the adapters, so that the core keeps no dependencies.
+[workspace]
+
+[dependencies]
+base64 = "0.23"
+open-sync-core = { path = ".." }
+open-sync-identity = { path = "../adapters/identity" }
+open-sync-postgres = { path = "../adapters/postgres" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+aws-lc-rs = "1"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }

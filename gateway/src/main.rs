@@ -1,0 +1,206 @@
+//! `open-sync-gateway`: serves devices on a private local socket.
+//!
+//! Started only by `storage/sqlite/gateway_launcher.py`, which talks to it over
+//! standard input and output. It stays closed until the launcher hands over a
+//! new epoch, and it stops as soon as the launcher goes away.
+mod config;
+mod server;
+mod service;
+mod turns;
+mod wire;
+
+use config::Config;
+use open_sync_identity::{ConnectError, HttpsIdentity, IdentityAuthenticator, Policy, SystemClock};
+use open_sync_postgres::{AdmissionError, PostgresBackend};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use server::Endpoint;
+use service::{Handover, Service};
+use std::io::{BufRead, Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+use turns::Turns;
+
+/// The launcher gives up after 30 seconds without an answer, and it may have to
+/// wait for one request: Identity, twice for a key change, and the database.
+const MAX_DATABASE_SECONDS: u64 = 10;
+/// More than the largest ledger state: grants, devices and escaping.
+const MAX_ORDER: u64 = 8 * 1024 * 1024;
+
+/// Why the program ended. The texts are fixed and safe to log.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stop {
+    Configuration(&'static str),
+    Unavailable(&'static str),
+    AlreadyRunning,
+    Launcher(&'static str),
+}
+impl Stop {
+    fn code(self) -> u8 {
+        match self {
+            Self::Configuration(_) => 2,
+            Self::Unavailable(_) => 3,
+            Self::AlreadyRunning => 4,
+            Self::Launcher(_) => 5,
+        }
+    }
+    fn text(self) -> &'static str {
+        match self {
+            Self::Configuration(why) | Self::Unavailable(why) | Self::Launcher(why) => why,
+            Self::AlreadyRunning => "another gateway already serves this socket",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Order {
+    Open(Handover),
+    Update(Handover),
+    Status,
+}
+
+fn arguments() -> Result<(PathBuf, u64), Stop> {
+    let given: Vec<_> = std::env::args_os().skip(1).collect();
+    match given.as_slice() {
+        [a, config, b, floor] if a == "--config" && b == "--floor" => floor
+            .to_str()
+            .and_then(|f| f.parse().ok())
+            .map(|floor| (config.into(), floor)),
+        _ => None,
+    }
+    .ok_or(Stop::Configuration(
+        "usage: open-sync-gateway --config FILE --floor EPOCH",
+    ))
+}
+
+type Running = Service<PostgresBackend, HttpsIdentity, SystemClock>;
+
+/// Everything that can fail without touching the recovery epoch.
+fn prepare() -> Result<(Endpoint, Running), Stop> {
+    let (path, floor) = arguments()?;
+    let config = Config::load(&path)?;
+    let endpoint = Endpoint::claim(&config.listen)?;
+    let wrong = Stop::Configuration;
+
+    let i = &config.identity;
+    let clients: Vec<_> = i.clients.iter().map(String::as_str).collect();
+    let policy = Policy::new(
+        &i.issuer,
+        &i.audience,
+        &i.read_scope,
+        &i.write_scope,
+        &clients,
+    )
+    .map_err(|e| wrong(e.0))?;
+    let identity = HttpsIdentity::connect(&i.issuer, &i.audience, &i.key_file, &i.roots_file)
+        .map_err(|e| match e {
+            ConnectError::Configuration(e) => wrong(e.0),
+            ConnectError::Unavailable => Stop::Unavailable("Identity is unavailable"),
+        })?;
+    let checks = IdentityAuthenticator::new(policy, identity, SystemClock::default());
+
+    let p = &config.postgres;
+    if p.deadline_seconds > MAX_DATABASE_SECONDS {
+        return Err(wrong("the database deadline may be at most 10 seconds"));
+    }
+    let database = open_sync_postgres::Config::new(
+        &p.socket,
+        p.port,
+        &p.database,
+        &p.login,
+        Duration::from_secs(p.deadline_seconds),
+    )
+    .and_then(PostgresBackend::connect)
+    .map_err(|e| match e {
+        AdmissionError::Unavailable => Stop::Unavailable("the database is unavailable"),
+        AdmissionError::InvalidConfig => wrong("invalid database settings"),
+        AdmissionError::UnsafeSocketDirectory => wrong("unsafe database socket directory"),
+        AdmissionError::PrivilegedLogin => wrong("the database login is over-privileged"),
+        AdmissionError::UnqualifiedServer => wrong("the database server is not qualified"),
+    })?;
+    let service = Service::new(database, checks, &config.instance, floor)
+        .map_err(|_| wrong("invalid instance"))?;
+    Ok((endpoint, service))
+}
+
+fn tell(value: &Value) -> Result<(), Stop> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{value}")
+        .and_then(|()| out.flush())
+        .map_err(|_| Stop::Launcher("the launcher stopped listening"))
+}
+
+/// Obeys the launcher until it closes standard input.
+fn run(endpoint: Endpoint, service: Running) -> Result<(), Stop> {
+    let path = endpoint.path().to_owned();
+    let mut endpoint = Some(endpoint);
+    let result = obey(&mut endpoint, service);
+    if endpoint.is_none() {
+        // The serving thread holds the lock until the process ends.
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+fn obey(endpoint: &mut Option<Endpoint>, service: Running) -> Result<(), Stop> {
+    let service = Arc::new(Turns::new(service));
+    let mut orders = std::io::stdin().lock();
+    tell(&json!({"ready": true}))?;
+    loop {
+        let mut line = Vec::new();
+        let n = (&mut orders)
+            .take(MAX_ORDER)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| Stop::Launcher("cannot read from the launcher"))?;
+        if n == 0 {
+            return Ok(());
+        }
+        let order = serde_json::from_slice(&line)
+            .map_err(|_| Stop::Launcher("unreadable order from the launcher"))?;
+        let mut held = service
+            .launcher()
+            .map_err(|_| Stop::Launcher("a request failed unexpectedly"))?;
+        let done = match (order, &mut *endpoint) {
+            (Order::Status, _) => {
+                let status = held.status();
+                drop(held);
+                tell(&status)?;
+                continue;
+            }
+            (Order::Open(from), waiting @ Some(_)) => {
+                let done = held.open(&from);
+                if done.is_ok() {
+                    let (endpoint, service) = (waiting.take(), service.clone());
+                    std::thread::spawn(move || {
+                        if let Some(endpoint) = endpoint {
+                            endpoint.serve(service);
+                        }
+                    });
+                }
+                done
+            }
+            (Order::Update(from), None) => held.update(&from),
+            _ => return Err(Stop::Launcher("order out of sequence")),
+        };
+        drop(held);
+        match done {
+            Ok(()) => tell(&json!({"done": true}))?,
+            Err(refused) => {
+                tell(&json!({"refused": refused.0}))?;
+                return Err(Stop::Launcher(refused.0));
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match prepare().and_then(|(endpoint, service)| run(endpoint, service)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(stop) => {
+            eprintln!("open-sync-gateway: {}", stop.text());
+            ExitCode::from(stop.code())
+        }
+    }
+}
