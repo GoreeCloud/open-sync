@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from queue_store import Queue, MAX_ITEMS, MAX_EVENTS, MAX_PAYLOAD, MAX_BYTES
+from queue_store import Queue, MAX_ITEMS, MAX_POSITION, MAX_PAYLOAD, MAX_BYTES
 
 SCOPE=("fixture-instance","account","device","browser","default","settings")
 def m(mid="one",base=0,record="r",payload="01"):
@@ -237,7 +237,7 @@ os._exit(17)
     def test_legacy_schema_migration_forces_bootstrap(self):
         self.q.enqueue(1,m());self.ready()
         with self.q.tx():
-            for table in ("dispatch_attempt","conflict_detail","dispatch","replica","staging","checkpoint"):
+            for table in ("applied","dispatch_attempt","conflict_detail","dispatch","replica","staging","checkpoint"):
                 self.q.db.execute("DROP TABLE "+table)
             self.q.db.execute("UPDATE meta SET version=1,ready=1")
         self.reopen()
@@ -339,7 +339,7 @@ os._exit(17)
     def test_v2_dispatch_migration_preserves_pending_ids(self):
         self.ready();self.q.enqueue(1,m())
         with self.q.tx():
-            for table in ("dispatch_attempt","conflict_detail","dispatch"):
+            for table in ("applied","dispatch_attempt","conflict_detail","dispatch"):
                 self.q.db.execute("DROP TABLE "+table)
             self.q.db.execute("UPDATE meta SET version=2")
         self.reopen()
@@ -389,7 +389,7 @@ os._exit(17)
         self.ready();self.q.enqueue(1,m("first"));self.issue(self.q,1)
         self.q.enqueue(1,m("later",1))
         with self.q.tx():
-            for table in ("dispatch_attempt","conflict_detail"):
+            for table in ("applied","dispatch_attempt","conflict_detail"):
                 self.q.db.execute("DROP TABLE "+table)
             self.q.db.execute("UPDATE meta SET version=3")
         self.reopen()
@@ -512,6 +512,7 @@ sys.exit(0)
         old,batch=self.q.issue_attempt(1)
         self.q.enqueue(1,m("later",1))
         with self.q.tx():
+            self.q.db.execute("DROP TABLE applied")
             self.q.db.execute("DROP TABLE dispatch_attempt")
             self.q.db.execute("UPDATE meta SET version=4")
         self.reopen()
@@ -525,7 +526,7 @@ sys.exit(0)
         import sqlite3
         self.ready();self.q.enqueue(1,m())
         self.q.issue_attempt(1);self.q.close()
-        for table in ("meta","queue","checkpoint","replica","staging","dispatch","conflict_detail","dispatch_attempt"):
+        for table in ("meta","queue","checkpoint","replica","staging","dispatch","conflict_detail","dispatch_attempt","applied"):
             copy=self.path.parent/("missing-"+table+".sqlite")
             copy.write_bytes(self.path.read_bytes());copy.chmod(0o600)
             with closing(sqlite3.connect(copy)) as db, db:db.execute("DROP TABLE "+table)
@@ -539,7 +540,7 @@ sys.exit(0)
     def test_missing_checkpoint_or_meta_row_refuses_open(self):
         import sqlite3
         self.ready();self.q.enqueue(1,m());self.q.close()
-        for table in ("meta","checkpoint"):
+        for table in ("meta","checkpoint","applied"):
             copy=self.path.parent/(table+"-row.sqlite")
             copy.write_bytes(self.path.read_bytes());copy.chmod(0o600)
             with closing(sqlite3.connect(copy)) as db, db:db.execute("DELETE FROM "+table)
@@ -623,11 +624,11 @@ sys.exit(0)
         self.assertEqual(self.path.read_bytes(),before)
         self.assertFalse(self.q.db.in_transaction)
         self.assertEqual(self.q.statuses(),[("one",1,"pending"),("two",1,"pending")])
-        self.q.acknowledge(SCOPE,1,[("one",MAX_EVENTS,1),("two",3,3)],attempt=token)
+        self.q.acknowledge(SCOPE,1,[("one",MAX_POSITION,1),("two",3,3)],attempt=token)
         self.assertEqual(self.q.statuses(),[("one",1,"acked"),("two",1,"acked")])
 
     def test_receipt_cursor_above_reference_history_refused(self):
-        self._assert_invalid_receipts_preserve_batch([("one",MAX_EVENTS+1,1),("two",4,3)])
+        self._assert_invalid_receipts_preserve_batch([("one",MAX_POSITION+1,1),("two",4,3)])
 
     def test_receipt_revision_above_cursor_refused(self):
         self._assert_invalid_receipts_preserve_batch([("one",2,1),("two",1,3)])
@@ -635,7 +636,7 @@ sys.exit(0)
     def test_receipt_replay_may_be_out_of_cursor_order(self):
         token=self._receipt_bounds_fixture()
         # A replay may follow a newer receipt in the same returned batch.
-        valid=[("one",MAX_EVENTS,1),("two",3,3)]
+        valid=[("one",MAX_POSITION,1),("two",3,3)]
         self.q.acknowledge(SCOPE,1,valid,attempt=token)
         self.q.acknowledge(SCOPE,1,valid,attempt=token)
         self.assertEqual(self.q.statuses(),[("one",1,"acked"),("two",1,"acked")])
@@ -720,5 +721,124 @@ sys.exit(0)
             self.q.continuity_snapshot(SCOPE,1)
         self.assertEqual(self.path.read_bytes(),before)
         self.assertFalse(self.q.db.in_transaction)
+
+    # The server forgets replaced versions, so positions and revisions can skip.
+    def test_long_absent_device_skips_forgotten_versions(self):
+        self.ready()
+        self.q.apply_delta(SCOPE,1,0,[self.event(1,1),self.event(2,1,record="gone")],2,False)
+        self.q.enqueue(1,m("mine",record="new"))
+        # 5,000 changes later only three records and their newest versions exist.
+        self.q.apply_delta(SCOPE,1,2,[self.event(9,2,record="gone",payload=None,op="delete")],9,True)
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1)[0],9)
+        self.q.apply_delta(SCOPE,1,9,[self.event(4000,90,record="late"),self.event(5000,4908,payload="beef")],5000,False)
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1),(5000,[
+            ("gone",2,None,1),("late",90,b"\x01",0),("r",4908,b"\xbe\xef",0)]))
+        self.q.apply_delta(SCOPE,1,5000,[],5000,False)
+        self.assertEqual(self.issue(self.q,1),[m("mine",record="new")])
+
+    def test_interrupted_bootstrap_meets_newer_versions(self):
+        self.q.begin_bootstrap(1)
+        self.q.apply_page(SCOPE,1,0,[self.event(1,1),self.event(4,2,record="other")],4,True)
+        self.reopen()
+        self.q.apply_page(SCOPE,1,4,[self.event(7,5,payload="ff")],7,False)
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1),(7,[("other",2,b"\x01",0),("r",5,b"\xff",0)]))
+
+    def test_left_out_record_is_noticed_and_changes_nothing(self):
+        # Three changes, but the page shows records that account for only two.
+        short=[self.event(1,1),self.event(3,1,record="other")]
+        self.q.begin_bootstrap(1)
+        with self.assertRaises(ValueError):self.q.apply_page(SCOPE,1,0,short,3,False)
+        with self.assertRaises(ValueError):self.q.apply_page(SCOPE,1,0,[],3,False)
+        self.assertEqual(self.q.db.execute("SELECT count(*) FROM staging").fetchone(),(0,))
+        self.q.apply_page(SCOPE,1,0,short,3,True)
+        with self.assertRaises(ValueError):self.q.apply_page(SCOPE,1,3,[],3,False)
+        with self.assertRaises(ValueError):self.q.replica_snapshot(1)
+        self.ready()
+        with self.assertRaises(ValueError):self.q.apply_delta(SCOPE,1,0,short,3,False)
+        self.assertEqual(self.q.replica_snapshot(1),(0,[]))
+        self.q.apply_delta(SCOPE,1,0,short,3,True)
+        with self.assertRaises(ValueError):self.q.apply_delta(SCOPE,1,3,[],3,False)
+        self.assertEqual(self.q.replica_snapshot(1)[0],3)
+
+    def test_impossible_positions_and_revisions_refused(self):
+        self.ready()
+        e=self.event
+        for events,position,more in (
+            ([e(2,1),e(1,1,record="b")],1,True),       # goes back
+            ([e(2,1),e(2,1,record="b")],2,False),      # one position twice
+            ([e(3,2),e(5,2)],5,True),                  # a version that is not newer
+            ([e(3,3),e(5,2)],5,True),                  # an older version
+            ([e(2,3)],2,True),                         # more versions than positions
+            ([e(2,3),e(5,1,record="b")],5,True),       # even if the page makes up for it
+            ([e(3,3),e(4,2,record="b")],4,True),       # more changes than positions
+            ([e(3,3)],4,True),([e(3,3)],2,False),      # another end than the last event
+            ([],0,True),([],1,False),                  # no progress, or out of nowhere
+            ([e(MAX_POSITION,1)],MAX_POSITION,True),
+            ([e(MAX_POSITION+1,MAX_POSITION+1)],MAX_POSITION+1,False),
+        ):
+            with self.subTest(events=events,position=position):
+                with self.assertRaises(ValueError):self.q.apply_delta(SCOPE,1,0,events,position,more)
+                self.assertEqual(self.q.replica_snapshot(1),(0,[]))
+        self.q.apply_delta(SCOPE,1,0,[e(MAX_POSITION,MAX_POSITION)],MAX_POSITION,False)
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1)[0],MAX_POSITION)
+
+    def test_more_records_than_a_collection_holds_refused(self):
+        self.ready()
+        for start in range(1,2048,100):
+            stop=min(start+100,2049)
+            self.q.apply_delta(SCOPE,1,start-1,[self.event(i,1,record=f"r{i}") for i in range(start,stop)],stop-1,True)
+        with self.assertRaises(ValueError):
+            self.q.apply_delta(SCOPE,1,2048,[self.event(2049,1,record="r2049")],2049,False)
+        self.q.apply_delta(SCOPE,1,2048,[self.event(2049,2,record="r1")],2049,False)
+        self.assertEqual(len(self.q.replica_snapshot(1)[1]),2048)
+
+    def test_page_beyond_the_size_limit_changes_nothing(self):
+        self.ready()
+        count=MAX_BYTES//MAX_PAYLOAD;payload="ab"*MAX_PAYLOAD
+        events=[self.event(i,1,record=f"r{i}",payload=payload) for i in range(1,count+1)]
+        self.q.apply_delta(SCOPE,1,0,events[:100],100,True)
+        with self.assertRaises(ValueError):
+            self.q.apply_delta(SCOPE,1,100,events[100:]+[self.event(count+1,1,record="more")],count+1,False)
+        self.assertEqual(self.q.replica_snapshot(1)[0],100)
+        self.q.apply_delta(SCOPE,1,100,events[100:],count,False)
+
+    def test_version_five_file_upgrades_with_its_exact_state(self):
+        self.ready()
+        self.q.apply_delta(SCOPE,1,0,[self.event(1,1),self.event(2,2),self.event(3,1,record="other")],3,False)
+        self.q.enqueue(1,m("mine",2));issued=self.issue(self.q,1)
+        with self.q.tx():
+            self.q.db.execute("DROP TABLE applied")
+            self.q.db.execute("UPDATE meta SET version=5")
+        self.reopen()
+        self.assertEqual(self.q.db.execute("SELECT version,ready FROM meta").fetchone(),(6,1))
+        self.assertEqual(self.q.replica_snapshot(1),(3,[("other",1,b"\x01",0),("r",2,b"\x01",0)]))
+        self.assertEqual(self.issue(self.q,1),issued)
+        self.q.apply_delta(SCOPE,1,3,[self.event(9,8)],9,False)
+        # A version 5 file that lost a record is refused, not upgraded.
+        with self.q.tx():
+            self.q.db.execute("DROP TABLE applied")
+            self.q.db.execute("UPDATE meta SET version=5")
+            self.q.db.execute("DELETE FROM replica WHERE record='other'")
+        before=self.path.read_bytes()
+        with self.assertRaises(ValueError):Queue(self.path,SCOPE,1)
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_altered_count_of_changes_refused(self):
+        self.ready()
+        self.q.apply_delta(SCOPE,1,0,[self.event(5,3)],5,True)
+        for changes in (0,2,4,6):
+            with self.subTest(changes=changes):
+                self.q.db.execute("UPDATE applied SET changes=?",(changes,))
+                with self.assertRaises(ValueError):self.q.replica_snapshot(1)
+                with self.assertRaises(ValueError):Queue(self.path,SCOPE,1)
+        # Records and count agree, but no server position allows them.
+        self.q.db.execute("UPDATE applied SET changes=6");self.q.db.execute("UPDATE replica SET revision=6")
+        with self.assertRaises(ValueError):self.q.replica_snapshot(1)
+        self.q.db.execute("UPDATE applied SET changes=3");self.q.db.execute("UPDATE replica SET revision=3")
+        self.assertEqual(self.q.replica_snapshot(1),(5,[("r",3,b"\x01",0)]))
 
 if __name__=="__main__":unittest.main()

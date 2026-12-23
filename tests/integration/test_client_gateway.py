@@ -276,9 +276,9 @@ class Integration(unittest.TestCase):
         self.reopen()
         self.assertEqual(self.q.replica_snapshot(1),(0,[]))
         self.assertEqual(first,self.call("delta d1 0"))
-        self.assertEqual(self.apply_delta_response(1,0,first),(1,True))
+        # The deleted record's first version is forgotten: position 1 is skipped.
+        self.assertEqual(self.apply_delta_response(1,0,first),(2,True))
         self.reopen()
-        self.assertEqual(self.apply_delta_response(1,1,self.call("delta d1 1")),(2,True))
         self.assertEqual(self.apply_delta_response(1,2,self.call("delta d1 2")),(3,False))
         self.reopen()
         self.assertEqual(self.q.replica_snapshot(1),(3,[("keep",1,b"\xff",0),("r",2,None,1)]))
@@ -325,7 +325,54 @@ class Integration(unittest.TestCase):
         self.assertEqual(later,[m("later",2)])
         self.ack(self.scope,1,self.send(later))
         self.assertEqual(self.issue(1),[])
-        self.assertEqual(self.call("bootstrap d2"),"ok 3 3")
+        # Three changes of one record: only the newest is still there.
+        self.assertEqual(self.call("bootstrap d2"),"ok 1 3")
+
+    def test_replacing_a_record_never_fills_up_and_an_absent_device_catches_up(self):
+        self.bootstrap()
+        self.assertEqual(self.call("bootstrap d2"),"ok 0 0")
+        d2=lambda batch:self.send(batch,device="d2")
+        d2([m("a"),m("b",record="gone"),m("c",1,record="gone",payload=None,op="delete")])
+        self.assertEqual(self.apply_delta_response(1,0,self.call("delta d1 0")),(1,True))
+        # d1 is away while d2 replaces one record more often than a collection
+        # used to hold versions.
+        first=None
+        for base in range(1,2113,32):
+            batch=[m(f"n{i}",i,payload=f"{i:08x}") for i in range(base,base+32)]
+            receipts=d2(batch)
+            first=first or (batch,receipts)
+        self.assertEqual(receipts[-1],("n2112",2115,2113))
+        # The last batch can still be retried exactly. The first is long forgotten:
+        # it conflicts, and is never applied again.
+        self.assertEqual(d2(batch),receipts)
+        self.assertEqual(d2(first[0]),"err Conflict n1 r 2113 2113")
+        self.reopen()
+        self.assertEqual(self.apply_delta_response(1,1,self.call("delta d1 1")),(3,True))
+        self.assertEqual(self.apply_delta_response(1,3,self.call("delta d1 3")),(2115,False))
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1),(2115,[("gone",2,None,1),("r",2113,bytes.fromhex("00000840"),0)]))
+        self.q.enqueue(1,m("mine",2113))
+        self.assertEqual(self.send(self.issue(1)),[("mine",2116,2114)])
+
+    def test_bootstrap_finishes_while_records_are_replaced(self):
+        self.assertEqual(self.call("bootstrap d2"),"ok 0 0")
+        self.send([m("a"),m("b",record="b"),m("c",record="c")],device="d2")
+        self.q.begin_bootstrap(1)
+        pages=[]
+        for step,(mode,later) in enumerate((("start",[m("d",1),m("e",1,record="c")]),("next",[m("f",1,record="b")]),
+                                            ("next",[]),("next",[]),("next",[]))):
+            parts=self.call("page d1 "+mode).split()
+            position,more=int(parts[1]),parts[2]=="1"
+            cursor,record,revision,schema,op,payload=parts[3:9]
+            self.q.apply_page(self.scope,1,pages[-1][0] if pages else 0,
+                [dict(cursor=int(cursor),record=record,revision=int(revision),schema=int(schema),op=op,payload=payload)],position,more)
+            pages.append((position,record,int(revision)))
+            if later:self.send(later,device="d2")
+            if not more:break
+        self.assertEqual(pages,[(1,"r",1),(2,"b",1),(4,"r",2),(5,"c",2),(6,"b",2)])
+        self.reopen()
+        self.assertEqual([(r,v) for r,v,_,_ in self.q.replica_snapshot(1)[1]],[("b",2),("c",2),("r",2)])
+        self.assertEqual(self.call("ack d1"),"ok")
 
     def test_delayed_receipt_after_dispatcher_reopen_is_rejected(self):
         self.bootstrap()

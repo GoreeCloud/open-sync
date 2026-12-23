@@ -8,7 +8,16 @@ pub mod gateway;
 pub const MAX_BATCH: usize = 32;
 pub const MAX_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PAGE: usize = 100;
+/// Kept changes in one collection. Only the newest change of a record is kept, so
+/// this is also the number of records, deleted ones included.
 pub const MAX_COLLECTION_EVENTS: usize = 2048;
+/// Last position a collection can reach. Positions are never reused. The bound
+/// keeps them exact in JSON, and the sum over a full collection within an `i64`.
+pub const MAX_POSITION: u64 = (1 << 52) - 1;
+/// Receipts kept for each device in one collection, newest first.
+pub const MAX_DEVICE_RECEIPTS: usize = 256;
+/// A device's whole last batch must stay retryable.
+const _: () = assert!(MAX_DEVICE_RECEIPTS >= MAX_BATCH);
 pub const MAX_SCOPES: usize = 32;
 
 fn valid_id(s: &str) -> bool {
@@ -107,6 +116,22 @@ pub struct Page {
     pub next_cursor: u64,
     pub has_more: bool,
 }
+impl Page {
+    /// Whether this page can be the answer to a pull from `after`: rising
+    /// positions, possible revisions, and progress whenever more is promised.
+    pub fn follows(&self, after: u64, limit: usize) -> bool {
+        let mut last = after;
+        self.events.len() <= limit
+            && self.events.iter().all(|e| {
+                let rises = e.cursor > last;
+                last = e.cursor;
+                rises && (1..=e.cursor).contains(&e.revision)
+            })
+            && self.next_cursor == last
+            && last <= MAX_POSITION
+            && !(self.has_more && (self.events.is_empty() || last == MAX_POSITION))
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
     Denied,
@@ -129,9 +154,38 @@ pub enum Error {
 }
 #[derive(Clone, Default)]
 struct State {
-    revisions: BTreeMap<String, u64>,
+    /// Newest revision of each record and the position that recorded it.
+    heads: BTreeMap<String, Receipt>,
     receipts: BTreeMap<(String, String), (Mutation, Receipt)>,
-    events: Vec<Event>,
+    /// Newest change of each record by position. Replaced ones leave gaps.
+    events: BTreeMap<u64, Event>,
+}
+impl State {
+    /// The newest change of all is always kept, so it marks the position.
+    fn position(&self) -> u64 {
+        self.events
+            .last_key_value()
+            .map_or(0, |(cursor, _)| *cursor)
+    }
+    fn revision(&self, record: &str) -> u64 {
+        self.heads.get(record).map_or(0, |head| head.revision)
+    }
+    /// A retry whose receipt is gone meets a newer revision and conflicts. It
+    /// can never be applied twice.
+    fn forget_old_receipts(&mut self, device: &str) {
+        let mut cursors: Vec<_> = self
+            .receipts
+            .iter()
+            .filter(|((owner, _), _)| owner == device)
+            .map(|(_, (_, receipt))| receipt.cursor)
+            .collect();
+        if cursors.len() > MAX_DEVICE_RECEIPTS {
+            cursors.sort_unstable();
+            let oldest = cursors[cursors.len() - MAX_DEVICE_RECEIPTS];
+            self.receipts
+                .retain(|(owner, _), (_, receipt)| owner != device || receipt.cursor >= oldest);
+        }
+    }
 }
 #[derive(Default)]
 pub struct Engine {
@@ -149,6 +203,8 @@ impl Engine {
 
     /// All-or-nothing in-memory reference batch. Exact retries yield original receipts.
     /// Different content with the same device-scoped mutation ID fails the entire batch.
+    /// Both hold while the receipt is kept; see [`MAX_DEVICE_RECEIPTS`].
+    /// A new change replaces the record's previous one, which is then forgotten.
     pub fn push(
         &mut self,
         p: &Principal,
@@ -174,7 +230,7 @@ impl Engine {
                 result.push(receipt.clone());
                 continue;
             }
-            let current = stage.revisions.get(&m.record).copied().unwrap_or(0);
+            let current = stage.revision(&m.record);
             if current != m.base_revision {
                 return Err(Error::Conflict {
                     mutation_id: m.id.clone(),
@@ -183,35 +239,43 @@ impl Engine {
                     committed_revision: self
                         .scopes
                         .get(&scope)
-                        .and_then(|state| state.revisions.get(&m.record))
-                        .copied()
-                        .unwrap_or(0),
+                        .map_or(0, |state| state.revision(&m.record)),
                 });
             }
-            if stage.events.len() >= MAX_COLLECTION_EVENTS {
+            let position = stage.position();
+            let new_record = current == 0;
+            if position >= MAX_POSITION
+                || (new_record && stage.heads.len() >= MAX_COLLECTION_EVENTS)
+            {
                 return Err(Error::Capacity);
             }
-            let revision = current.checked_add(1).ok_or(Error::Capacity)?;
-            let cursor = (stage.events.len() as u64)
-                .checked_add(1)
-                .ok_or(Error::Capacity)?;
-            stage.events.push(Event {
-                cursor,
-                record: m.record.clone(),
-                revision,
-                schema_version: m.schema_version,
-                operation: m.operation.clone(),
-            });
-            stage.revisions.insert(m.record.clone(), revision);
-            let receipt = Receipt { cursor, revision };
+            let receipt = Receipt {
+                cursor: position + 1,
+                revision: current + 1,
+            };
+            if let Some(replaced) = stage.heads.insert(m.record.clone(), receipt.clone()) {
+                stage.events.remove(&replaced.cursor);
+            }
+            stage.events.insert(
+                receipt.cursor,
+                Event {
+                    cursor: receipt.cursor,
+                    record: m.record.clone(),
+                    revision: receipt.revision,
+                    schema_version: m.schema_version,
+                    operation: m.operation.clone(),
+                },
+            );
             stage.receipts.insert(key, (m.clone(), receipt.clone()));
             result.push(receipt);
         }
+        stage.forget_old_receipts(&p.device);
         self.scopes.insert(scope, stage);
         Ok(result)
     }
     /// Cursors are positions within one authenticated scope. Clients must persist scope
     /// with cursor; production protocol must bind cursor tokens to scope and history epoch.
+    /// Positions rise but may skip: a skipped one held a version that was replaced.
     pub fn pull(
         &self,
         p: &Principal,
@@ -223,20 +287,22 @@ impl Engine {
         if limit == 0 || limit > MAX_PAGE {
             return Err(Error::Invalid);
         }
-        let events: &[Event] = self
-            .scopes
-            .get(&scope)
-            .map(|s| s.events.as_slice())
-            .unwrap_or(&[]);
-        let start = usize::try_from(after).map_err(|_| Error::InvalidCursor)?;
-        if start > events.len() {
+        let state = self.scopes.get(&scope);
+        let position = state.map_or(0, State::position);
+        if after > position {
             return Err(Error::InvalidCursor);
         }
-        let end = start.saturating_add(limit).min(events.len());
+        let events: Vec<_> = state
+            .into_iter()
+            .flat_map(|s| s.events.range(after + 1..))
+            .take(limit)
+            .map(|(_, event)| event.clone())
+            .collect();
+        let next_cursor = events.last().map_or(after, |event| event.cursor);
         Ok(Page {
-            events: events[start..end].to_vec(),
-            next_cursor: end as u64,
-            has_more: end < events.len(),
+            events,
+            next_cursor,
+            has_more: next_cursor < position,
         })
     }
 }
@@ -348,7 +414,7 @@ mod tests {
         let c = collection("browser");
         let p = principal("a", "d", &c);
         let mut e = Engine::default();
-        e.push(&p, &c, &[put("one", "r", 0, 1), put("two", "r", 1, 2)])
+        e.push(&p, &c, &[put("one", "r", 0, 1), put("two", "s", 0, 2)])
             .unwrap();
         let page = e.pull(&p, &c, 0, 1).unwrap();
         assert_eq!(page.next_cursor, 1);
@@ -396,5 +462,229 @@ mod tests {
         let receipts = e.push(&p, &c, &[m, put("two", "r", 1, 2)]).unwrap();
         assert_eq!(receipts[0], first);
         assert_eq!(receipts[1].cursor, 2);
+    }
+    #[test]
+    fn replacing_a_record_never_fills_up_the_collection() {
+        let c = collection("browser");
+        let p = principal("a", "d", &c);
+        let mut e = Engine::default();
+        e.push(&p, &c, &[put("other", "s", 0, 7)]).unwrap();
+        for i in 0..5000 {
+            let receipt = e.push(&p, &c, &[put(&format!("m{i}"), "r", i, i as u8)]);
+            let (cursor, revision) = (i + 2, i + 1);
+            assert_eq!(receipt.unwrap(), [Receipt { cursor, revision }]);
+        }
+        let page = e.pull(&p, &c, 0, 100).unwrap();
+        assert_eq!(page.next_cursor, 5001);
+        assert!(!page.has_more && page.events.len() == 2);
+        assert_eq!(
+            page.events[1].operation,
+            Operation::Put(vec![4999u64 as u8])
+        );
+        // Any position in between is still a valid place to go on from.
+        for after in [1, 2, 2048, 5000] {
+            assert_eq!(e.pull(&p, &c, after, 1).unwrap().events, page.events[1..]);
+        }
+        assert!(e.pull(&p, &c, 5001, 1).unwrap().events.is_empty());
+        assert_eq!(e.pull(&p, &c, 5002, 1), Err(Error::InvalidCursor));
+    }
+    #[test]
+    fn a_full_collection_refuses_only_new_records() {
+        let c = collection("browser");
+        let p = principal("a", "d", &c);
+        let mut e = Engine::default();
+        for n in 0..MAX_COLLECTION_EVENTS / MAX_BATCH {
+            let batch: Vec<_> = (n * MAX_BATCH..(n + 1) * MAX_BATCH)
+                .map(|i| put(&format!("m{i}"), &format!("r{i}"), 0, 1))
+                .collect();
+            e.push(&p, &c, &batch).unwrap();
+        }
+        let extra = put("extra", "extra", 0, 1);
+        let replace = |base| put(&format!("x{base}"), "r1", base, 2);
+        assert_eq!(
+            e.push(&p, &c, &[replace(1), extra.clone()]),
+            Err(Error::Capacity)
+        );
+        assert_eq!(e.push(&p, &c, &[replace(1)]).unwrap()[0].revision, 2);
+        let mut delete = replace(2);
+        delete.operation = Operation::Delete;
+        assert_eq!(e.push(&p, &c, &[delete]).unwrap()[0].revision, 3);
+        // A deleted record keeps its place, or an absent device would never know.
+        assert_eq!(e.push(&p, &c, &[extra]), Err(Error::Capacity));
+        assert_eq!(e.push(&p, &c, &[replace(3)]).unwrap()[0].cursor, 2051);
+    }
+    #[test]
+    fn receipts_outlive_versions_and_a_very_late_retry_conflicts() {
+        let c = collection("browser");
+        let (p, q) = (principal("a", "d", &c), principal("a", "q", &c));
+        let mut e = Engine::default();
+        let first = put("one", "r", 0, 1);
+        let receipt = e.push(&p, &c, &[first.clone()]).unwrap();
+        let quiet = put("one", "s", 0, 1);
+        let quiet_receipt = e.push(&q, &c, &[quiet.clone()]).unwrap();
+        // Names fall while positions rise, so age cannot be read off the name.
+        let later = |i: u64| put(&format!("m{}", 999 - i), "r", i, 2);
+        for i in 1..MAX_DEVICE_RECEIPTS as u64 {
+            e.push(&p, &c, &[later(i)]).unwrap();
+        }
+        // Forgotten long ago, yet still answered exactly and still unchangeable.
+        assert_eq!(e.push(&p, &c, &[first.clone()]).unwrap(), receipt);
+        assert_eq!(
+            e.push(&p, &c, &[put("one", "r", 0, 9)]),
+            Err(Error::ReplayMismatch)
+        );
+        let revision = MAX_DEVICE_RECEIPTS as u64 + 1;
+        e.push(&p, &c, &[put("last", "r", revision - 1, 3)])
+            .unwrap();
+        let before = e.pull(&p, &c, 0, 10).unwrap();
+        assert_eq!(
+            e.push(&p, &c, &[first]),
+            Err(Error::Conflict {
+                mutation_id: "one".into(),
+                record: "r".into(),
+                current_revision: revision,
+                committed_revision: revision
+            })
+        );
+        assert_eq!(e.pull(&p, &c, 0, 10).unwrap(), before);
+        // Only the oldest receipt made room.
+        let (cursor, revision) = (3, 2);
+        assert_eq!(
+            e.push(&p, &c, &[later(1)]).unwrap(),
+            [Receipt { cursor, revision }]
+        );
+        // One busy device does not push out another device's receipts.
+        assert_eq!(e.push(&q, &c, &[quiet]).unwrap(), quiet_receipt);
+    }
+    #[test]
+    fn a_refused_batch_forgets_nothing() {
+        let c = collection("browser");
+        let p = principal("a", "d", &c);
+        let mut e = Engine::default();
+        e.push(&p, &c, &[put("one", "r", 0, 1)]).unwrap();
+        let before = e.pull(&p, &c, 0, 10).unwrap();
+        assert_eq!(
+            e.push(
+                &p,
+                &c,
+                &[
+                    put("two", "r", 1, 2),
+                    put("three", "r", 2, 3),
+                    put("four", "r", 1, 4)
+                ]
+            ),
+            Err(Error::Conflict {
+                mutation_id: "four".into(),
+                record: "r".into(),
+                current_revision: 3,
+                committed_revision: 1
+            })
+        );
+        assert_eq!(e.pull(&p, &c, 0, 10).unwrap(), before);
+    }
+    /// Readers that stop and go on between any two pages end with the newest
+    /// version of every record, and the revisions add up to the position.
+    #[test]
+    fn readers_catch_up_through_any_history() {
+        let c = collection("browser");
+        let p = principal("a", "d", &c);
+        let mut seed = 1u64;
+        let mut random = |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..200 {
+            let mut e = Engine::default();
+            let mut truth = BTreeMap::<String, (u64, Operation)>::new();
+            let mut readers = vec![(0u64, BTreeMap::new()); 3];
+            for step in 0..60 {
+                let record = format!("r{}", random(6));
+                let base = truth.get(&record).map_or(0, |t| t.0);
+                let mut change = put(&format!("m{step}"), &record, base, step);
+                if random(4) == 0 {
+                    change.operation = Operation::Delete;
+                }
+                truth.insert(record, (base + 1, change.operation.clone()));
+                e.push(&p, &c, &[change]).unwrap();
+                let who = random(4) as usize;
+                let last = step == 59;
+                for (n, (position, held)) in readers.iter_mut().enumerate() {
+                    if !last && n != who {
+                        continue;
+                    }
+                    loop {
+                        let page = e.pull(&p, &c, *position, 1 + random(3) as usize).unwrap();
+                        assert!(page.follows(*position, 3));
+                        for event in page.events {
+                            let old = held.insert(event.record, (event.revision, event.operation));
+                            assert!(old.is_none_or(|old: (u64, _)| old.0 < event.revision));
+                        }
+                        *position = page.next_cursor;
+                        if !page.has_more {
+                            assert_eq!(*held, truth);
+                            assert_eq!(held.values().map(|v| v.0).sum::<u64>(), *position);
+                        }
+                        if !last || !page.has_more {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn impossible_pages_do_not_follow() {
+        let event = |cursor, revision| Event {
+            cursor,
+            record: "r".into(),
+            revision,
+            schema_version: 1,
+            operation: Operation::Delete,
+        };
+        let page = |events: &[(u64, u64)], next_cursor, has_more| Page {
+            events: events.iter().map(|(c, r)| event(*c, *r)).collect(),
+            next_cursor,
+            has_more,
+        };
+        assert!(page(&[], 3, false).follows(3, 1));
+        assert!(page(&[(5, 1), (9, 9)], 9, true).follows(3, 2));
+        assert!(page(&[(MAX_POSITION, 1)], MAX_POSITION, false).follows(3, 1));
+        for (bad, limit) in [
+            (page(&[(5, 1), (9, 9)], 9, true), 1),
+            (page(&[(3, 1)], 3, false), 1),
+            (page(&[(5, 1), (5, 2)], 5, false), 2),
+            (page(&[(6, 1), (5, 2)], 5, false), 2),
+            (page(&[(5, 0)], 5, false), 1),
+            (page(&[(5, 6)], 5, false), 1),
+            (page(&[(5, 1)], 6, false), 1),
+            (page(&[(5, 1)], 4, true), 1),
+            (page(&[], 4, false), 1),
+            (page(&[], 3, true), 1),
+            (page(&[(MAX_POSITION, 1)], MAX_POSITION, true), 1),
+            (page(&[(MAX_POSITION + 1, 1)], MAX_POSITION + 1, false), 1),
+        ] {
+            assert!(!bad.follows(3, limit), "{bad:?}");
+        }
+    }
+    #[test]
+    fn the_last_position_is_never_passed() {
+        let c = collection("browser");
+        let p = principal("a", "d", &c);
+        let mut e = Engine::default();
+        e.push(&p, &c, &[put("one", "r", 0, 1)]).unwrap();
+        let state = e.scopes.values_mut().next().unwrap();
+        let mut event = state.events.remove(&1).unwrap();
+        event.cursor = MAX_POSITION - 1;
+        state.heads.get_mut("r").unwrap().cursor = event.cursor;
+        state.events.insert(event.cursor, event);
+        let last = e.push(&p, &c, &[put("two", "r", 1, 2)]).unwrap();
+        assert_eq!(last[0].cursor, MAX_POSITION);
+        assert_eq!(
+            e.push(&p, &c, &[put("three", "r", 2, 3)]),
+            Err(Error::Capacity)
+        );
+        assert_eq!(e.pull(&p, &c, 0, 9).unwrap().next_cursor, MAX_POSITION);
     }
 }

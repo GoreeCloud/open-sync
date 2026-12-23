@@ -45,3 +45,18 @@ Recovery ledger candidate: stop old writers, read independent current floor, con
 Witnessed recovery candidate: explicitly provision a separate epoch/snapshot-digest witness; require exact ledger and witness agreement before reading or reserving. Commit witness before final ledger commit under ordered transactions. Any mismatch, missing state or interrupted cross-store commit closes recovery; never auto-repair. The witness digest is an unkeyed integrity comparison against a separately retained trusted reference, not authenticated provenance. Both stores rolling back together cannot be detected by this reference.
 
 Synthetic recovery admission candidate: issue fresh instance/floor-bound challenge, authenticate current witnessed snapshot with domain-separated HMAC-SHA-256, consume challenge on admission attempt, verify exact current witnessed state under ordered locks, consume admitted epoch before local reconciliation and close gateway on failure. An obsolete authenticated snapshot is not sufficient. This is an in-process reference with injected synthetic key, not a network protocol, Rust verifier, production identity/consent assertion or distributed fence.
+
+## Forgetting replaced versions
+
+A collection keeps the newest change of each record and forgets the one it replaced. Replacing or deleting a record therefore never needs room; only a new record does.
+
+- **Positions** rise by one with every change and are never reused. A forgotten version leaves a gap, so a client accepts any higher position, not only the next one. The last possible position is 2^52 - 1.
+- **Records:** a collection holds at most 2,048, deleted ones included. A deletion is kept for good, because a device that was away has no other way to learn of it. Reusing a collection for ever-new record names still fills it.
+- **Absent devices** continue from their old position, however old, and get the newest version of everything that changed since. They never see the versions in between.
+- **Reading while others write** is safe. A record replaced between two pages comes back later at its new position.
+- **Nothing current is missing:** each change raises exactly one record's revision by one, so all revisions add up to the position. A client checks this on the last page and refuses the page if a record was left out. It finds mistakes, not a server that lies about both.
+- **Retries:** each device's newest 256 receipts are kept, also after the version they acknowledged is gone. That covers the largest batch eight times over, and a client sends only one batch at a time. A later retry meets a newer revision and is refused as a conflict. It can never be applied twice. An old mutation ID with different content is recognized only while its receipt is kept.
+- **Content:** PostgreSQL receipts hold a SHA-256 digest of the request, not its content. A digest can confirm a guess at short, unencrypted content. Forgetting is not secure erasure: database files, logs and backups can hold old content for longer.
+- **History:** an application that wants earlier versions must store them as records of its own.
+
+A client from before this rule refuses the gaps and stops; it does not lose data. A client with this rule also accepts a complete history.

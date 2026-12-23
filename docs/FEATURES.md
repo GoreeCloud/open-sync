@@ -8,6 +8,8 @@ Experimental in-memory reference semantics: account/collection isolation, atomic
 
 **Approved devices (experimental):** the recovery ledger and its witness keep the list of approved devices. Approving one does not disturb the others. Removing one uses a new recovery epoch, so restoring an old backup cannot bring it back. Only a digest of the device's secret is stored, and every change leaves a record. See the [rules and commands](RECOVERY-GATEWAY.md#approved-devices).
 
+**Forgetting replaced versions (experimental):** a collection keeps only the newest change of each record, so replacing the same records never fills it. A device that was away for any length of time still gets the current state, deletions included. Retry receipts are limited to each device's newest 256 and hold no content in PostgreSQL. A client notices when a current record is left out. See the [rules and limits](PROTOCOL.md#forgetting-replaced-versions).
+
 ## Planned
 
 - Mandatory common cloud application-state interface; local-only mode remains available.

@@ -128,7 +128,7 @@ BEGIN
   END;
  END LOOP;
  r:=open_sync.fenced_pull(e,'a','d','browser','default','settings',0,1);
- IF r->>'next_cursor' <> '1' THEN RAISE EXCEPTION 'gateway pull failed'; END IF;
+ IF r->>'next_cursor' <> '2' OR r#>>'{events,0,op}' <> 'delete' THEN RAISE EXCEPTION 'gateway pull failed'; END IF;
  r:=open_sync.fenced_push(e,'a','d','browser','default','settings','[{"id":"one","record":"r","base":0,"schema":1,"op":"put","payload":"01"}]');
  IF r <> '[{"cursor":1,"revision":1}]'::jsonb THEN RAISE EXCEPTION 'gateway retry failed'; END IF;
  BEGIN

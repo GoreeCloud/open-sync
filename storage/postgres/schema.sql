@@ -14,7 +14,8 @@ CREATE TABLE scopes (
     app text NOT NULL CHECK (app ~ '^[A-Za-z0-9_.-]{1,96}$'),
     profile text NOT NULL CHECK (profile ~ '^[A-Za-z0-9_.-]{1,96}$'),
     collection text NOT NULL CHECK (collection ~ '^[A-Za-z0-9_.-]{1,96}$'),
-    cursor bigint NOT NULL DEFAULT 0 CHECK (cursor BETWEEN 0 AND 2048),
+    -- 2^52 - 1: exact in JSON; positions are never reused.
+    cursor bigint NOT NULL DEFAULT 0 CHECK (cursor BETWEEN 0 AND 4503599627370495),
     UNIQUE(account, app, profile, collection)
 );
 CREATE TABLE grants (
@@ -29,6 +30,8 @@ CREATE TABLE records (
     revision bigint NOT NULL CHECK (revision > 0),
     PRIMARY KEY(scope_id, record_id)
 );
+-- Only the newest change of each record, so replaced versions are forgotten and
+-- positions have gaps. Tombstones stay.
 CREATE TABLE events (
     scope_id bigint REFERENCES scopes(id),
     cursor bigint NOT NULL CHECK (cursor > 0),
@@ -39,17 +42,20 @@ CREATE TABLE events (
     CHECK ((operation='put' AND payload IS NOT NULL AND octet_length(payload) BETWEEN 1 AND 65536)
         OR (operation='delete' AND payload IS NULL)),
     PRIMARY KEY(scope_id, cursor),
-    UNIQUE(scope_id, record_id, revision)
+    UNIQUE(scope_id, record_id)
 );
+-- The newest 256 of each device. A receipt outlives the version it acknowledged,
+-- so it keeps a digest of the request and none of its content.
 CREATE TABLE receipts (
     scope_id bigint NOT NULL,
     device text NOT NULL,
     mutation_id text NOT NULL,
-    request jsonb NOT NULL,
+    request_digest bytea NOT NULL CHECK (octet_length(request_digest) = 32),
     cursor bigint NOT NULL,
+    revision bigint NOT NULL CHECK (revision BETWEEN 1 AND cursor),
     PRIMARY KEY(scope_id, device, mutation_id),
-    FOREIGN KEY(scope_id, device) REFERENCES grants(scope_id, device),
-    FOREIGN KEY(scope_id, cursor) REFERENCES events(scope_id, cursor)
+    UNIQUE(scope_id, device, cursor),
+    FOREIGN KEY(scope_id, device) REFERENCES grants(scope_id, device)
 );
 
 -- Database-enforced recovery fence. Epoch 0 admits nobody, so a new database is
@@ -117,7 +123,8 @@ CREATE FUNCTION push(p_account text, p_device text, p_app text, p_profile text,
                      p_collection text, batch jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
 DECLARE s scopes%ROWTYPE; m jsonb; prior receipts%ROWTYPE; head bigint; new_cursor bigint;
-        new_revision bigint; initial_cursor bigint; committed_head bigint; payload_bytes bytea; result jsonb := '[]'::jsonb;
+        new_revision bigint; payload_bytes bytea; digest bytea; result jsonb := '[]'::jsonb;
+        before_batch jsonb := '{}'::jsonb;
 BEGIN
     SELECT * INTO s FROM scopes WHERE account=p_account AND app=p_app AND profile=p_profile
         AND collection=p_collection FOR UPDATE;
@@ -130,7 +137,6 @@ BEGIN
     IF jsonb_array_length(batch) NOT BETWEEN 1 AND 32 THEN
         RAISE EXCEPTION 'invalid batch length' USING ERRCODE='22023';
     END IF;
-    initial_cursor := s.cursor;
     FOR m IN SELECT value FROM jsonb_array_elements(batch) LOOP
         IF jsonb_typeof(m) IS DISTINCT FROM 'object' THEN
             RAISE EXCEPTION 'invalid mutation' USING ERRCODE='22023';
@@ -166,35 +172,50 @@ BEGIN
             END IF;
             payload_bytes := NULL;
         END IF;
+        -- The checks above leave one spelling for each request, and jsonb prints
+        -- equal values alike, so equal requests have equal digests.
+        digest := sha256(convert_to(m::text,'UTF8'));
         SELECT * INTO prior FROM receipts WHERE scope_id=s.id AND device=p_device AND mutation_id=m->>'id';
         IF FOUND THEN
-            IF prior.request IS DISTINCT FROM m THEN RAISE EXCEPTION 'replay mismatch' USING ERRCODE='GC002'; END IF;
-            SELECT revision INTO new_revision FROM events WHERE scope_id=s.id AND cursor=prior.cursor;
-            result := result || jsonb_build_array(jsonb_build_object('cursor',prior.cursor,'revision',new_revision));
+            IF prior.request_digest IS DISTINCT FROM digest THEN RAISE EXCEPTION 'replay mismatch' USING ERRCODE='GC002'; END IF;
+            result := result || jsonb_build_array(jsonb_build_object('cursor',prior.cursor,'revision',prior.revision));
             CONTINUE;
         END IF;
         SELECT revision INTO head FROM records WHERE scope_id=s.id AND record_id=m->>'record';
         head := coalesce(head,0);
         IF head <> (m->>'base')::bigint THEN
-            -- Scope lock protects the pre-batch history. Staged events must not
-            -- masquerade as committed state if the whole batch is rejected.
-            SELECT coalesce(max(revision),0) INTO committed_head FROM events
-                WHERE scope_id=s.id AND record_id=m->>'record' AND cursor<=initial_cursor;
+            -- Revisions staged by this batch must not masquerade as committed
+            -- state if the whole batch is rejected.
             RAISE EXCEPTION 'revision conflict' USING ERRCODE='GC001',
                 DETAIL=jsonb_build_object('mutation_id',m->>'id','record',m->>'record',
-                    'current_revision',head,'committed_revision',committed_head)::text;
+                    'current_revision',head,'committed_revision',
+                    coalesce((before_batch->>(m->>'record'))::bigint,head))::text;
         END IF;
-        IF s.cursor >= 2048 THEN RAISE EXCEPTION 'capacity' USING ERRCODE='54000'; END IF;
+        -- Replacing a record never needs room; a new one does.
+        IF s.cursor >= 4503599627370495 OR (head = 0
+            AND (SELECT count(*) FROM records WHERE scope_id=s.id) >= 2048) THEN
+            RAISE EXCEPTION 'capacity' USING ERRCODE='54000';
+        END IF;
+        IF NOT before_batch ? (m->>'record') THEN
+            before_batch := before_batch || jsonb_build_object(m->>'record',head);
+        END IF;
         new_revision := head+1;
         new_cursor := s.cursor+1;
         INSERT INTO records VALUES(s.id,m->>'record',new_revision)
             ON CONFLICT(scope_id,record_id) DO UPDATE SET revision=excluded.revision;
-        INSERT INTO events VALUES(s.id,new_cursor,m->>'record',new_revision,m->>'op',payload_bytes);
-        INSERT INTO receipts VALUES(s.id,p_device,m->>'id',m,new_cursor);
+        INSERT INTO events VALUES(s.id,new_cursor,m->>'record',new_revision,m->>'op',payload_bytes)
+            ON CONFLICT(scope_id,record_id) DO UPDATE SET cursor=excluded.cursor,
+                revision=excluded.revision,operation=excluded.operation,payload=excluded.payload;
+        INSERT INTO receipts VALUES(s.id,p_device,m->>'id',digest,new_cursor,new_revision);
         UPDATE scopes SET cursor=new_cursor WHERE id=s.id;
         s.cursor := new_cursor;
         result := result || jsonb_build_array(jsonb_build_object('cursor',new_cursor,'revision',new_revision));
     END LOOP;
+    -- A retry whose receipt is gone meets a newer revision and conflicts. It can
+    -- never be applied twice.
+    DELETE FROM receipts WHERE scope_id=s.id AND device=p_device AND cursor <= (
+        SELECT cursor FROM receipts WHERE scope_id=s.id AND device=p_device
+        ORDER BY cursor DESC OFFSET 256 LIMIT 1);
     RETURN result;
 END $$;
 

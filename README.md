@@ -1,6 +1,6 @@
 # GoreeCloud Open Sync
 
-**Internal document revision:** rev.4
+**Internal document revision:** rev.5
 
 **Last edited:** 2026-12-22
 
@@ -10,7 +10,7 @@ Open Sync is the mandatory platform for cloud-based application-state synchroniz
 
 Applications that offer cloud-based application-state synchronization must integrate Open Sync instead of creating independent competing synchronization backends. User enrollment and individual data categories remain consent-controlled; local/offline use remains available wherever feasible. Open Sync is separate from GoreeCloud Sync, whose planned domain is general file and directory synchronization.
 
-Initial integration targets are Browser (bookmarks, settings, extensions), Launcher (portable layouts, preferences and profiles), and Keyboard (layouts, settings, and explicitly opted-in clipboard history). Credentials belong to an approved vault/identity authority rather than ordinary sync collections.
+Initial integration targets are Browser (bookmarks, settings, extensions), Launcher (portable layouts, preferences and profiles), and Keyboard (layouts, settings, and explicitly opted-in clipboard history). Credentials belong to an approved vault/identity authority rather than ordinary sync collections. One exception is allowed: an approved vault may keep copies there that it has already encrypted itself, as long as Open Sync never holds the keys and cannot read them. Open Sync gives such copies no special treatment.
 
 ## Current reference status
 
