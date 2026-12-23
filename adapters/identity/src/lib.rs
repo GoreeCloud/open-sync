@@ -7,6 +7,7 @@
 //!
 //! `jsonwebtoken` parses tokens and verifies signatures. The claim rules are
 //! those of GoreeCloud Identity's service access-token profile.
+mod client_key;
 mod enrollment;
 mod https;
 mod keys;

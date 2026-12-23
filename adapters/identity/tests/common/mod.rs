@@ -25,6 +25,9 @@ pub fn key(index: usize) -> &'static RsaKeyPair {
 pub fn b64(bytes: impl AsRef<[u8]>) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
+pub fn unb64(text: &str) -> Vec<u8> {
+    URL_SAFE_NO_PAD.decode(text).unwrap()
+}
 pub fn jwk(index: usize, kid: &str) -> Value {
     let public = key(index).public_key();
     json!({

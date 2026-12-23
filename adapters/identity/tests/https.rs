@@ -6,6 +6,7 @@ use open_sync_identity::*;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -15,12 +16,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const SECRET: &str = "synthetic-secret-value-01";
-
 struct Request {
     line: String,
     authorization: String,
-    body: String,
+    form: BTreeMap<String, String>,
 }
 struct Reply {
     status: &'static str,
@@ -79,7 +78,7 @@ impl Server {
             .unwrap()
             .signed_by(&leaf_key, &rcgen::Issuer::new(ca, ca_key))
             .unwrap();
-        write_secret(&dir.join("secret"), SECRET, 0o600);
+        write_key(&dir.join("key"), &client_key(), 0o600);
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ServerConfig::builder_with_provider(provider)
@@ -114,10 +113,10 @@ impl Server {
         *self.handler.lock().unwrap() = Box::new(f);
     }
     fn connect(&self) -> Result<HttpsIdentity, ConnectError> {
-        self.connect_with(&self.dir.join("secret"), &self.dir.join("roots.pem"))
+        self.connect_with(&self.dir.join("key"), &self.dir.join("roots.pem"))
     }
-    fn connect_with(&self, secret: &Path, roots: &Path) -> Result<HttpsIdentity, ConnectError> {
-        HttpsIdentity::connect(&self.issuer, AUDIENCE, secret, roots)
+    fn connect_with(&self, key: &Path, roots: &Path) -> Result<HttpsIdentity, ConnectError> {
+        HttpsIdentity::connect(&self.issuer, AUDIENCE, key, roots)
     }
     fn lines(&self) -> Vec<String> {
         let seen = self.seen.lock().unwrap();
@@ -151,7 +150,12 @@ fn serve(
     let request = Request {
         line: head.lines().next().unwrap().into(),
         authorization: field("authorization"),
-        body: String::from_utf8(body).unwrap(),
+        form: String::from_utf8(body)
+            .unwrap()
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(k, v)| (k.into(), v.replace("%3A", ":")))
+            .collect(),
     };
     let r = handler.lock().unwrap()(&request, issuer);
     log.lock().unwrap().push(request);
@@ -187,7 +191,13 @@ fn normal(request: &Request, issuer: &str) -> Reply {
         reply(&live(&claims(issuer, 0)))
     }
 }
-fn write_secret(path: &Path, text: &str, mode: u32) {
+/// The same kind of file that Identity's client-key tool writes.
+fn client_key() -> String {
+    rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .unwrap()
+        .serialize_pem()
+}
+fn write_key(path: &Path, text: &str, mode: u32) {
     fs::write(path, text).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
@@ -227,19 +237,7 @@ fn a_real_token_is_checked_over_verified_https() {
             "POST /realms/personal/protocol/introspect HTTP/1.1",
         ]
     );
-    let expected = {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        format!("Basic {}", STANDARD.encode(format!("{AUDIENCE}:{SECRET}")))
-    };
-    {
-        let seen = server.seen.lock().unwrap();
-        assert_eq!((&*seen[0].authorization, &*seen[1].authorization), ("", ""));
-        assert_eq!(seen[2].authorization, expected);
-        assert_eq!(
-            seen[2].body,
-            format!("token={token}&token_type_hint=access_token")
-        );
-    }
+    check_proofs(&server, &token);
     server.answer(|_, _| reply(&json!({"active": false})));
     assert_eq!(
         auth.authenticate(&given, Access::Read),
@@ -247,12 +245,68 @@ fn a_real_token_is_checked_over_verified_https() {
     );
 }
 
+/// Checks the proofs as Identity would, with the public half only.
+fn check_proofs(server: &Server, token: &str) {
+    use aws_lc_rs::signature::{
+        EcdsaKeyPair, KeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED,
+        ECDSA_P256_SHA256_FIXED_SIGNING,
+    };
+    let pem = fs::read(server.dir.join("key")).unwrap();
+    let der = ureq::tls::PrivateKey::from_pem(&pem).unwrap();
+    let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der.der()).unwrap();
+    let public = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, pair.public_key().as_ref());
+    let point = pair.public_key().as_ref();
+    let named =
+        json!({"crv": "P-256", "kty": "EC", "x": b64(&point[1..33]), "y": b64(&point[33..])});
+    let thumbprint =
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, named.to_string().as_bytes());
+
+    let seen = server.seen.lock().unwrap();
+    // No shared secret is ever sent, and the first two requests say nothing.
+    assert!(seen.iter().all(|r| r.authorization.is_empty()));
+    assert!(seen[..2].iter().all(|r| r.form.is_empty()));
+    let mut used = Vec::new();
+    for request in &seen[2..] {
+        let form = &request.form;
+        assert_eq!(form.len(), 5);
+        assert_eq!(form["client_id"], AUDIENCE);
+        assert_eq!(
+            form["client_assertion_type"],
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+        );
+        assert_eq!(form["token"], token);
+        assert_eq!(form["token_type_hint"], "access_token");
+        let proof = &form["client_assertion"];
+        let (message, signature) = proof.rsplit_once('.').unwrap();
+        public
+            .verify(message.as_bytes(), &unb64(signature))
+            .unwrap();
+        let (header, claims) = message.split_once('.').unwrap();
+        let read = |part| serde_json::from_slice::<Value>(&unb64(part)).unwrap();
+        assert_eq!(
+            read(header),
+            json!({"typ": "JWT", "alg": "ES256", "kid": b64(thumbprint)})
+        );
+        let claims = read(claims);
+        assert_eq!(claims.as_object().unwrap().len(), 6);
+        assert_eq!(claims["iss"], AUDIENCE);
+        assert_eq!(claims["sub"], AUDIENCE);
+        assert_eq!(claims["aud"], json!(server.issuer));
+        let issued = claims["iat"].as_i64().unwrap();
+        assert!((now() - issued).abs() < 30);
+        assert_eq!(claims["exp"].as_i64().unwrap(), issued + 60);
+        assert_eq!(unb64(claims["jti"].as_str().unwrap()).len(), 24);
+        used.push(claims["jti"].clone());
+    }
+    assert_eq!(used.len(), 2);
+    assert_ne!(used[0], used[1], "each proof is used once");
+}
+
 #[test]
 fn only_the_given_roots_and_the_right_host_name_are_trusted() {
     let server = Server::start("localhost");
     let stranger = Server::start("other.example.invalid");
-    let wrong_root =
-        server.connect_with(&server.dir.join("secret"), &stranger.dir.join("roots.pem"));
+    let wrong_root = server.connect_with(&server.dir.join("key"), &stranger.dir.join("roots.pem"));
     assert!(unavailable(wrong_root));
     assert!(unavailable(stranger.connect()));
     assert!(server.lines().is_empty() && stranger.lines().is_empty());
@@ -352,45 +406,52 @@ fn discovery_cannot_move_the_service_to_another_place() {
 #[test]
 fn unsafe_files_are_refused_before_any_network_use() {
     let server = Server::start("localhost");
-    let (secret, roots) = (server.dir.join("secret"), server.dir.join("roots.pem"));
+    let (key, roots) = (server.dir.join("key"), server.dir.join("roots.pem"));
     let path = server.dir.join("candidate");
     let refused = |p: &Path| configuration(server.connect_with(p, &roots));
     assert!(refused(&path), "missing");
+    let good = client_key();
     for mode in [0o640, 0o604, 0o660] {
-        write_secret(&path, SECRET, mode);
+        write_key(&path, &good, mode);
         assert!(refused(&path), "{mode:o}");
     }
+    let other_curve = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    let edwards = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
     for text in [
-        "",
-        "short",
-        "has a space in the text",
-        "colon:colon:colon",
-        "two-lines-of-text\n\n",
+        String::new(),
+        "synthetic-shared-secret".into(),
+        format!("{good}{good}"),
+        fs::read_to_string(&roots).unwrap(),
+        good.replace("PRIVATE KEY", "EC PRIVATE KEY"),
+        good.replacen("MIG", "MIH", 1),
+        other_curve.serialize_pem(),
+        edwards.serialize_pem(),
+        format!("{good}{}", " ".repeat(4096)),
     ] {
-        write_secret(&path, text, 0o600);
-        assert!(refused(&path), "{text:?}");
+        write_key(&path, &text, 0o600);
+        assert!(refused(&path), "{text:.60}");
     }
     fs::remove_file(&path).unwrap();
-    symlink(&secret, &path).unwrap();
+    symlink(&key, &path).unwrap();
     assert!(refused(&path), "link");
     assert!(refused(&server.dir), "directory");
 
     for text in ["", "not a certificate", "-----BEGIN CERTIFICATE-----\nAAAA"] {
         let bad = server.dir.join("bad.pem");
         fs::write(&bad, text).unwrap();
-        assert!(configuration(server.connect_with(&secret, &bad)), "{text}");
+        assert!(configuration(server.connect_with(&key, &bad)), "{text}");
     }
-    assert!(configuration(server.connect_with(&secret, &path.join("x"))));
+    assert!(configuration(server.connect_with(&key, &path.join("x"))));
     for issuer in [
         server.issuer.replace("https:", "http:"),
         format!("{}/", server.issuer),
     ] {
-        let result = HttpsIdentity::connect(&issuer, AUDIENCE, &secret, &roots);
+        let result = HttpsIdentity::connect(&issuer, AUDIENCE, &key, &roots);
         assert!(configuration(result));
     }
-    let result = HttpsIdentity::connect(&server.issuer, "a:b", &secret, &roots);
-    assert!(configuration(result));
     assert!(server.lines().is_empty());
-    write_secret(&secret, &format!("{SECRET}\n"), 0o400);
-    assert!(server.connect().is_ok(), "one final line break is fine");
+    write_key(&path.with_extension("ro"), &good, 0o400);
+    assert!(server
+        .connect_with(&path.with_extension("ro"), &roots)
+        .is_ok());
 }

@@ -1,20 +1,19 @@
 //! The network side: discovery, keys and introspection over verified HTTPS.
+use crate::client_key::ClientKey;
 use crate::token::check_issuer;
 use crate::{ConfigError, IdentityProvider, Outage};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
-use std::fs::{self, File};
-use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ureq::http::Response;
 use ureq::tls::{parse_pem, PemItem, RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY_BYTES: u64 = 64 * 1024;
+const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectError {
@@ -31,25 +30,24 @@ impl From<ConfigError> for ConnectError {
 /// HTTP are never used, and only the given certificate roots are trusted.
 pub struct HttpsIdentity {
     agent: Agent,
-    authorization: String,
+    issuer: String,
+    client_id: String,
+    key: ClientKey,
     keys_url: String,
     introspection_url: String,
 }
 impl HttpsIdentity {
-    /// `client_id` is this service's own confidential client, which has the
-    /// same name as its audience. `secret_file` and `roots_file` are private
-    /// operator files; there are no defaults.
+    /// `client_id` is this service's own client, which has the same name as its
+    /// audience. `key_file` is the private key it signs in with, and
+    /// `roots_file` holds the certificates to trust. There are no defaults.
     pub fn connect(
         issuer: &str,
         client_id: &str,
-        secret_file: &Path,
+        key_file: &Path,
         roots_file: &Path,
     ) -> Result<Self, ConnectError> {
         check_issuer(issuer)?;
-        if !plain(client_id) {
-            return Err(ConfigError("client ID has unsupported characters").into());
-        }
-        let secret = read_secret(secret_file)?;
+        let key = ClientKey::load(key_file)?;
         let agent = agent(roots_file)?;
         let url = format!("{issuer}/.well-known/openid-configuration");
         let found = agent
@@ -76,7 +74,9 @@ impl HttpsIdentity {
         Ok(Self {
             keys_url: endpoint("jwks_uri")?,
             introspection_url: endpoint("introspection_endpoint")?,
-            authorization: format!("Basic {}", STANDARD.encode(format!("{client_id}:{secret}"))),
+            issuer: issuer.into(),
+            client_id: client_id.into(),
+            key,
             agent,
         })
     }
@@ -87,11 +87,23 @@ impl IdentityProvider for HttpsIdentity {
         response.map_err(|_| Outage).and_then(body)
     }
     fn introspect(&mut self, token: &str) -> Result<Vec<u8>, Outage> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Outage)?;
+        let proof = self
+            .key
+            .assertion(&self.client_id, &self.issuer, now.as_secs())
+            .ok_or(Outage)?;
         self.agent
             .post(&self.introspection_url)
-            .header("Authorization", &self.authorization)
             .header("Accept", "application/json")
-            .send_form([("token", token), ("token_type_hint", "access_token")])
+            .send_form([
+                ("client_id", self.client_id.as_str()),
+                ("client_assertion_type", ASSERTION_TYPE),
+                ("client_assertion", &proof),
+                ("token", token),
+                ("token_type_hint", "access_token"),
+            ])
             .map_err(|_| Outage)
             .and_then(body)
     }
@@ -139,37 +151,4 @@ fn body(mut response: Response<Body>) -> Result<Vec<u8>, Outage> {
         .limit(MAX_BODY_BYTES)
         .read_to_vec()
         .map_err(|_| Outage)
-}
-
-/// Characters that mean the same with and without form encoding.
-fn plain(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-}
-
-/// Only its owner may be able to read the file, and it must not be a link.
-fn read_secret(path: &Path) -> Result<String, ConfigError> {
-    let unreadable = |_| ConfigError("cannot read the client secret file");
-    let link = fs::symlink_metadata(path).map_err(unreadable)?;
-    if !link.is_file() {
-        return Err(ConfigError("client secret must be a regular file"));
-    }
-    let file = File::open(path).map_err(unreadable)?;
-    let meta = file.metadata().map_err(unreadable)?;
-    if (meta.dev(), meta.ino()) != (link.dev(), link.ino()) || !meta.is_file() {
-        return Err(ConfigError("client secret file changed while opening"));
-    }
-    if meta.mode() & 0o077 != 0 {
-        return Err(ConfigError("client secret file is open to other users"));
-    }
-    let mut text = String::new();
-    file.take(1024)
-        .read_to_string(&mut text)
-        .map_err(unreadable)?;
-    let secret = text.strip_suffix('\n').unwrap_or(&text);
-    if !(16..=512).contains(&secret.len()) || !plain(secret) {
-        return Err(ConfigError("client secret has an unsupported form"));
-    }
-    Ok(secret.to_owned())
 }
