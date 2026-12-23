@@ -37,16 +37,23 @@ impl Fixture {
                 .into(),
             _lock: lock,
         };
-        fixture.sql("UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL,instance=NULL;");
+        fixture.sql(
+            "UPDATE open_sync.recovery_fence SET epoch=0,grants_epoch=0,origin=NULL,instance=NULL;",
+        );
         fixture.advance(1);
         fixture
     }
     fn advance_sql(epoch: u64) -> String {
         format!("SET ROLE open_sync_recovery; SELECT open_sync.advance_recovery_epoch('{INSTANCE}',{epoch});")
     }
-    /// Acts as the separate recovery authority.
+    /// Acts as the separate recovery authority. Grants are written directly by
+    /// these tests, so the epoch is marked as granted without changing them.
     fn advance(&self, epoch: u64) {
         assert_eq!(self.sql(&Self::advance_sql(epoch)), epoch.to_string());
+        self.keep_grants();
+    }
+    fn keep_grants(&self) {
+        self.sql("UPDATE open_sync.recovery_fence SET grants_epoch=epoch;");
     }
     fn config(&self, login: &str, deadline: u64) -> Config {
         Config::new(&self.socket, 5432, DB, login, Duration::from_secs(deadline)).unwrap()
@@ -526,6 +533,7 @@ fn advancing_the_fence_settles_abandoned_writes_first() {
     assert_eq!(old.push(&p, &c, &batch), Err(Error::StaleEpoch));
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(f.events("native-settle"), settled);
+    f.keep_grants();
     // The new owner resolves the uncertainty with the exact original request.
     let mut new = f.bound(10, 2);
     assert_eq!(new.push(&p, &c, &batch).unwrap(), vec![receipt(1, 1)]);
@@ -536,12 +544,13 @@ fn advancing_the_fence_settles_abandoned_writes_first() {
 #[ignore = "needs the disposable database from test.sh"]
 fn recovery_client_only_moves_its_own_instance_forward() {
     let f = Fixture::new();
-    f.sql("UPDATE open_sync.recovery_fence SET epoch=0,origin=NULL,instance=NULL;");
+    f.sql("UPDATE open_sync.recovery_fence SET epoch=0,grants_epoch=0,origin=NULL,instance=NULL;");
     let mut fence = RecoveryFence::connect(f.config(RECOVERY_LOGIN, 10)).unwrap();
     let state = |instance: Option<&str>, epoch, open_here| FenceStatus {
         instance: instance.map(Into::into),
         epoch,
         open_here,
+        granted: false,
     };
     assert_eq!(fence.status(), Ok(state(None, 0, false)));
     for (instance, epoch) in [(INSTANCE, 0), (INSTANCE, u64::MAX), ("a b", 1), ("", 1)] {
@@ -556,7 +565,7 @@ fn recovery_client_only_moves_its_own_instance_forward() {
     // Matching numbers do not admit another instance's gateway.
     let mut foreign = PostgresBackend::connect(f.config(LOGIN, 10)).unwrap();
     assert_eq!(foreign.bind_epoch("another", 5), Err(Error::Denied));
-    foreign.bind_epoch(INSTANCE, 5).unwrap();
+    assert_eq!(foreign.bind_epoch(INSTANCE, 5), Err(Error::StaleEpoch));
     // A logical restore keeps the row but not the database it was opened on.
     f.sql("UPDATE open_sync.recovery_fence SET origin='elsewhere/1';");
     assert_eq!(fence.status(), Ok(state(Some(INSTANCE), 5, false)));
@@ -602,9 +611,95 @@ fn blocked_advance_is_uncertain_and_safe_to_repeat() {
     drop(input);
     assert!(holder.wait().unwrap().success());
     assert!(fence.advance(INSTANCE, 2).unwrap().open_here);
+    f.keep_grants();
     let mut b = f.bound(10, 2);
     assert_eq!(
         b.push(&p, &c, &[put("one", 0, 1)]).unwrap(),
         vec![receipt(1, 1)]
     );
+}
+
+#[test]
+#[ignore = "needs the disposable database from test.sh"]
+fn the_recovery_client_hands_over_complete_grants_for_one_epoch() {
+    let f = Fixture::new();
+    let (p, q, c) = f.account("native-handover");
+    let mut old = f.backend();
+    old.push(&q, &c, &[put("before", 0, 1)]).unwrap();
+    let grant = |account: &str, device: &str, name: &str| {
+        [account, device, "browser", "default", name].map(String::from)
+    };
+    let mut fence = RecoveryFence::connect(f.config(RECOVERY_LOGIN, 10)).unwrap();
+    let first = [grant("native-handover", "d1", "settings")];
+    let refused = |r| assert_eq!(r, Err(FenceError::Refused));
+    refused(fence.grant(INSTANCE, 2, &first));
+    assert!(!fence.advance(INSTANCE, 2).unwrap().granted);
+    // Locked out, and the new epoch is not usable yet either.
+    assert_eq!(old.pull(&p, &c, 0, 1), Err(Error::StaleEpoch));
+    let mut new = PostgresBackend::connect(f.config(LOGIN, 10)).unwrap();
+    assert_eq!(new.bind_epoch(INSTANCE, 2), Err(Error::StaleEpoch));
+    refused(fence.grant(INSTANCE, 1, &first));
+    let foreign = fence.grant("another", 2, &first);
+    assert_eq!(foreign, Err(FenceError::WrongInstance));
+    let twice = [first[0].clone(), first[0].clone()];
+    assert_eq!(fence.grant(INSTANCE, 2, &twice), Err(FenceError::Invalid));
+    // The second is one the database cannot even parse: still a definite answer.
+    for device in ["d 1", "d\0"] {
+        let unsafe_name = [grant("native-handover", device, "settings")];
+        assert_eq!(
+            fence.grant(INSTANCE, 2, &unsafe_name),
+            Err(FenceError::Invalid)
+        );
+    }
+    assert!(!fence.status().unwrap().granted);
+
+    let done = fence.grant(INSTANCE, 2, &first).unwrap();
+    assert!(done.granted && done.epoch == 2);
+    assert_eq!(fence.grant(INSTANCE, 2, &first), Ok(done.clone()));
+    // Repeating the advance does not take the grants away again.
+    assert_eq!(fence.advance(INSTANCE, 2), Ok(done));
+    new.bind_epoch(INSTANCE, 2).unwrap();
+    // The device that was left out has lost its access, but not its receipts.
+    assert_eq!(new.pull(&q, &c, 0, 1), Err(Error::Denied));
+    assert_eq!(new.pull(&p, &c, 0, 9).unwrap().events.len(), 1);
+
+    // Within the epoch: adding works while the gateway runs, removing does not.
+    let more = [
+        first[0].clone(),
+        grant("native-handover-2", "d9", "bookmarks"),
+    ];
+    fence.grant(INSTANCE, 2, &more).unwrap();
+    let other = Collection {
+        name: "bookmarks".into(),
+        ..c.clone()
+    };
+    let newcomer = Principal::synthetic("native-handover-2", "d9", vec![other.clone()]).unwrap();
+    assert_eq!(
+        new.push(&newcomer, &other, &[put("hello", 0, 1)]).unwrap(),
+        vec![receipt(1, 1)]
+    );
+    assert_eq!(
+        fence.grant(INSTANCE, 2, &more[1..]),
+        Err(FenceError::Invalid)
+    );
+    assert!(new.pull(&p, &c, 0, 1).is_ok());
+
+    // Granted again later, the device finds its own receipt. The same names in
+    // another order are someone else.
+    fence.advance(INSTANCE, 3).unwrap();
+    let back = [
+        grant("native-handover", "d2", "settings"),
+        grant("d1", "native-handover", "settings"),
+    ];
+    fence.grant(INSTANCE, 3, &back).unwrap();
+    let mut last = f.bound(10, 3);
+    assert_eq!(
+        last.push(&q, &c, &[put("before", 0, 1)]).unwrap(),
+        vec![receipt(1, 1)]
+    );
+    assert_eq!(last.pull(&p, &c, 0, 1), Err(Error::Denied));
+    fence.advance(INSTANCE, 4).unwrap();
+    fence.grant(INSTANCE, 4, &[]).unwrap();
+    let mut empty = f.bound(10, 4);
+    assert_eq!(empty.pull(&q, &c, 0, 1), Err(Error::Denied));
 }

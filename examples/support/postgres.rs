@@ -215,6 +215,12 @@ impl FixtureBackend {
             )
             .expect("fixture fence");
         assert_eq!(out.trim(), epoch.to_string());
+        // The fixture writes its grants directly, so they only need confirming.
+        self.query_as(
+            "postgres",
+            "UPDATE open_sync.recovery_fence SET grants_epoch=epoch;",
+        )
+        .expect("fixture grants");
     }
     fn bound(&self) -> Result<u64, Error> {
         self.epoch.ok_or(Error::StaleEpoch)

@@ -24,7 +24,7 @@ use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Client, NoTls, Row};
 
 mod fence;
-pub use fence::{FenceError, FenceStatus, RecoveryFence};
+pub use fence::{FenceError, FenceStatus, Grant, RecoveryFence};
 
 /// The only role the adapter executes storage routines as.
 pub const GATEWAY_ROLE: &str = "open_sync_gateway";

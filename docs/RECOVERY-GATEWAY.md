@@ -35,6 +35,8 @@ A gateway checks its own epoch, but that cannot stop an older gateway that is st
 | The fence only moves forward | An older epoch can never be restored; repeating the current one is a harmless retry |
 | Advancing waits for admitted transactions and queues later ones | Once it returns, no write from an older epoch can commit, including one whose client already gave up |
 | The fence records the server and database it was opened on | A logical restore elsewhere starts closed, even for the epoch in the backup |
+| A new epoch admits nobody until its complete grants are set with `set_grants` | A lock-out really closes the database, and a recovery that stops halfway admits nobody |
+| Within one epoch, `set_grants` can only add | Taking access away always locks out running gateways first |
 | Gateways can call only `confirm_epoch`, `fenced_push` and `fenced_pull` | The unfenced routines are not reachable with a gateway login |
 
 Use the [recovery supervisor](#recovery-supervisor) rather than calling these routines by hand.
@@ -45,7 +47,7 @@ A gateway that the database refuses with `StaleEpoch` closes itself. Its offline
 
 ## Recovery supervisor
 
-[`recovery_supervisor.py`](../storage/sqlite/recovery_supervisor.py) runs a recovery in a fixed order: compare the ledger, the witness and the database; reserve a new epoch; lock out older gateways; admit one new gateway. It reaches the database through [`open-sync-fence`](../adapters/postgres/README.md#recovery-fence-program), whose login can move the fence but cannot read synchronized data.
+[`recovery_supervisor.py`](../storage/sqlite/recovery_supervisor.py) runs a recovery in a fixed order: compare the ledger, the witness and the database; reserve a new epoch; lock out older gateways; set the database's grants from the same snapshot; admit one new gateway. It reaches the database through [`open-sync-fence`](../adapters/postgres/README.md#recovery-fence-program), whose login can move the fence and set grants but cannot read synchronized data.
 
 `status` changes nothing and reports one state:
 
@@ -54,6 +56,7 @@ A gateway that the database refuses with `StaleEpoch` closes itself. Its offline
 | `open` | All three agree | Yes |
 | `never-opened` | New database | Yes |
 | `interrupted-recovery` | An epoch was reserved but never reached the database, or an older database is in place | Yes |
+| `locked-out` | Closed on purpose, or a recovery stopped before its grants were set | Yes |
 | `restored-database` | Logical restore on another server or database | Yes |
 | `authority-unusable` | Ledger or witness is missing, unsafe or disagrees with the other | No |
 | `authority-behind` | The database is ahead: the ledger and witness were rolled back or replaced | No |
@@ -76,7 +79,7 @@ The recovery ledger keeps the list of approved devices beside the grants, and th
 
 | Action | Effect on the epoch | Why |
 | --- | --- | --- |
-| Approve a device | None. Running gateways and other devices are not disturbed | It only adds. If it were rolled back, the device would have to be approved again |
+| Approve a device | None. The [gateway launcher](../gateway/README.md) adds it to the database and the running gateway within seconds. Other devices are not disturbed | It only adds. If it were rolled back, the device would have to be approved again |
 | Remove a device | A new epoch. Every gateway is locked out until recovery completes | A later rollback of the ledger and witness is then behind the database, so it is refused |
 
 Removing a device also removes its grants. After any new epoch the remaining devices must bootstrap again, and work they had queued earlier waits for review. To stop a device at once in a running gateway, call `revoke` first; it cannot return in that epoch.
@@ -91,4 +94,4 @@ python3 -B storage/sqlite/recovery_supervisor.py remove-device OPTIONS --account
 
 `OPTIONS` are the same as for `status`. `devices` prints the list and one record for every change ever made. `remove-device` leaves the database closed until a full recovery runs. If a removal is interrupted after it was recorded, run recovery without repeating it.
 
-**Limits.** The operator is not authenticated and must check the digest with the device's owner. The change record is for people; it is not tamper evidence. PostgreSQL keeps its own grants, which must be changed separately. There is no enrollment screen.
+**Limits.** The operator is not authenticated and must check the digest with the device's owner. The change record is for people; it is not tamper evidence. There is no enrollment screen.

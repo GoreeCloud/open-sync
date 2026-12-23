@@ -1,7 +1,7 @@
 """Supervised recovery: join the witnessed authority to the database fence.
 
 Order is fixed: assess, reserve a new epoch, lock out every older gateway in
-the database, then admit one new gateway. Each run consumes a new epoch, so a
+the database, set the database's grants, then admit one new gateway. Each run consumes a new epoch, so a
 crash anywhere is handled by running it again. Disagreement between the
 ledger, the witness and the database is reported and never repaired here.
 
@@ -43,6 +43,8 @@ class FenceStatus:
     instance: str|None
     epoch: int
     open_here: bool
+    # Whether the grants of this epoch are in place; until then nobody can connect.
+    granted: bool=False
 
 @dataclass(frozen=True)
 class Report:
@@ -62,14 +64,14 @@ class RecoveryHalted(Exception):
         self.report=report
 
 def fence_status(value):
-    if (type(value) is not dict or set(value)!={"version","instance","epoch","open_here"}
-            or value["version"]!=1 or not integer(value["epoch"])
-            or type(value["open_here"]) is not bool
+    if (type(value) is not dict or set(value)!={"version","instance","epoch","open_here","granted"}
+            or value["version"]!=2 or not integer(value["epoch"])
+            or type(value["open_here"]) is not bool or type(value["granted"]) is not bool
             or not (value["instance"] is None or ident(value["instance"]))
             or (value["epoch"]==0)!=(value["instance"] is None)
-            or (value["epoch"]==0 and value["open_here"])):
+            or (value["epoch"]==0 and (value["open_here"] or value["granted"]))):
         raise FenceUncertain
-    return FenceStatus(value["instance"],value["epoch"],value["open_here"])
+    return FenceStatus(value["instance"],value["epoch"],value["open_here"],value["granted"])
 
 def trusted_program(program):
     """An absolute path to a program that no other user can replace."""
@@ -92,9 +94,9 @@ class FenceCommand:
                     "--database",database,"--login",login,"--deadline",str(deadline)]
         self._timeout=deadline+5
 
-    def _run(self,*request):
+    def _run(self,*request,given=""):
         try:
-            done=subprocess.run([*self._argv,*request],stdin=subprocess.DEVNULL,
+            done=subprocess.run([*self._argv,*request],input=given.encode("ascii"),
                                 stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                                 env={},timeout=self._timeout)
         except (OSError,subprocess.TimeoutExpired):
@@ -113,7 +115,15 @@ class FenceCommand:
 
     def advance(self,instance,epoch):
         got=self._run("advance","--instance",instance,"--epoch",str(epoch))
-        if got!=FenceStatus(instance,epoch,True):
+        if (got.instance,got.epoch,got.open_here)!=(instance,epoch,True):
+            raise FenceUncertain
+        return got
+
+    def grant(self,instance,epoch,grants):
+        """Set the complete grants of this epoch, or add to them later."""
+        got=self._run("grant","--instance",instance,"--epoch",str(epoch),
+                      given=json.dumps(grants,separators=(",",":")))
+        if got!=FenceStatus(instance,epoch,True,True):
             raise FenceUncertain
         return got
 
@@ -161,6 +171,9 @@ class RecoverySupervisor:
             state="restored-database"
         elif db.epoch<epoch:
             state="interrupted-recovery"
+        elif not db.granted:
+            # Deliberately, or because a recovery stopped before its grants.
+            state="locked-out"
         else:
             state="open"
         return Report(state,epoch,db.epoch)
@@ -176,23 +189,25 @@ class RecoverySupervisor:
         except ValueError:
             raise RecoveryHalted(Report("concurrent-recovery",old,found.database_epoch,"reserve")) from None
         self._step("reserved")
-        for attempt in range(ATTEMPTS):
-            try:
-                self.fence.advance(self.instance,new.epoch)
-                break
-            except FenceUncertain:
-                # The same epoch is a harmless repeat if the first one landed.
-                if attempt+1==ATTEMPTS:
-                    raise RecoveryHalted(Report("fence-uncertain",new.epoch,None,"fence")) from None
-                self._pause(0.2*2**attempt)
-            except FenceRefused:
-                raise RecoveryHalted(Report("superseded",new.epoch,None,"fence")) from None
-            except FenceWrongInstance:
-                raise RecoveryHalted(Report("wrong-database",new.epoch,None,"fence")) from None
-            except FenceError:
-                raise RecoveryHalted(Report("database-unqualified",new.epoch,None,"fence")) from None
+        self._settle("fence",new.epoch,lambda:self.fence.advance(self.instance,new.epoch))
         self._step("fenced")
         return old,new
+
+    def _settle(self,step,epoch,change):
+        """Both database changes are harmless to repeat if the first one landed."""
+        for attempt in range(ATTEMPTS):
+            try:
+                return change()
+            except FenceUncertain:
+                if attempt+1==ATTEMPTS:
+                    raise RecoveryHalted(Report("fence-uncertain",epoch,None,step)) from None
+                self._pause(0.2*2**attempt)
+            except FenceRefused:
+                raise RecoveryHalted(Report("superseded",epoch,None,step)) from None
+            except FenceWrongInstance:
+                raise RecoveryHalted(Report("wrong-database",epoch,None,step)) from None
+            except FenceError:
+                raise RecoveryHalted(Report("database-unqualified",epoch,None,step)) from None
 
     def lock_out(self,remove=None):
         """Refuse every existing gateway and leave the database closed.
@@ -256,6 +271,8 @@ class RecoverySupervisor:
         authority=self._open_authority()
         try:
             old,new=self._lock_out(authority,self._transition(grants,remove))
+            self._settle("grant",new.epoch,lambda:self.fence.grant(self.instance,new.epoch,new.grants))
+            self._step("granted")
             admission=RecoveryAdmission(key,self.instance,old)
             try:
                 envelope=issuer.issue(authority,admission.challenge())
