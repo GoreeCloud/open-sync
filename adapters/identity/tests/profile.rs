@@ -29,6 +29,10 @@ impl IdentityProvider for Fake {
         s.live_calls += 1;
         s.answer.clone().ok_or(Outage)
     }
+    fn exchange(&mut self, token: &str, _: &str, _: &str) -> Result<Vec<u8>, Outage> {
+        let token = sign(0, &header(), &exchanged(&payload(token)));
+        Ok(exchange_answer(&token).to_string().into_bytes())
+    }
 }
 #[derive(Clone)]
 struct Time(Rc<Cell<i64>>);
@@ -53,7 +57,9 @@ fn setup() -> Setup {
         live_calls: 0,
     }));
     let time = Time(Rc::new(Cell::new(NOW)));
-    let mut auth = IdentityAuthenticator::new(policy(ISSUER), Fake(state.clone()), time.clone());
+    let policy = policy(ISSUER);
+    let consent = consent(&policy, Agreed);
+    let mut auth = IdentityAuthenticator::new(policy, consent, Fake(state.clone()), time.clone());
     auth.replace_enrollments(people());
     Setup { auth, state, time }
 }

@@ -1,8 +1,8 @@
 # GoreeCloud Identity adapter
 
-**Internal document revision:** rev.7
+**Internal document revision:** rev.8
 
-**Last edited:** 2026-12-23T13:33:44+00:00
+**Last edited:** 2026-12-23T19:08:10+00:00
 
 Experimental authentication for the Open Sync gateway. It implements the core crate's `Authenticator` with access tokens from GoreeCloud Identity, following Identity's [service access-token profile](https://github.com/GoreeCloud/identity/blob/main/docs/SERVICE-ACCESS-TOKENS.md). It is tested with synthetic keys, tokens and a local TLS server, and with a [disposable Identity engine](#test-with-the-identity-engine). It is not deployed and uses no live Identity server.
 
@@ -13,6 +13,7 @@ Experimental authentication for the Open Sync gateway. It implements the core cr
 1. **A live access token.** The person signed in to a listed application, and the token was issued by the one configured issuer for this service and this kind of access.
 2. **The device's own secret.** Identity tokens say who signed in, not which device is calling. Each enrolled device has 256 random bits; the gateway keeps only the SHA-256 digest.
 3. **A current grant.** The gateway's grant snapshot still decides which collections the device may use. Signing in never adds access.
+4. **The person's consent,** for everything except the epoch. See [consent](#consent).
 
 Checks run in this order: token form, signature and claims; enrolled device; then Identity is asked whether the token is still active. A token refused locally is never sent to Identity. Identity is asked on every read and write, so signing out takes effect on the next call.
 
@@ -21,6 +22,8 @@ Checks run in this order: token form, signature and claims; enrolled device; the
 | `Unauthenticated` | Bad, expired, revoked or misdirected token, or a device that is unknown or has the wrong secret | 401 |
 | `InsufficientScope` | The token does not allow this kind of access | 403 |
 | `IdentityUnavailable` | The answer could not be checked | 503 |
+| `ConsentRequired` | The person did not agree that this app's data is synchronized, or withdrew | 403 |
+| `ConsentUnavailable` | Nobody could say whether the person agrees | 503 |
 
 An outage is never treated as acceptance. While Identity is down nobody can sync; clients keep their queued work and try again. `last_refusal` gives the operator a fixed reason that contains no token data.
 
@@ -31,9 +34,22 @@ There are no defaults. An operator supplies the issuer, the service's audience, 
 - GoreeCloud's own names are audience `opensync-api` and scopes `opensync.state.read` and `opensync.state.write`, approved by the founder on December 22, 2026. No client is registered on a running Identity server yet.
 - **Key file.** Open Sync signs in to Identity with its own P-256 key, so no shared secret exists. Identity's `client-key` tool makes the file and prints only the public half to register. See [signing in with a key](https://github.com/GoreeCloud/identity/blob/main/docs/SERVICE-ACCESS-TOKENS.md#signing-in-with-a-key). It must be a regular file that only its owner can read. Each request carries a new proof that lasts 60 seconds and names one issuer.
 - Only the certificates in the roots file are trusted. For a public certificate, point it at the system bundle. A self-signed server certificate that is marked as a CA is refused, so give the server a certificate of its own.
-- Redirects, proxy environment variables, plain HTTP and endpoints outside the issuer are refused. Each request has a five-second limit and a 64 KiB answer limit.
+- Redirects, proxy environment variables, plain HTTP and endpoints outside the issuer are refused. Each request has a three-second limit and a 64 KiB answer limit.
 
 Signing keys are cached for five minutes. An unknown key ID causes at most one download every 30 seconds, and a failed download is retried after five.
+
+## Consent
+
+GoreeShield keeps each person's privacy choices. Open Sync asks it before every read and write, and never keeps the answer, so a withdrawal counts at the next request.
+
+1. Identity exchanges the person's token for one that only GoreeShield accepts, following its profile for [calling another service](https://github.com/GoreeCloud/identity/blob/main/docs/SERVICE-ACCESS-TOKENS.md#calling-another-service-for-a-caller). It names the same person and allows one question.
+2. Open Sync checks that token as GoreeShield will: the same person, one permission, not valid for longer than the original.
+3. It sends GoreeShield the token and one purpose. Only `{"allowed": true}` counts as consent. An error, an outage or any other answer stops the request.
+4. It asks Identity again whether the person's own token is still live, because ending that one does not end the exchanged one.
+
+The operator names a purpose for each app. An app without one is never synchronized. The permission `shield.consent.read` is proposed and not registered in GoreeCloud Identity yet.
+
+Withdrawing stops the exchange of data. It does not delete what the server already holds.
 
 ## Operators
 
@@ -49,7 +65,7 @@ Signing keys are cached for five minutes. An unknown key ID causes at most one d
 - A device secret is a bearer secret: anyone who copies it and also has a live token can act as that device. It stands in until Identity defines sender-bound tokens.
 - Keys and secrets are not wiped from memory after use. A new key file is read only at a restart.
 - Shared accounts, service accounts, intermediaries and sender-bound tokens are refused.
-- There is no network listener, request rate limit or consent check here. Every call waits for Identity, one at a time.
+- There is no network listener or request rate limit here. Every call waits for Identity and GoreeShield, one at a time: four questions for a read or write.
 - An installed `log` logger set to trace level may record HTTP details from the client library. Do not enable that in production.
 - Reviewed only by its author.
 
@@ -63,7 +79,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-The tests cover the refusal cases of Identity's reference verifier that apply to person clients, plus devices, enrollment, key rotation, outages, TLS trust, redirects and discovery.
+The tests cover the refusal cases of Identity's reference verifier that apply to person clients, plus devices, enrollment, consent, key rotation, outages, TLS trust, redirects and discovery.
 
 ### Test with the Identity engine
 

@@ -323,7 +323,7 @@ impl<B: StorageBackend> Gateway<B> {
         Ok(())
     }
 
-    fn authorize(&self, s: &Session, c: &Collection) -> Result<Principal, GatewayError> {
+    pub(crate) fn authorize(&self, s: &Session, c: &Collection) -> Result<Principal, GatewayError> {
         if !self.active {
             return Err(GatewayError::Closed);
         }

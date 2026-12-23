@@ -3,7 +3,7 @@
 use aws_lc_rs::rsa::KeySize;
 use aws_lc_rs::signature::{KeyPair, RsaKeyPair, RSA_PKCS1_SHA256};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use open_sync_identity::{DeviceSecret, Enrollment, Policy};
+use open_sync_identity::{Consent, ConsentProvider, DeviceSecret, Enrollment, Outage, Policy};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
@@ -15,6 +15,9 @@ pub const WRITE: &str = "opensync.state.write";
 pub const CLIENT: &str = "sync-desktop";
 pub const MANAGE: &str = "opensync.devices.manage";
 pub const ADMIN_CLIENT: &str = "sync-admin";
+pub const SHIELD: &str = "shield-api";
+pub const CONSENT: &str = "shield.consent.read";
+pub const PURPOSE: &str = "demo-app-sync";
 
 pub fn key(index: usize) -> &'static RsaKeyPair {
     static KEYS: OnceLock<Vec<RsaKeyPair>> = OnceLock::new();
@@ -94,6 +97,40 @@ pub fn live(claims: &Value) -> Value {
 }
 pub fn policy(issuer: &str) -> Policy {
     Policy::new(issuer, AUDIENCE, READ, WRITE, &[CLIENT]).unwrap()
+}
+/// What Identity gives this service in return for a person's token.
+pub fn exchanged(person: &Value) -> Value {
+    let mut claims = person.clone();
+    for (name, value) in [
+        ("aud", SHIELD),
+        ("client_id", AUDIENCE),
+        ("azp", AUDIENCE),
+        ("scope", CONSENT),
+        ("jti", "exchanged"),
+    ] {
+        claims = with(claims, name, json!(value));
+    }
+    claims
+}
+pub fn exchange_answer(token: &str) -> Value {
+    json!({
+        "access_token": token, "token_type": "Bearer", "expires_in": 300,
+        "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+    })
+}
+pub fn payload(token: &str) -> Value {
+    serde_json::from_slice(&unb64(token.split('.').nth(1).unwrap())).unwrap()
+}
+/// GoreeShield when the person agreed to everything.
+pub struct Agreed;
+impl ConsentProvider for Agreed {
+    fn ask(&mut self, _: &str, _: &str) -> Result<Vec<u8>, Outage> {
+        Ok(br#"{"allowed":true}"#.to_vec())
+    }
+}
+pub fn consent(policy: &Policy, provider: impl ConsentProvider + Send + 'static) -> Consent {
+    let purposes = [("browser".into(), PURPOSE.into())].into();
+    Consent::new(policy, SHIELD, CONSENT, purposes, Box::new(provider)).unwrap()
 }
 pub fn secret(byte: u8) -> DeviceSecret {
     DeviceSecret::from_bytes([byte; 32])

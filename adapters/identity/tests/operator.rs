@@ -31,6 +31,9 @@ impl IdentityProvider for Fake {
         let answer = state.answer.clone().unwrap_or_else(|| live(&claims));
         Ok(answer.to_string().into_bytes())
     }
+    fn exchange(&mut self, _: &str, _: &str, _: &str) -> Result<Vec<u8>, Outage> {
+        panic!("an operator's token is never exchanged")
+    }
 }
 struct Fixed;
 impl Clock for Fixed {

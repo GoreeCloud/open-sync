@@ -1,22 +1,24 @@
 # Implemented features
 
-**Internal document revision:** rev.2
+**Internal document revision:** rev.3
 
-**Last edited:** 2026-12-23T13:33:44+00:00
+**Last edited:** 2026-12-23T19:08:10+00:00
 
 Everything here is an experimental reference, tested on Linux with synthetic people and disposable services. Nothing is released or deployed, and no real data should be used. Evidence is in the pull requests listed in the [change log](CHANGELOGS.md).
 
 ## Server side
 
-**Authenticated gateway sessions (experimental):** [`adapters/identity`](../adapters/identity/README.md) checks a GoreeCloud Identity access token and the calling device's own secret on every read and write, and asks Identity each time whether the token is still active. Sign-in never replaces the grant, epoch and bootstrap rules. An Identity outage refuses everyone rather than admitting anyone. Open Sync signs in to Identity with its own key; there is no shared secret. Tested with synthetic tokens, a local TLS server and a disposable Identity engine; a live Identity server, consent and a network listener are not qualified.
+**Authenticated gateway sessions (experimental):** [`adapters/identity`](../adapters/identity/README.md) checks a GoreeCloud Identity access token and the calling device's own secret on every read and write, and asks Identity each time whether the token is still active. Sign-in never replaces the grant, epoch and bootstrap rules. An Identity outage refuses everyone rather than admitting anyone. Open Sync signs in to Identity with its own key; there is no shared secret. Tested with synthetic tokens, a local TLS server and a disposable Identity engine; a live Identity server and a network listener are not qualified.
 
 **Approved devices (experimental):** the recovery ledger and its witness keep the list of approved devices. Approving one does not disturb the others. Removing one uses a new recovery epoch, so restoring an old backup cannot bring it back. Only a digest of the device's secret is stored, and every change leaves a record. See the [rules and commands](RECOVERY-GATEWAY.md#approved-devices).
 
 **Operators (experimental):** approving a device, removing one and ending a lock-out need a person whom the owner named, with the permission `opensync.devices.manage` and a sign-in from the last five minutes. The ledger records who made each change. Locking out needs no sign-in and survives restarts. See the [rules](RECOVERY-GATEWAY.md#operators).
 
+**Consent (experimental):** nothing in a collection is read or written unless its owner currently agrees to it in GoreeShield. The gateway asks before every request and keeps no answer, so a withdrawal counts at once. No answer means no. Tested with GoreeShield's own Privacy Center. See the [rules and limits](../adapters/identity/README.md#consent).
+
 **Forgetting replaced versions (experimental):** a collection keeps only the newest change of each record, so replacing the same records never fills it. A device that was away for any length of time still gets the current state, deletions included. Retry receipts are limited to each device's newest 256 and hold no content in PostgreSQL. A client notices when a current record is left out. See the [rules and limits](PROTOCOL.md#forgetting-replaced-versions).
 
-**Gateway program (experimental):** [`open-sync-gateway`](../gateway/README.md) joins storage, sign-in and approved devices, and serves devices over HTTP on a private local socket. People take turns, so one person's devices cannot hold up another's; see [fair turns](../gateway/README.md#fair-turns). Its launcher recovers first, hands over a new epoch, passes on new approvals to the database and the program, and stops the program when it is superseded. Tested end to end with the real client queue, a disposable database, a stand-in Identity server and a disposable HTTPS proxy, and with the disposable GoreeCloud Identity engine. Not deployed, and not ready for the public internet.
+**Gateway program (experimental):** [`open-sync-gateway`](../gateway/README.md) joins storage, sign-in and approved devices, and serves devices over HTTP on a private local socket. People take turns, so one person's devices cannot hold up another's; see [fair turns](../gateway/README.md#fair-turns). Its launcher recovers first, hands over a new epoch, passes on new approvals to the database and the program, and stops the program when it is superseded. Tested end to end with the real client queue, a disposable database, a stand-in for Identity and GoreeShield, and a disposable HTTPS proxy, and with the disposable GoreeCloud Identity engine. Not deployed, and not ready for the public internet.
 
 **Native PostgreSQL adapter (experimental):** [`adapters/postgres`](../adapters/postgres/README.md) implements the gateway storage contract through a native driver over a private local Unix-domain socket. It refuses over-privileged logins and non-durable servers, bounds every operation with one deadline, validates every response and never retries a write. The live contract and the persistent client scenarios run against a disposable database in the required postgres-contract check. Remote databases, TLS, production credentials, pooling, load and distributed fencing are not qualified.
 

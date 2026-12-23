@@ -1,14 +1,14 @@
 # Roadmap
 
-**Internal document revision:** rev.1
+**Internal document revision:** rev.2
 
-**Last edited:** 2026-12-23T13:00:53+00:00
+**Last edited:** 2026-12-23T19:08:10+00:00
 
 No delivery dates or readiness claims. Work is under way on steps 1, 2 and 6; the order of the next pieces is in [planned features](PLANNED%20FEATURES.md).
 
 | Step | State |
 | --- | --- |
-| 1 | Protocol and Identity contract tested; app registry, consent and threat model open |
+| 1 | Protocol, Identity contract and consent tested; app registry and threat model open |
 | 2 | Tested as a reference on one machine, with an HTTPS proxy; deployment open |
 | 3, 4, 5, 7 | Not started, apart from the offline queue reference in Python |
 | 6 | Isolation, offline recovery and restore tested with disposable services; the rest open |

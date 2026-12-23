@@ -2,6 +2,7 @@
 //! the one secret, Identity's client key, stays in its own file.
 use crate::Stop;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -12,6 +13,7 @@ pub struct Config {
     pub listen: PathBuf,
     pub postgres: Postgres,
     pub identity: Identity,
+    pub consent: Consent,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +33,16 @@ pub struct Identity {
     pub write_scope: String,
     pub clients: Vec<String>,
     pub key_file: PathBuf,
+    pub roots_file: PathBuf,
+}
+/// GoreeShield, and its purpose for each app.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Consent {
+    pub address: String,
+    pub audience: String,
+    pub scope: String,
+    pub purposes: BTreeMap<String, String>,
     pub roots_file: PathBuf,
 }
 impl Config {

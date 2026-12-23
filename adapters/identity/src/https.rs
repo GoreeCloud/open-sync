@@ -1,8 +1,8 @@
-//! The network side: discovery, keys and introspection over verified HTTPS.
+//! The network side: Identity and GoreeShield over verified HTTPS.
 use crate::client_key::ClientKey;
 use crate::token::check_issuer;
-use crate::{ConfigError, IdentityProvider, Outage};
-use serde_json::Value;
+use crate::{ConfigError, ConsentProvider, IdentityProvider, Outage};
+use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,9 +11,14 @@ use ureq::http::Response;
 use ureq::tls::{parse_pem, PemItem, RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body};
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// One request may need six answers: twice a new key, and four questions.
+const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_BODY_BYTES: u64 = 64 * 1024;
 const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+const EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
+/// GoreeShield's address for services, below its public address.
+const CONSENT_PATH: &str = "/service/v1/consent";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectError {
@@ -35,6 +40,7 @@ pub struct HttpsIdentity {
     key: ClientKey,
     keys_url: String,
     introspection_url: String,
+    token_url: String,
 }
 impl HttpsIdentity {
     /// `client_id` is this service's own client, which has the same name as its
@@ -74,11 +80,33 @@ impl HttpsIdentity {
         Ok(Self {
             keys_url: endpoint("jwks_uri")?,
             introspection_url: endpoint("introspection_endpoint")?,
+            token_url: endpoint("token_endpoint")?,
             issuer: issuer.into(),
             client_id: client_id.into(),
             key,
             agent,
         })
+    }
+    /// Sends a form with a new proof of who this service is.
+    fn post<const N: usize>(&self, url: &str, form: [(&str, &str); N]) -> Result<Vec<u8>, Outage> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Outage)?;
+        let proof = self
+            .key
+            .assertion(&self.client_id, &self.issuer, now.as_secs())
+            .ok_or(Outage)?;
+        let own = [
+            ("client_id", self.client_id.as_str()),
+            ("client_assertion_type", ASSERTION_TYPE),
+            ("client_assertion", &proof),
+        ];
+        self.agent
+            .post(url)
+            .header("Accept", "application/json")
+            .send_form(own.into_iter().chain(form))
+            .map_err(|_| Outage)
+            .and_then(body)
     }
 }
 impl IdentityProvider for HttpsIdentity {
@@ -87,23 +115,50 @@ impl IdentityProvider for HttpsIdentity {
         response.map_err(|_| Outage).and_then(body)
     }
     fn introspect(&mut self, token: &str) -> Result<Vec<u8>, Outage> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Outage)?;
-        let proof = self
-            .key
-            .assertion(&self.client_id, &self.issuer, now.as_secs())
-            .ok_or(Outage)?;
+        self.post(
+            &self.introspection_url,
+            [("token", token), ("token_type_hint", "access_token")],
+        )
+    }
+    fn exchange(&mut self, token: &str, audience: &str, scope: &str) -> Result<Vec<u8>, Outage> {
+        self.post(
+            &self.token_url,
+            [
+                ("grant_type", EXCHANGE),
+                ("subject_token", token),
+                ("subject_token_type", ACCESS_TOKEN),
+                ("requested_token_type", ACCESS_TOKEN),
+                ("audience", audience),
+                ("scope", scope),
+            ],
+        )
+    }
+}
+
+/// GoreeShield over HTTPS, with the same strict rules as Identity.
+pub struct HttpsConsent {
+    agent: Agent,
+    url: String,
+}
+impl HttpsConsent {
+    /// `address` is GoreeShield's public address. Nothing is sent to it yet, so
+    /// an outage there refuses requests but never keeps the gateway from starting.
+    pub fn new(address: &str, roots_file: &Path) -> Result<Self, ConfigError> {
+        check_issuer(address).map_err(|_| ConfigError("consent needs a plain https address"))?;
+        Ok(Self {
+            agent: agent(roots_file)?,
+            url: format!("{address}{CONSENT_PATH}"),
+        })
+    }
+}
+impl ConsentProvider for HttpsConsent {
+    fn ask(&mut self, token: &str, purpose: &str) -> Result<Vec<u8>, Outage> {
         self.agent
-            .post(&self.introspection_url)
+            .post(&self.url)
             .header("Accept", "application/json")
-            .send_form([
-                ("client_id", self.client_id.as_str()),
-                ("client_assertion_type", ASSERTION_TYPE),
-                ("client_assertion", &proof),
-                ("token", token),
-                ("token_type_hint", "access_token"),
-            ])
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .send(json!({ "purpose": purpose }).to_string())
             .map_err(|_| Outage)
             .and_then(body)
     }

@@ -3,7 +3,8 @@
 //! [`AuthenticatedGateway`] owns the gateway, so no caller can reach storage or
 //! the synthetic session API except through a method that authenticates that
 //! one call first. Authentication only says who is calling: the gateway's grant
-//! snapshot, epoch and bootstrap rules still decide what the caller may do.
+//! snapshot, epoch and bootstrap rules still decide what the caller may do, and
+//! nothing in a collection moves unless its owner currently agrees to that.
 use crate::gateway::{
     Cursor, Gateway, GatewayError, Position, QueuedBatch, Session, StorageBackend,
 };
@@ -30,10 +31,15 @@ pub enum AuthError {
     InsufficientScope,
     /// The answer could not be checked. Never treat this as acceptance.
     Unavailable,
+    /// The person has not agreed that this collection is synchronized.
+    NoConsent,
+    /// Nobody could say whether the person agrees. Never treat this as consent.
+    ConsentUnavailable,
 }
 
-/// Decides who is calling, for one operation at a time. Implementations must
-/// check liveness on every call and never log or retain credentials.
+/// Decides who is calling and what they agreed to, for one operation at a time.
+/// Implementations must check liveness and consent on every call and never log
+/// or retain credentials or answers.
 pub trait Authenticator {
     type Credentials;
     fn authenticate(
@@ -41,6 +47,14 @@ pub trait Authenticator {
         credentials: &Self::Credentials,
         access: Access,
     ) -> Result<Caller, AuthError>;
+    /// Called after `authenticate` for a collection the device may use, and
+    /// before anything in it is read or written.
+    fn consent(
+        &mut self,
+        credentials: &Self::Credentials,
+        access: Access,
+        collection: &Collection,
+    ) -> Result<(), AuthError>;
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -48,6 +62,8 @@ pub enum RequestError {
     Unauthenticated,
     InsufficientScope,
     IdentityUnavailable,
+    ConsentRequired,
+    ConsentUnavailable,
     Gateway(GatewayError),
 }
 impl From<AuthError> for RequestError {
@@ -56,6 +72,8 @@ impl From<AuthError> for RequestError {
             AuthError::Rejected => Self::Unauthenticated,
             AuthError::InsufficientScope => Self::InsufficientScope,
             AuthError::Unavailable => Self::IdentityUnavailable,
+            AuthError::NoConsent => Self::ConsentRequired,
+            AuthError::ConsentUnavailable => Self::ConsentUnavailable,
         }
     }
 }
@@ -119,7 +137,7 @@ impl<B: StorageBackend, A: Authenticator> AuthenticatedGateway<B, A> {
         credentials: &A::Credentials,
         c: &Collection,
     ) -> Result<(), RequestError> {
-        let s = self.session(credentials, Access::Read)?;
+        let s = self.session_in(credentials, Access::Read, c)?;
         Ok(self.gateway.begin_bootstrap(&s, c)?)
     }
     pub fn acknowledge_bootstrap(
@@ -128,7 +146,7 @@ impl<B: StorageBackend, A: Authenticator> AuthenticatedGateway<B, A> {
         c: &Collection,
         at: &Position,
     ) -> Result<(), RequestError> {
-        let s = self.session(credentials, Access::Read)?;
+        let s = self.session_in(credentials, Access::Read, c)?;
         let cursor = Cursor::resume(&s, c, at);
         Ok(self.gateway.acknowledge_bootstrap(&s, c, &cursor)?)
     }
@@ -139,7 +157,7 @@ impl<B: StorageBackend, A: Authenticator> AuthenticatedGateway<B, A> {
         from: Option<&Position>,
         limit: usize,
     ) -> Result<CallerPage, RequestError> {
-        let s = self.session(credentials, Access::Read)?;
+        let s = self.session_in(credentials, Access::Read, c)?;
         let cursor = from.map(|at| Cursor::resume(&s, c, at));
         let found = self.gateway.pull(&s, c, cursor.as_ref(), limit)?;
         Ok(CallerPage {
@@ -155,11 +173,23 @@ impl<B: StorageBackend, A: Authenticator> AuthenticatedGateway<B, A> {
         c: &Collection,
         mutations: Vec<Mutation>,
     ) -> Result<Vec<Receipt>, RequestError> {
-        let s = self.session(credentials, Access::Write)?;
+        let s = self.session_in(credentials, Access::Write, c)?;
         let batch = QueuedBatch::for_epoch(&s, epoch, c, mutations)?;
         Ok(self.gateway.push(&s, c, &batch)?)
     }
 
+    /// A session for a collection whose owner currently agrees to its use.
+    fn session_in(
+        &mut self,
+        credentials: &A::Credentials,
+        access: Access,
+        c: &Collection,
+    ) -> Result<Session, RequestError> {
+        let s = self.session(credentials, access)?;
+        self.gateway.authorize(&s, c)?;
+        self.authenticator.consent(credentials, access, c)?;
+        Ok(s)
+    }
     /// Never returned or stored: a session lasts for exactly one call.
     fn session(
         &mut self,
@@ -183,6 +213,8 @@ mod tests {
     struct Script {
         fail: Option<AuthError>,
         asked: Vec<Access>,
+        no_consent: Option<AuthError>,
+        consents: Vec<(Access, String)>,
     }
     impl Authenticator for Script {
         type Credentials = &'static str;
@@ -196,6 +228,15 @@ mod tests {
                 account: account.into(),
                 device: device.into(),
             })
+        }
+        fn consent(
+            &mut self,
+            _: &&'static str,
+            access: Access,
+            c: &Collection,
+        ) -> Result<(), AuthError> {
+            self.consents.push((access, c.app.clone()));
+            self.no_consent.map_or(Ok(()), Err)
         }
     }
     fn c() -> Collection {
@@ -240,6 +281,54 @@ mod tests {
         let mut expected = vec![Access::Read; 4];
         expected.push(Access::Write);
         assert_eq!(g.authenticator_mut().asked, expected);
+        // Everything but the epoch concerns someone's data.
+        let mut agreed = vec![(Access::Read, "browser".into()); 3];
+        agreed.push((Access::Write, "browser".into()));
+        assert_eq!(g.authenticator_mut().consents, agreed);
+    }
+
+    #[test]
+    fn without_current_consent_nothing_in_a_collection_moves() {
+        let mut g = open(&["d1"]);
+        let who = "a/d1";
+        ready(&mut g, who);
+        g.push(&who, 1, &c(), vec![m("one", 0)]).unwrap();
+        let cursor = g.pull(&who, &c(), None, 10).unwrap().next;
+        for (cause, seen) in [
+            (AuthError::NoConsent, RequestError::ConsentRequired),
+            (
+                AuthError::ConsentUnavailable,
+                RequestError::ConsentUnavailable,
+            ),
+            // The sign-in ended while consent was being looked up.
+            (AuthError::Rejected, RequestError::Unauthenticated),
+        ] {
+            g.authenticator_mut().no_consent = Some(cause);
+            assert_eq!(g.begin_bootstrap(&who, &c()).as_ref(), Err(&seen));
+            assert_eq!(
+                g.acknowledge_bootstrap(&who, &c(), &cursor).as_ref(),
+                Err(&seen)
+            );
+            assert_eq!(g.pull(&who, &c(), None, 1).as_ref(), Err(&seen));
+            assert_eq!(
+                g.push(&who, 1, &c(), vec![m("two", 1)]).as_ref(),
+                Err(&seen)
+            );
+            assert_eq!(g.epoch(&who).unwrap(), 1);
+        }
+        // Agreeing again continues where the device was.
+        g.authenticator_mut().no_consent = None;
+        let kept = g.pull(&who, &c(), None, 10).unwrap().page.events;
+        assert_eq!(kept.len(), 1);
+        assert!(g.push(&who, 1, &c(), vec![m("two", 1)]).is_ok());
+
+        // Nobody is asked about a collection the device may not use anyway.
+        let mut other = c();
+        other.app = "photos".into();
+        g.authenticator_mut().consents.clear();
+        let denied = RequestError::Gateway(GatewayError::Denied);
+        assert_eq!(g.pull(&who, &other, None, 1), Err(denied));
+        assert!(g.authenticator_mut().consents.is_empty());
     }
 
     #[test]

@@ -153,7 +153,9 @@ class Program(unittest.TestCase):
             "postgres":{"socket":DATABASE,"port":5432,"database":"opensync_fixture","login":"open_sync_native","deadline_seconds":5},
             "identity":{"issuer":self.identity.issuer,"audience":"opensync-api","read_scope":"opensync.state.read",
                 "write_scope":"opensync.state.write","clients":["sync-desktop"],
-                "key_file":str(self.root/"identity"/"client.key"),"roots_file":str(self.root/"identity"/"roots.pem")}}
+                "key_file":str(self.root/"identity"/"client.key"),"roots_file":str(self.root/"identity"/"roots.pem")},
+            "consent":{"address":self.identity.issuer.removesuffix("/a"),"audience":"shield-api","scope":"shield.consent.read",
+                "purposes":{"browser":"demo-app-sync"},"roots_file":str(self.root/"identity"/"roots.pem")}}
         self.configure()
         self.operators=self.root/"operators.json"
         self.operators.write_text(json.dumps({"issuer":self.identity.issuer,"audience":"opensync-api",
@@ -357,6 +359,47 @@ class Program(unittest.TestCase):
         self.assertEqual(rows,[("provision",None),("approve","operator-1"),("recover",None),
             ("lock-out",None),("release","operator-1"),("recover",None)])
 
+    def test_nothing_syncs_unless_its_owner_agrees(self):
+        for device in (self.phone,self.laptop,self.blair):self.approve(device)
+        self.identity.ask("consent","subject-alex","no")
+        # The gateway starts without GoreeShield and refuses until it answers.
+        self.identity.ask("shield-down","yes")
+        gateway=self.serve()
+        phone,laptop,blair=(d.sign_in() for d in (self.phone,self.laptop,self.blair))
+        at={"epoch":self.epoch,"generation":1,"position":0}
+        change={"id":"m","record":"r","base":0,"schema":1,"op":"delete"}
+        everything=({"begin":{"collection":SCOPE}},{"pull":{"collection":SCOPE,"limit":1}},
+            {"acknowledge":{"collection":SCOPE,"at":at}},{"push":{"collection":SCOPE,"epoch":self.epoch,"changes":[change]}})
+        def refused(device,why):
+            for ask in everything:self.assertEqual(device.ask(ask),{"error":why})
+            self.assertEqual(device.epoch(),self.epoch)
+        refused(blair,"consent_unavailable")
+        self.identity.ask("shield-down","no")
+        self.assertEqual(blair.read(),[])
+        self.assertIn("ok",blair.write("hers"))
+        for device in (phone,laptop):refused(device,"consent_required")
+        stored=lambda:sql(f"""SELECT count(*) FROM open_sync.events e JOIN open_sync.scopes s ON s.id=e.scope_id
+            WHERE s.account='{self.account(phone)}';""")
+        self.assertEqual(stored(),"0")
+
+        self.identity.ask("consent","subject-alex","yes")
+        self.assertEqual(phone.read(),[])
+        self.assertIn("ok",phone.write("one"))
+        self.assertEqual(laptop.read(),["one"])
+        # Withdrawing counts at the next request, on every device, and only for Alex.
+        self.identity.ask("consent","subject-alex","no")
+        for device in (phone,laptop):refused(device,"consent_required")
+        self.assertEqual(blair.read(),["hers"])
+        # What was already stored stays, and agreeing again continues from there.
+        self.assertEqual(stored(),"1")
+        self.identity.ask("shield-down","yes")
+        refused(phone,"consent_unavailable")
+        self.identity.ask("shield-down","no")
+        self.identity.ask("consent","subject-alex","yes")
+        self.assertIn("ok",phone.write("two"))
+        self.assertEqual(laptop.read(),["one","two"])
+        self.assertEqual(gateway.poll(),None)
+
     def test_the_real_client_queue_syncs_through_the_program(self):
         self.approve(self.phone);self.approve(self.laptop)
         self.serve()
@@ -427,6 +470,9 @@ class Program(unittest.TestCase):
                 ("postgres",{**self.settings["postgres"],"login":"postgres"}),
                 ("postgres",{**self.settings["postgres"],"deadline_seconds":11}),
                 ("identity",{**self.settings["identity"],"audience":"other"}),
+                ("consent",None),("consent",{**self.settings["consent"],"purposes":{}}),
+                ("consent",{**self.settings["consent"],"scope":"shield.choices.write"}),
+                ("consent",{**self.settings["consent"],"address":"http://localhost"}),
                 ("identity",{**self.settings["identity"],"key_file":str(self.config)})):
             (self.root/"shared").mkdir(exist_ok=True)
             (self.root/"shared").chmod(0o755)
