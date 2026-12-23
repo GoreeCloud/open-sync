@@ -1,10 +1,10 @@
 # GoreeCloud Identity adapter
 
-**Internal document revision:** rev.3
+**Internal document revision:** rev.4
 
 **Last edited:** 2026-12-22
 
-Experimental authentication for the Open Sync gateway. It implements the core crate's `Authenticator` with access tokens from GoreeCloud Identity, following Identity's [service access-token profile](https://github.com/GoreeCloud/identity/blob/main/docs/SERVICE-ACCESS-TOKENS.md). It is tested with synthetic keys, tokens and a local TLS server. It is not deployed, and it has not been tested against a running Identity server.
+Experimental authentication for the Open Sync gateway. It implements the core crate's `Authenticator` with access tokens from GoreeCloud Identity, following Identity's [service access-token profile](https://github.com/GoreeCloud/identity/blob/main/docs/SERVICE-ACCESS-TOKENS.md). It is tested with synthetic keys, tokens and a local TLS server, and with a [disposable Identity engine](#test-with-the-identity-engine). It is not deployed and uses no live Identity server.
 
 `AuthenticatedGateway` in the core crate owns the gateway and authenticates every single call. It keeps no session between calls, and a caller cannot reach the synthetic session API through it.
 
@@ -26,11 +26,11 @@ An outage is never treated as acceptance. While Identity is down nobody can sync
 
 ## Configuration
 
-There are no defaults. An operator supplies the issuer, the service's audience, one read and one write scope, the list of client applications, a client secret file and a certificate roots file.
+There are no defaults. An operator supplies the issuer, the service's audience, one read and one write scope, the list of client applications, a key file and a certificate roots file.
 
 - GoreeCloud's own names are audience `opensync-api` and scopes `opensync.state.read` and `opensync.state.write`, approved by the founder on December 22, 2026. No client is registered on a running Identity server yet.
-- The secret file must be a regular file that only its owner can read.
-- Only the certificates in the roots file are trusted. For a public certificate, point it at the system bundle.
+- **Key file.** Open Sync signs in to Identity with its own P-256 key, so no shared secret exists. Identity's `client-key` tool makes the file and prints only the public half to register. See [signing in with a key](https://github.com/GoreeCloud/identity/blob/main/docs/SERVICE-ACCESS-TOKENS.md#signing-in-with-a-key). It must be a regular file that only its owner can read. Each request carries a new proof that lasts 60 seconds and names one issuer.
+- Only the certificates in the roots file are trusted. For a public certificate, point it at the system bundle. A self-signed server certificate that is marked as a CA is refused, so give the server a certificate of its own.
 - Redirects, proxy environment variables, plain HTTP and endpoints outside the issuer are refused. Each request has a five-second limit and a 64 KiB answer limit.
 
 Signing keys are cached for five minutes. An unknown key ID causes at most one download every 30 seconds, and a failed download is retried after five.
@@ -43,7 +43,7 @@ Signing keys are cached for five minutes. An unknown key ID causes at most one d
 
 - Devices are approved with an operator command. There is no enrollment screen, and nothing passes a new list to a running gateway yet.
 - A device secret is a bearer secret: anyone who copies it and also has a live token can act as that device. It stands in until Identity defines sender-bound tokens.
-- Secrets are not wiped from memory after use.
+- Keys and secrets are not wiped from memory after use. A new key file is read only at a restart.
 - Shared accounts, service accounts, intermediaries and sender-bound tokens are refused.
 - There is no network listener, request rate limit or consent check here. Every call waits for Identity, one at a time.
 - An installed `log` logger set to trace level may record HTTP details from the client library. Do not enable that in production.
@@ -60,3 +60,7 @@ cargo test --locked
 ```
 
 The tests cover the refusal cases of Identity's reference verifier that apply to person clients, plus devices, enrollment, key rotation, outages, TLS trust, redirects and discovery.
+
+### Test with the Identity engine
+
+`examples/identity_check.rs` puts the complete gateway behind a line-based test interface. The Identity repository builds it at a pinned revision and drives it with real engine tokens for synthetic people, in `tools/open_sync_fixture.py`. That covers sharing between one person's devices, separation between people and Spaces, wrong and removed devices, scopes, revocation, sign-out, disabled accounts and apps, and signing-key rotation. Results for an exact revision are in that repository's hosted runs. The example is for tests only and keeps data in memory.
