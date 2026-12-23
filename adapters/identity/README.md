@@ -1,8 +1,8 @@
 # GoreeCloud Identity adapter
 
-**Internal document revision:** rev.8
+**Internal document revision:** rev.9
 
-**Last edited:** 2026-12-23T19:08:10+00:00
+**Last edited:** 2026-12-23T20:11:09+00:00
 
 Experimental authentication for the Open Sync gateway. It implements the core crate's `Authenticator` with access tokens from GoreeCloud Identity, following Identity's [service access-token profile](https://github.com/GoreeCloud/identity/blob/main/docs/SERVICE-ACCESS-TOKENS.md). It is tested with synthetic keys, tokens and a local TLS server, and with a [disposable Identity engine](#test-with-the-identity-engine). It is not deployed and uses no live Identity server.
 
@@ -47,7 +47,7 @@ GoreeShield keeps each person's privacy choices. Open Sync asks it before every 
 3. It sends GoreeShield the token and one purpose. Only `{"allowed": true}` counts as consent. An error, an outage or any other answer stops the request.
 4. It asks Identity again whether the person's own token is still live, because ending that one does not end the exchanged one.
 
-The operator names a purpose for each app. An app without one is never synchronized. The permission `shield.consent.read` is proposed and not registered in GoreeCloud Identity yet.
+The operator names a purpose for each app. An app without one is never synchronized. The founder approved the permission `shield.consent.read` on December 23, 2026.
 
 Withdrawing stops the exchange of data. It does not delete what the server already holds.
 
