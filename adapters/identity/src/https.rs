@@ -1,7 +1,9 @@
 //! The network side: Identity and GoreeShield over verified HTTPS.
 use crate::client_key::ClientKey;
 use crate::token::check_issuer;
-use crate::{ConfigError, ConsentProvider, IdentityProvider, Outage};
+use crate::{
+    ConfigError, ConsentProvider, IdentityProvider, Outage, ProgramSignIn, WithdrawalProvider,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -17,8 +19,9 @@ const MAX_BODY_BYTES: u64 = 64 * 1024;
 const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 const EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
-/// GoreeShield's address for services, below its public address.
+/// GoreeShield's addresses for programs, below its public address.
 const CONSENT_PATH: &str = "/service/v1/consent";
+const WITHDRAWAL_PATH: &str = "/service/v1/withdrawal";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectError {
@@ -114,10 +117,18 @@ impl IdentityProvider for HttpsIdentity {
     }
 }
 
+impl ProgramSignIn for HttpsIdentity {
+    fn own_token(&mut self, scope: &str) -> Result<Vec<u8>, Outage> {
+        let form = [("grant_type", "client_credentials"), ("scope", scope)];
+        self.post(&self.token_url, form)
+    }
+}
+
 /// GoreeShield over HTTPS, with the same strict rules as Identity.
+#[derive(Clone)]
 pub struct HttpsConsent {
     agent: Agent,
-    url: String,
+    address: String,
 }
 impl HttpsConsent {
     /// `address` is GoreeShield's public address. Nothing is sent to it yet, so
@@ -126,20 +137,29 @@ impl HttpsConsent {
         check_issuer(address).map_err(|_| ConfigError("consent needs a plain https address"))?;
         Ok(Self {
             agent: agent(roots_file)?,
-            url: format!("{address}{CONSENT_PATH}"),
+            address: address.into(),
         })
+    }
+    fn post(&self, path: &str, token: &str, question: &Value) -> Result<Vec<u8>, Outage> {
+        self.agent
+            .post(format!("{}{path}", self.address))
+            .header("Accept", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .send(question.to_string())
+            .map_err(|_| Outage)
+            .and_then(body)
     }
 }
 impl ConsentProvider for HttpsConsent {
     fn ask(&mut self, token: &str, purpose: &str) -> Result<Vec<u8>, Outage> {
-        self.agent
-            .post(&self.url)
-            .header("Accept", "application/json")
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Content-Type", "application/json")
-            .send(json!({ "purpose": purpose }).to_string())
-            .map_err(|_| Outage)
-            .and_then(body)
+        self.post(CONSENT_PATH, token, &json!({ "purpose": purpose }))
+    }
+}
+impl WithdrawalProvider for HttpsConsent {
+    fn since(&mut self, token: &str, purpose: &str, person: &str) -> Result<Vec<u8>, Outage> {
+        let question = json!({"purpose": purpose, "person": person});
+        self.post(WITHDRAWAL_PATH, token, &question)
     }
 }
 

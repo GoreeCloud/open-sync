@@ -1,8 +1,8 @@
 # Planned features
 
-**Internal document revision:** rev.5
+**Internal document revision:** rev.6
 
-**Last edited:** 2026-12-24T12:55:40+00:00
+**Last edited:** 2026-12-24T18:26:10+00:00
 
 Nothing here is finished. Parts of the later list exist as tested references; see [implemented features](IMPLEMENTED%20FEATURES.md).
 
@@ -10,7 +10,6 @@ Nothing here is finished. Parts of the later list exist as tested references; se
 
 | Feature | Needs first | Done when |
 | --- | --- | --- |
-| Delete an app's data 30 days after its owner withdrew consent | A permission to ask GoreeShield since when a choice is withdrawn | The data is gone after 30 days even if no device connects, and agreeing again in time keeps it |
 | Encryption by the device | A reviewed, maintained library and a recovery policy | The server stores only what it cannot read, and a lost device does not mean lost data |
 | Limits for strangers | A choice for the HTTPS proxy | A flood from one address cannot stop the family's devices, shown by a test |
 | First client library | The items above | A real app passes the shared conformance tests offline and online |

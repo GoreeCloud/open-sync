@@ -320,12 +320,19 @@ END $$;
 -- of its devices that may use it. All or nothing, and harmless to repeat.
 CREATE FUNCTION forget(p_account text, p_device text, p_app text) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
-DECLARE s scopes%ROWTYPE;
 BEGIN
     PERFORM 1 FROM scopes WHERE account=p_account AND app=p_app ORDER BY id FOR UPDATE;
     PERFORM 1 FROM grants g JOIN scopes t ON t.id=g.scope_id
         WHERE t.account=p_account AND t.app=p_app AND g.device=p_device AND g.active FOR SHARE OF g;
     IF NOT FOUND THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
+    PERFORM expire(p_account, p_app);
+END $$;
+-- The same without a device, for someone who withdrew consent and may have none left.
+CREATE FUNCTION expire(p_account text, p_app text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+DECLARE s scopes%ROWTYPE;
+BEGIN
+    PERFORM 1 FROM scopes WHERE account=p_account AND app=p_app ORDER BY id FOR UPDATE;
     FOR s IN SELECT * FROM scopes WHERE account=p_account AND app=p_app AND cursor > start ORDER BY id LOOP
         -- Uses up one position, so that every earlier one is outdated.
         PERFORM clear_scope(s.id, least(s.cursor+1, 4503599627370495));
@@ -420,6 +427,20 @@ BEGIN
     PERFORM forget(p_account, p_device, p_app);
     RETURN p_epoch;
 END $$;
+CREATE FUNCTION fenced_expire(p_epoch bigint, p_account text, p_app text) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+BEGIN
+    PERFORM require_epoch(p_epoch);
+    PERFORM expire(p_account, p_app);
+    RETURN p_epoch;
+END $$;
+-- Whether anything is left to delete. Names nobody: the caller has to know whom it means.
+CREATE FUNCTION fenced_holds(p_epoch bigint, p_account text, p_app text) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+BEGIN
+    PERFORM require_epoch(p_epoch);
+    RETURN EXISTS (SELECT 1 FROM scopes WHERE account=p_account AND app=p_app AND cursor > start);
+END $$;
 REVOKE ALL ON ALL TABLES IN SCHEMA open_sync FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA open_sync FROM PUBLIC;
 GRANT USAGE ON SCHEMA open_sync TO open_sync_gateway, open_sync_recovery;
@@ -427,6 +448,8 @@ GRANT EXECUTE ON FUNCTION confirm_epoch(text,bigint) TO open_sync_gateway;
 GRANT EXECUTE ON FUNCTION fenced_push(bigint,text,text,text,text,text,jsonb) TO open_sync_gateway;
 GRANT EXECUTE ON FUNCTION fenced_pull(bigint,text,text,text,text,text,bigint,integer) TO open_sync_gateway;
 GRANT EXECUTE ON FUNCTION fenced_forget(bigint,text,text,text) TO open_sync_gateway;
+GRANT EXECUTE ON FUNCTION fenced_expire(bigint,text,text) TO open_sync_gateway;
+GRANT EXECUTE ON FUNCTION fenced_holds(bigint,text,text) TO open_sync_gateway;
 GRANT EXECUTE ON FUNCTION advance_recovery_epoch(text,bigint) TO open_sync_recovery;
 GRANT EXECUTE ON FUNCTION deletions(text,bigint) TO open_sync_recovery;
 GRANT EXECUTE ON FUNCTION restore_deletions(text,bigint,jsonb) TO open_sync_recovery;

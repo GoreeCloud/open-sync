@@ -21,6 +21,9 @@ MAX_COLLECTIONS=32
 MAX_GRANT_BYTES=2*1024*1024
 # 128 devices of three 96-byte identifiers and one digest.
 MAX_DEVICE_BYTES=64*1024
+# Everyone who ever had a device, so more than there can be devices.
+MAX_PEOPLE=1024
+MAX_PEOPLE_BYTES=256*1024
 DIGEST=re.compile(r"[0-9a-f]{64}")
 
 class StaleState(ValueError):
@@ -43,6 +46,9 @@ class Snapshot:
     held: bool=False
     # (account, app, profile, collection, last deleted position)
     deletions: tuple=()
+    # (account, subject) of everyone who ever had a device. Without this, nobody
+    # could be asked about data that outlived its owner's last device.
+    people: tuple=()
 
 def canonical_grants(grants):
     if not isinstance(grants,(tuple,list)) or len(grants)>MAX_PRINCIPALS*MAX_COLLECTIONS:
@@ -67,22 +73,29 @@ def canonical_devices(devices):
     if not isinstance(devices,(tuple,list)) or len(devices)>MAX_PRINCIPALS:
         raise ValueError("invalid device enrollments")
     result=[]
-    subjects={}
-    accounts={}
     for row in devices:
         if (not isinstance(row,(tuple,list)) or len(row)!=4 or not all(ident(x) for x in row[:3])
                 or type(row[3]) is not str or DIGEST.fullmatch(row[3]) is None):
             raise ValueError("invalid device enrollment")
-        account,_,subject,_=row
-        if (accounts.setdefault(subject,account)!=account
-                or subjects.setdefault(account,subject)!=subject):
-            raise ValueError("one person must have exactly one account")
         result.append(tuple(row))
+    canonical_people({(row[0],row[2]) for row in result})
     if len({row[:2] for row in result})!=len(result):
         raise ValueError("device enrolled twice")
     if len({row[3] for row in result})!=len(result):
         raise ValueError("two devices share a secret")
     return tuple(sorted(result))
+
+def canonical_people(rows):
+    """One person per account and one account per person, for good."""
+    if not isinstance(rows,(tuple,list,set)) or len(rows)>MAX_PEOPLE:
+        raise ValueError("invalid people")
+    for row in rows:
+        if not isinstance(row,(tuple,list)) or len(row)!=2 or not all(ident(x) for x in row):
+            raise ValueError("invalid person")
+    rows=sorted(map(tuple,rows))
+    if any(len({row[i] for row in rows})!=len(rows) for i in (0,1)):
+        raise ValueError("one person must have exactly one account")
+    return tuple(rows)
 
 def canonical_deletions(rows):
     """At most as many as there can be grants, one position per collection."""
@@ -159,6 +172,7 @@ class Changes:
             if any(row[:2]==(account,device) for row in old.grants):
                 raise ValueError("device already has grants")
             return replace(old,revision=old.revision+1,
+                people=canonical_people({*old.people,(account,subject)}),
                 devices=canonical_devices((*old.devices,(account,device,subject,digest))),
                 grants=canonical_grants((*old.grants,*((account,device,*c) for c in collections))))
         return self._change(make,"approve",account,device,operator)
@@ -207,6 +221,7 @@ class RecoveryAuthority(Changes):
         if not ident(instance) or instance in (".",".."):
             raise ValueError("invalid instance")
         first=Snapshot(instance,0,canonical_grants(grants),canonical_devices(devices))
+        people=canonical_people({(row[0],row[2]) for row in first.devices})
         path=private_parent(Path(path))
         cls._check_name(path)
         # Refuse stale sidecars even if the primary file disappeared.
@@ -223,14 +238,15 @@ class RecoveryAuthority(Changes):
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE authority (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                version INTEGER NOT NULL CHECK(version=4),
+                version INTEGER NOT NULL CHECK(version=5),
                 instance TEXT NOT NULL,
                 epoch INTEGER NOT NULL CHECK(epoch>=0),
                 revision INTEGER NOT NULL CHECK(revision>=0),
                 held INTEGER NOT NULL CHECK(held IN (0,1)),
                 grants TEXT NOT NULL,
                 devices TEXT NOT NULL,
-                deletions TEXT NOT NULL)""")
+                deletions TEXT NOT NULL,
+                people TEXT NOT NULL)""")
             db.execute("""CREATE TABLE history (
                 revision INTEGER PRIMARY KEY,
                 epoch INTEGER NOT NULL,
@@ -238,8 +254,8 @@ class RecoveryAuthority(Changes):
                 account TEXT, device TEXT,
                 at INTEGER NOT NULL,
                 operator TEXT)""")
-            db.execute("INSERT INTO authority VALUES(1,4,?,0,0,0,?,?,'[]')",
-                       (instance,cls._encode(first.grants),cls._encode(first.devices)))
+            db.execute("INSERT INTO authority VALUES(1,5,?,0,0,0,?,?,'[]',?)",
+                       (instance,cls._encode(first.grants),cls._encode(first.devices),cls._encode(people)))
             db.execute("INSERT INTO history VALUES(0,0,'provision',NULL,NULL,?,NULL)",(int(time.time()),))
             db.execute("COMMIT")
         finally:
@@ -324,12 +340,14 @@ class RecoveryAuthority(Changes):
             CASE WHEN typeof(devices)='text' AND
                 length(CAST(devices AS BLOB)) BETWEEN 2 AND ? THEN devices END,
             CASE WHEN typeof(deletions)='text' AND
-                length(CAST(deletions AS BLOB)) BETWEEN 2 AND ? THEN deletions END
-            FROM authority LIMIT 2""",(MAX_GRANT_BYTES,MAX_DEVICE_BYTES,MAX_GRANT_BYTES)).fetchall()
+                length(CAST(deletions AS BLOB)) BETWEEN 2 AND ? THEN deletions END,
+            CASE WHEN typeof(people)='text' AND
+                length(CAST(people AS BLOB)) BETWEEN 2 AND ? THEN people END
+            FROM authority LIMIT 2""",(MAX_GRANT_BYTES,MAX_DEVICE_BYTES,MAX_GRANT_BYTES,MAX_PEOPLE_BYTES)).fetchall()
         if len(rows)!=1:
             raise ValueError("missing or duplicate authority state")
-        one,version,instance,epoch,revision,held,grants,devices,deletions=rows[0]
-        if ((one,version,instance)!=(1,4,self.instance) or not integer(epoch)
+        one,version,instance,epoch,revision,held,grants,devices,deletions,people=rows[0]
+        if ((one,version,instance)!=(1,5,self.instance) or not integer(epoch)
                 or not integer(revision,epoch) or type(held) is not int or held not in (0,1)):
             raise ValueError("authority instance, version or epoch mismatch")
         # Every change left exactly one record, and the last one is this state.
@@ -337,9 +355,12 @@ class RecoveryAuthority(Changes):
             (SELECT epoch FROM history ORDER BY revision DESC LIMIT 1) FROM history""").fetchone()
         if kept!=(revision+1,revision,epoch):
             raise ValueError("authority history mismatch")
-        return Snapshot(instance,epoch,self._decode(grants,canonical_grants),
-                        self._decode(devices,canonical_devices),revision,held==1,
-                        self._decode(deletions,canonical_deletions))
+        found=Snapshot(instance,epoch,self._decode(grants,canonical_grants),
+                       self._decode(devices,canonical_devices),revision,held==1,
+                       self._decode(deletions,canonical_deletions),self._decode(people,canonical_people))
+        if not {(row[0],row[2]) for row in found.devices}<=set(found.people):
+            raise ValueError("a device belongs to nobody")
+        return found
 
     def current(self):
         with self.tx():
@@ -361,9 +382,10 @@ class RecoveryAuthority(Changes):
         with self.tx():
             old=self._read()
             new=make(old)
-            self.db.execute("""UPDATE authority SET epoch=?,revision=?,held=?,grants=?,devices=?,deletions=?
+            self.db.execute("""UPDATE authority SET epoch=?,revision=?,held=?,grants=?,devices=?,deletions=?,people=?
                 WHERE singleton=1""",(new.epoch,new.revision,int(new.held),self._encode(new.grants),
-                                      self._encode(new.devices),self._encode(new.deletions)))
+                                      self._encode(new.devices),self._encode(new.deletions),
+                                      self._encode(new.people)))
             self.db.execute("INSERT INTO history VALUES(?,?,?,?,?,?,?)",
                             (new.revision,new.epoch,action,account,device,int(time.time()),operator))
             if confirm is not None:

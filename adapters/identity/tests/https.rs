@@ -557,6 +557,52 @@ fn consent_is_asked_with_an_exchanged_token_and_nothing_else() {
 }
 
 #[test]
+fn a_program_asks_as_itself_with_its_own_key() {
+    let server = Server::start("localhost");
+    let (key, roots) = (server.dir.join("key"), server.dir.join("roots.pem"));
+    let mut program = HttpsIdentity::connect(&server.issuer, CLEANER, &key, &roots).unwrap();
+    server.answer(|_, _| reply(&program_answer("own")));
+    assert!(program.own_token(WITHDRAWALS).is_ok());
+    {
+        let seen = server.seen.lock().unwrap();
+        let request = seen.last().unwrap();
+        assert_eq!(
+            request.line,
+            "POST /realms/personal/protocol/token HTTP/1.1"
+        );
+        assert!(request.authorization.is_empty());
+        let form = &request.form;
+        assert_eq!(form.len(), 5);
+        assert_eq!(form["client_id"], CLEANER);
+        assert_eq!(form["grant_type"], "client_credentials");
+        assert_eq!(form["scope"], WITHDRAWALS);
+        assert_eq!(form["client_assertion"].split('.').count(), 3);
+    }
+    let address = server.issuer.strip_suffix("/realms/personal").unwrap();
+    let mut shield = HttpsConsent::new(address, &roots).unwrap();
+    server.answer(|_, _| reply(&json!({"withdrawn_at": 1_798_000_000})));
+    let answer = shield.since("own", PURPOSE, "subject-1").unwrap();
+    assert_eq!(answer, br#"{"withdrawn_at":1798000000}"#);
+    {
+        let seen = server.seen.lock().unwrap();
+        let request = seen.last().unwrap();
+        assert_eq!(request.line, "POST /service/v1/withdrawal HTTP/1.1");
+        assert_eq!(request.authorization, "Bearer own");
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body, json!({"purpose": PURPOSE, "person": "subject-1"}));
+    }
+    for status in ["401 Unauthorized", "404 Not Found", "503 Unavailable"] {
+        server.answer(move |_, _| Reply {
+            status,
+            ..reply(&json!({"withdrawn_at": 1_798_000_000}))
+        });
+        let none = Err(Outage);
+        assert_eq!(shield.since("own", PURPOSE, "subject-1"), none, "{status}");
+        assert_eq!(program.own_token(WITHDRAWALS), none);
+    }
+}
+
+#[test]
 fn a_person_signs_in_with_the_browser_for_one_change() {
     let server = Server::start("localhost");
     let roots = server.dir.join("roots.pem");

@@ -14,7 +14,8 @@ mod wire;
 use config::Config;
 use door::Door;
 use open_sync_identity::{
-    ConnectError, Consent, HttpsConsent, HttpsIdentity, IdentityAuthenticator, Policy, SystemClock,
+    Asking, ConnectError, Consent, HttpsConsent, HttpsIdentity, IdentityAuthenticator, Policy,
+    SystemClock, Withdrawals,
 };
 use open_sync_postgres::{AdmissionError, PostgresBackend};
 use serde::Deserialize;
@@ -33,6 +34,11 @@ use std::time::Duration;
 const MAX_DATABASE_SECONDS: u64 = 10;
 /// More than the largest ledger state: grants, devices and escaping.
 const MAX_ORDER: u64 = 8 * 1024 * 1024;
+
+/// Between two looks for withdrawals that are old enough, and after one that got
+/// no answer. The first look is right after the start.
+const CLEANUP: Duration = Duration::from_secs(6 * 60 * 60);
+const CLEANUP_RETRY: Duration = Duration::from_secs(10 * 60);
 
 /// Why the program ended. The texts are fixed and safe to log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,18 +106,31 @@ fn prepare() -> Result<(Endpoint, Running), Stop> {
         &clients,
     )
     .map_err(|e| wrong(e.0))?;
-    let c = config.consent;
-    let consent = HttpsConsent::new(&c.address, &c.roots_file)
-        .and_then(|shield| {
-            Consent::new(&policy, &c.audience, &c.scope, c.purposes, Box::new(shield))
-        })
+    let (c, w) = (config.consent, config.withdrawals);
+    let shield = HttpsConsent::new(&c.address, &c.roots_file).map_err(|e| wrong(e.0))?;
+    let asking = Asking::new(
+        &i.issuer,
+        &c.audience,
+        &w.scope,
+        &w.client,
+        c.purposes.clone(),
+        Box::new(shield.clone()),
+    )
+    .map_err(|e| wrong(e.0))?;
+    let consent = Consent::new(&policy, &c.audience, &c.scope, c.purposes, Box::new(shield))
         .map_err(|e| wrong(e.0))?;
-    let identity = HttpsIdentity::connect(&i.issuer, &i.audience, &i.key_file, &i.roots_file)
-        .map_err(|e| match e {
+    let connect = |client: &str, key_file: &PathBuf| {
+        HttpsIdentity::connect(&i.issuer, client, key_file, &i.roots_file).map_err(|e| match e {
             ConnectError::Configuration(e) => wrong(e.0),
             ConnectError::Unavailable => Stop::Unavailable("Identity is unavailable"),
-        })?;
-    let checks = IdentityAuthenticator::new(policy, consent, identity, SystemClock::default());
+        })
+    };
+    let (devices, cleaner) = (
+        connect(&i.audience, &i.key_file)?,
+        connect(&w.client, &w.key_file)?,
+    );
+    let checks = IdentityAuthenticator::new(policy, consent, devices, SystemClock::default());
+    let withdrawals = Withdrawals::new(asking, cleaner, SystemClock::default());
 
     let p = &config.postgres;
     if p.deadline_seconds > MAX_DATABASE_SECONDS {
@@ -132,7 +151,7 @@ fn prepare() -> Result<(Endpoint, Running), Stop> {
         AdmissionError::PrivilegedLogin => wrong("the database login is over-privileged"),
         AdmissionError::UnqualifiedServer => wrong("the database server is not qualified"),
     })?;
-    let service = Service::new(database, checks, &config.instance, floor)
+    let service = Service::new(database, checks, withdrawals, &config.instance, floor)
         .map_err(|_| wrong("invalid instance"))?;
     Ok((endpoint, service))
 }
@@ -179,6 +198,16 @@ fn obey(endpoint: &mut Option<Endpoint>, service: Running) -> Result<(), Stop> {
             (Order::Open(from), waiting @ Some(_)) => {
                 let done = door.open(&from).map_err(broken)?;
                 if done.is_ok() {
+                    let cleaner = door.clone();
+                    std::thread::spawn(move || loop {
+                        let answered = cleaner
+                            .clean_up()
+                            .unwrap_or_else(|_| std::process::exit(70));
+                        if !answered {
+                            eprintln!("open-sync-gateway: withdrawals could not be checked; nothing was deleted, trying again in 10 minutes");
+                        }
+                        std::thread::sleep(if answered { CLEANUP } else { CLEANUP_RETRY });
+                    });
                     let (endpoint, door) = (waiting.take(), door.clone());
                     std::thread::spawn(move || {
                         if let Some(endpoint) = endpoint {

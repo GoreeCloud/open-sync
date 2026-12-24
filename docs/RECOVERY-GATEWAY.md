@@ -1,8 +1,8 @@
 # Synthetic recovery gateway and storage contract
 
-**Internal document revision:** rev.4
+**Internal document revision:** rev.5
 
-**Last edited:** 2026-12-24T12:55:40+00:00
+**Last edited:** 2026-12-24T18:26:10+00:00
 
 The Rust gateway owns a StorageBackend and begins closed. Its dependency-free interface accepts scoped push/pull calls with the existing core's atomicity and receipt contract. Engine implements this interface in memory; the test-only process bridge and the experimental [native adapter](../adapters/postgres/README.md) implement it over PostgreSQL.
 
@@ -41,7 +41,7 @@ A gateway checks its own epoch, but that cannot stop an older gateway that is st
 | The fence records the server and database it was opened on | A logical restore elsewhere starts closed, even for the epoch in the backup |
 | A new epoch admits nobody until its complete grants are set with `set_grants` | A lock-out really closes the database, and a recovery that stops halfway admits nobody |
 | Within one epoch, `set_grants` can only add | Taking access away always locks out running gateways first |
-| Gateways can call only `confirm_epoch`, `fenced_push`, `fenced_pull` and `fenced_forget` | The unfenced routines are not reachable with a gateway login |
+| Gateways can call only `confirm_epoch`, `fenced_push`, `fenced_pull`, `fenced_forget`, `fenced_holds` and `fenced_expire` | The unfenced routines are not reachable with a gateway login |
 
 Use the [recovery supervisor](#recovery-supervisor) rather than calling these routines by hand.
 
@@ -77,7 +77,7 @@ A refused state changes nothing and is never repaired automatically. `authority-
 
 **Launcher.** [`gateway_launcher.py`](../gateway/README.md) runs the recovery and then one gateway program, and stops it when a newer epoch appears.
 
-**Limits.** The witness and ledger use format 4, which adds [deletions](#deletions). Older formats are refused; none was ever deployed. Trusted local supervisor only, without production deployment or key custody.
+**Limits.** The witness and ledger use format 5, which adds [deletions](#deletions) and the people behind each account. Older formats are refused; none was ever deployed. Trusted local supervisor only, without production deployment or key custody.
 
 ## Deletions
 
@@ -87,7 +87,7 @@ A person can [delete an app's data](PROTOCOL.md#deleting-an-apps-data) from the 
 2. The launcher notices within seconds and copies the list from the database into the ledger and its witness.
 3. Every recovery repeats what the database does not know, before it sets any grants. Deletions that only the database knows are added to the ledger.
 
-This needs no operator, because the person already decided and the entries can only grow. `devices` lists them. There can be 4,096; one more is refused with nothing deleted.
+This needs no operator, because the person already decided and the entries can only grow. The same happens when the service deletes data [30 days after a withdrawal](PROTOCOL.md#deleting-30-days-after-a-withdrawal). `devices` lists the deletions. There can be 4,096; one more is refused with nothing deleted.
 
 **Limits.** If the database is lost within those few seconds, before the ledger has the deletion, an older backup brings the data back. Devices that saw the deletion then refuse to sync with it. Stop the gateway before restoring a database, and let the launcher start the next one.
 
@@ -131,6 +131,8 @@ The recovery ledger keeps the list of approved devices beside the grants, and th
 | --- | --- | --- |
 | Approve a device | None. The [gateway launcher](../gateway/README.md) adds it to the database and the running gateway within seconds. Other devices are not disturbed | It only adds. If it were rolled back, the device would have to be approved again |
 | Remove a device | A new epoch. Every gateway is locked out until recovery completes | A later rollback of the ledger and witness is then behind the database, so it is refused |
+
+The ledger also keeps which person each account belongs to, and does not forget that when the last device is removed. Otherwise nobody could ask whether that person withdrew consent, and their data would stay for good. The account can never be given to another person. `devices` lists these people.
 
 Removing a device also removes its grants. After any new epoch the remaining devices must bootstrap again, and work they had queued earlier waits for review. To stop a device at once in a running gateway, call `revoke` first; it cannot return in that epoch.
 

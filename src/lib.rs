@@ -324,8 +324,19 @@ impl Engine {
         if !p.uses(app) {
             return Err(Error::Denied);
         }
-        for ((account, c), state) in &mut self.scopes {
-            if *account == p.account && c.app == app && state.position() > state.start {
+        self.expire(&p.account, app);
+        Ok(())
+    }
+    /// Whether an account still keeps anything for one application.
+    pub fn holds(&self, account: &str, app: &str) -> bool {
+        self.scopes
+            .iter()
+            .any(|((a, c), state)| a == account && c.app == app && state.position() > state.start)
+    }
+    /// Like [`Self::forget`], decided by the service instead of a device.
+    pub fn expire(&mut self, account: &str, app: &str) {
+        for ((a, c), state) in &mut self.scopes {
+            if a == account && c.app == app && state.position() > state.start {
                 // Uses up one position, so that every earlier one is outdated.
                 *state = State {
                     start: (state.position() + 1).min(MAX_POSITION),
@@ -333,7 +344,6 @@ impl Engine {
                 };
             }
         }
-        Ok(())
     }
 }
 
@@ -750,6 +760,7 @@ mod tests {
             e.push(who, c, &[put("one", "r", 0, 1), put("two", "r", 1, 2)])
                 .unwrap();
         }
+        assert!(e.holds("a", "browser") && !e.holds("c", "browser"));
         let narrow = principal("a", "d2", &other);
         assert_eq!(e.forget(&narrow, "browser"), Err(Error::Denied));
         assert_eq!(e.pull(&p, &c, 0, 9).unwrap().events.len(), 1);
@@ -760,6 +771,7 @@ mod tests {
             assert!(empty.events.is_empty() && !empty.has_more);
             assert_eq!((empty.start, empty.next_cursor), (3, 3));
             assert_eq!(e.pull(&p, &c, 3, 9).unwrap(), empty);
+            assert!(!e.holds("a", "browser") && e.holds("a", "keyboard"));
         }
         for outdated in [1, 2, 4] {
             assert_eq!(e.pull(&p, &c, outdated, 9), Err(Error::InvalidCursor));
@@ -780,5 +792,8 @@ mod tests {
         assert_eq!((receipt[0].cursor, receipt[0].revision), (4, 1));
         let page = e.pull(&p, &c, 0, 9).unwrap();
         assert!(page.follows(0, 9) && page.follows(3, 9) && !page.follows(2, 9));
+        e.expire("a", "browser");
+        assert_eq!(e.pull(&p, &c, 0, 9).unwrap().start, 5);
+        assert!(e.holds("b", "browser") && e.holds("a", "keyboard"));
     }
 }

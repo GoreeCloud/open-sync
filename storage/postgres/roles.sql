@@ -103,6 +103,11 @@ BEGIN
  EXCEPTION WHEN insufficient_privilege THEN NULL;
  END;
  BEGIN
+  PERFORM open_sync.fenced_expire(e,'a','browser');
+  RAISE EXCEPTION 'recovery role expired data' USING ERRCODE='XX000';
+ EXCEPTION WHEN insufficient_privilege THEN NULL;
+ END;
+ BEGIN
   UPDATE open_sync.recovery_fence SET epoch=e;
   RAISE EXCEPTION 'recovery role wrote the fence directly' USING ERRCODE='XX000';
  EXCEPTION WHEN insufficient_privilege THEN NULL;
@@ -228,6 +233,11 @@ BEGIN
  EXCEPTION WHEN insufficient_privilege THEN NULL;
  END;
  BEGIN
+   PERFORM open_sync.expire('a','browser');
+   RAISE EXCEPTION 'unfenced expiry allowed' USING ERRCODE='XX000';
+ EXCEPTION WHEN insufficient_privilege THEN NULL;
+ END;
+ BEGIN
    PERFORM open_sync.clear_scope(1,1);
    RAISE EXCEPTION 'direct deletion allowed' USING ERRCODE='XX000';
  EXCEPTION WHEN insufficient_privilege THEN NULL;
@@ -248,7 +258,19 @@ BEGIN
    RAISE EXCEPTION 'wrong epoch deleted' USING ERRCODE='XX000';
   EXCEPTION WHEN SQLSTATE 'GC003' THEN NULL;
   END;
+  BEGIN
+   PERFORM open_sync.fenced_expire(bad,'a','browser');
+   RAISE EXCEPTION 'wrong epoch expired data' USING ERRCODE='XX000';
+  EXCEPTION WHEN SQLSTATE 'GC003' THEN NULL;
+  END;
+  BEGIN
+   PERFORM open_sync.fenced_holds(bad,'a','browser');
+   RAISE EXCEPTION 'wrong epoch looked' USING ERRCODE='XX000';
+  EXCEPTION WHEN SQLSTATE 'GC003' THEN NULL;
+  END;
  END LOOP;
+ IF NOT open_sync.fenced_holds(e,'a','browser') OR open_sync.fenced_holds(e,'a','nothing') OR open_sync.fenced_holds(e,'nobody','browser')
+    OR open_sync.fenced_holds(e,NULL,NULL) THEN RAISE EXCEPTION 'holdings'; END IF;
  r:=open_sync.fenced_pull(e,'a','d','browser','default','settings',0,1);
  IF r->>'next_cursor' <> '2' OR r#>>'{events,0,op}' <> 'delete' THEN RAISE EXCEPTION 'gateway pull failed'; END IF;
  r:=open_sync.fenced_push(e,'a','d','browser','default','settings','[{"id":"one","record":"r","base":0,"schema":1,"op":"put","payload":"01"}]');

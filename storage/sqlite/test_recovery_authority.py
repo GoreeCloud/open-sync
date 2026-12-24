@@ -265,6 +265,26 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual([(r[2],r[6]) for r in self.a.history()][4:],[("lock-out",None),
             ("remove","operator-1"),("release","operator-2"),("recover",None)])
 
+    def test_a_person_is_remembered_and_keeps_the_account(self):
+        def approve(subject,account,device,byte):
+            return self.a.approve_device(self.a.current().revision,subject,account,device,digest(byte),[BROWSER])
+        approve("s1","a","d1",1);approve("s1","a","d2",2)
+        self.assertEqual(approve("s2","b","d1",3).people,(("a","s1"),("b","s2")))
+        for device in ("d1","d2"):self.a.remove_device(self.a.current().epoch,"a",device)
+        now=self.a.current()
+        self.assertEqual((now.people,len(now.devices)),((("a","s1"),("b","s2")),1))
+        # What the account still holds never becomes somebody else's.
+        for subject,account in (("s3","a"),("s1","c"),("s2","a")):
+            with self.assertRaisesRegex(ValueError,"exactly one account"):approve(subject,account,"d9",9)
+        self.assertEqual(self.a.current(),now)
+        self.assertEqual(approve("s1","a","d3",4).people,now.people)
+        good=self.a.db.execute("SELECT people FROM authority").fetchone()[0]
+        for damage in ("[]",'[["a","s1"]]','[["a","s1"],["b","s1"]]','[["b","s2"],["a","s1"]]',b"[]","x"):
+            self.a.db.execute("UPDATE authority SET people=?",(damage,))
+            with self.subTest(damage=damage),self.assertRaises(ValueError):self.a.current()
+        self.a.db.execute("UPDATE authority SET people=?",(good,))
+        self.assertEqual(len(self.a.current().people),2)
+
     def test_deletions_only_ever_grow(self):
         one,two=("a","browser","main","x",5),("a","browser","main","y",3)
         revision=self.a.current().revision

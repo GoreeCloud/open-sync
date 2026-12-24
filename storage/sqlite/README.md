@@ -1,8 +1,8 @@
 # Synthetic SQLite offline mutation queue
 
-**Internal document revision:** rev.2
+**Internal document revision:** rev.3
 
-**Last edited:** 2026-12-24T12:55:40+00:00
+**Last edited:** 2026-12-24T18:26:10+00:00
 
 This dependency-free Python 3 standard-library reference implements the planned client queue semantics using SQLite. One private database per instance/account/device/app/profile/collection. It retains original mutation identifiers, content and epochs; reopening preserves pending work. SQLite immediate transactions and FULL synchronous mode protect state transitions. A new epoch atomically quarantines old pending/conflict entries and clears bootstrap readiness. Only a current-epoch acknowledged bootstrap admits batches. Receipt handling checks the ordered pending prefix, mutation identity, revision, cursor uniqueness and exact duplicate acknowledgments. Conflicts block later writes; explicit reviewed replacements require a fresh mutation ID and matching record and quarantine other pending work rather than silently reordering dependencies.
 
@@ -250,4 +250,4 @@ hostile-file containment, authenticated source provenance or convergence.
 
 `apply_page` and `apply_delta` take the server's `start`. A higher one on the first page of a bootstrap means that the collection was [deleted for good](../../docs/PROTOCOL.md#deleting-an-apps-data). In one transaction the queue drops its replica, settled changes with their content and any issued batch, and quarantines unsent changes for an explicit `resolve`. SQLite overwrites the deleted content in the queue file. A lower start is refused, in every epoch. Version 6 files upgrade in place.
 
-The recovery ledger has format 4: it also keeps every deletion, covered by the witness. See [deletions](../../docs/RECOVERY-GATEWAY.md#deletions).
+The recovery ledger has format 5: it also keeps every deletion, and which person each account belongs to, both covered by the witness. See [deletions](../../docs/RECOVERY-GATEWAY.md#deletions).

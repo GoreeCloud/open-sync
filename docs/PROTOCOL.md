@@ -1,8 +1,8 @@
 # Experimental v1 protocol model
 
-**Internal document revision:** rev.2
+**Internal document revision:** rev.3
 
-**Last edited:** 2026-12-24T12:55:40+00:00
+**Last edited:** 2026-12-24T18:26:10+00:00
 
 This repository contains an in-memory synthetic reference engine, not a production sync service. The trusted synthetic principal is a test input; it is not an identity or authentication mechanism.
 
@@ -68,6 +68,7 @@ A collection keeps the newest change of each record and forgets the one it repla
 One request deletes everything a person keeps for one app: every profile and collection, for every device. It is different from deleting a record, which leaves a note for other devices.
 
 - **Who:** any approved device of that person that may use the app, with a live sign-in. No consent is needed, so it also works after a withdrawal. An app must ask a clear question first.
+- **After a withdrawal:** when someone withdraws consent, the exchange stops at once. Thirty days later the service deletes the data itself, whether or not a device connects. Agreeing again before then keeps it. See [who decides that](#deleting-30-days-after-a-withdrawal).
 - **All or nothing:** records, changes and receipts go in one transaction. If the answer is lost, send the request again; repeating it changes nothing.
 - **Start:** each collection has a start, which is 0 at first. A deletion uses up one position and makes it the new start. Every pull reports it, and revisions add up to the position minus the start. Positions are still never reused.
 - **Every device learns of it before it can send anything.** Its old position no longer works, and it must catch up from the beginning. There it sees the higher start.
@@ -77,3 +78,15 @@ One request deletes everything a person keeps for one app: every profile and col
 - **Not secure erasure:** the backups themselves still hold the content until they expire, and so may the database's files and logs for a while. The app's own copy on each device belongs to the app.
 
 A client from before this rule refuses the gaps and stops; it does not lose data. A client with this rule also accepts a complete history.
+
+### Deleting 30 days after a withdrawal
+
+The founder decided the 30 days on December 24, 2026. GoreeShield keeps the date, not Open Sync. A date of our own could start late, because a withdrawal is only noticed while a device connects, and it could miss that someone agreed again.
+
+1. The service looks right after each start and then every six hours. It asks only about people whose data it still holds.
+2. It signs in to Identity as a separate program that can do nothing else, and asks GoreeShield since when that person has turned that app's purpose off.
+3. It deletes only if the answer is a date at least 30 days ago. No answer, an odd answer, or a date before 2026 or in the future deletes nothing, and it tries again ten minutes later.
+
+- **Not a withdrawal:** never having decided, a changed notice, and a restored GoreeShield backup that turned everything off.
+- **People without devices:** the recovery ledger remembers which person an account belongs to after the last device is removed, so that their data can still be deleted. An account never passes to another person.
+- **It cannot be undone.** The ledger repeats every deletion after a restore. Someone who controls GoreeShield, or its answers, could therefore have data deleted.

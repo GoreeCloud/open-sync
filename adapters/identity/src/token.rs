@@ -14,7 +14,10 @@ const CLOCK_TOLERANCE_SECONDS: i64 = 5;
 pub(crate) struct Rules {
     pub(crate) issuer: String,
     pub(crate) audience: String,
-    person_clients: BTreeSet<String>,
+    clients: BTreeSet<String>,
+    /// People sign in to these clients. Otherwise they are programs that act
+    /// for themselves. One client is never both.
+    people: bool,
 }
 /// What devices need to read and write.
 pub struct Policy {
@@ -24,7 +27,8 @@ pub struct Policy {
 }
 pub(crate) struct Verified {
     pub subject: String,
-    /// When the person last signed in, not when the token was issued.
+    /// When the person last signed in, not when the token was issued. 0 for a
+    /// program.
     pub signed_in: i64,
     pub expires: i64,
     pub scopes: usize,
@@ -84,7 +88,21 @@ impl Rules {
         Ok(Self {
             issuer: issuer.into(),
             audience: audience.into(),
-            person_clients: person_clients.iter().map(|c| (*c).into()).collect(),
+            clients: person_clients.iter().map(|c| (*c).into()).collect(),
+            people: true,
+        })
+    }
+    /// For the token of one program that acts for itself.
+    pub(crate) fn program(
+        issuer: &str,
+        audience: &str,
+        scope: &str,
+        client: &str,
+    ) -> Result<Self, ConfigError> {
+        let rules = Self::new(issuer, audience, &[scope], &[client])?;
+        Ok(Self {
+            people: false,
+            ..rules
         })
     }
 
@@ -147,11 +165,15 @@ impl Rules {
         if required("azp")? != client {
             return Err(rejected("client_mismatch"));
         }
-        if !self.person_clients.contains(client) {
+        if !self.clients.contains(client) {
             return Err(rejected("unregistered_client"));
         }
         // Only a person's sign-in has an authentication time.
-        let signed_in = integer("auth_time").ok_or(rejected("caller_type"))?;
+        let signed_in = match (self.people, claims.get("auth_time")) {
+            (true, Some(time)) => time.as_i64().ok_or(rejected("caller_type"))?,
+            (false, None) => 0,
+            _ => return Err(rejected("caller_type")),
+        };
         require_scope(Some(granted), scope)?;
         Ok(Verified {
             subject: subject.into(),

@@ -160,7 +160,8 @@ class Program(unittest.TestCase):
                 "write_scope":"opensync.state.write","clients":["sync-desktop"],
                 "key_file":str(self.root/"identity"/"client.key"),"roots_file":str(self.root/"identity"/"roots.pem")},
             "consent":{"address":self.identity.issuer.removesuffix("/a"),"audience":"shield-api","scope":"shield.consent.read",
-                "purposes":{"browser":"demo-app-sync"},"roots_file":str(self.root/"identity"/"roots.pem")}}
+                "purposes":{"browser":"demo-app-sync"},"roots_file":str(self.root/"identity"/"roots.pem")},
+            "withdrawals":{"client":"opensync-cleanup","scope":"shield.withdrawals.read","key_file":str(self.root/"identity"/"cleaner.key")}}
         self.configure()
         self.operators=self.root/"operators.json"
         self.operators.write_text(json.dumps({"issuer":self.identity.issuer,"audience":"opensync-api",
@@ -606,6 +607,81 @@ class Program(unittest.TestCase):
         self.assertEqual(laptop.read(),["one"])
         self.assertEqual(self.written_down(),known)
 
+    def restart(self,gateway):
+        """The program looks for old withdrawals right after every start."""
+        gateway.terminate()
+        self.ended(gateway)
+        self.identity.ask("asked")
+        return self.serve()
+
+    def test_thirty_days_after_a_withdrawal_the_data_is_gone(self):
+        DAY,ask=24*60*60,self.identity.ask
+        for device in (self.phone,self.laptop,self.blair):self.approve(device)
+        phone,laptop,blair=(d.sign_in() for d in (self.phone,self.laptop,self.blair))
+        gateway=self.serve()
+        stored=lambda:(self.stored(phone),self.stored(blair))
+        def asked_about(*people):
+            seen=[]
+            def enough():
+                seen.extend(ask("asked").strip("[]").split())
+                return len(seen)>=len(people)
+            self.eventually(enough)
+            self.assertEqual(seen,list(people))
+        everyone=("subject-alex","subject-blair")
+        # Nobody has anything here yet, so GoreeShield is asked about nobody.
+        time.sleep(1)
+        self.assertEqual(ask("asked"),"[]")
+        for device in (phone,laptop,blair):self.assertEqual(device.read(),[])
+        for device in (phone,blair):self.assertIn("ok",device.write("one"))
+
+        ask("consent","subject-alex","no")
+        # A minute too early, and agreed again in time.
+        for since in (str(30*DAY-60),"no"):
+            ask("since","subject-alex",since)
+            gateway=self.restart(gateway)
+            asked_about(*everyone)
+            self.assertEqual(stored(),("1","1"))
+        # No date, a date in the future, and no answer at all.
+        for order in (("since","subject-alex","at","0"),("since","subject-alex","-3600"),("shield-down","yes")):
+            with self.subTest(order=order):
+                ask(*order)
+                gateway=self.restart(gateway)
+                line=gateway.stderr.readline()
+                self.assertIn("nothing was deleted",line)
+                self.assertNotIn("alex",line)
+                self.assertEqual((stored(),gateway.poll()),(("1","1"),None))
+        self.assertEqual(self.written_down(),[])
+        ask("shield-down","no")
+
+        # Thirty days. Alex's devices are off, and nobody asks for anything.
+        ask("since","subject-alex",str(30*DAY))
+        gateway=self.restart(gateway)
+        asked_about(*everyone)
+        self.assertEqual(stored(),("0","1"))
+        known=[{"account":self.account(phone),"collection":COLLECTION,"position":2}]
+        self.eventually(lambda:self.written_down()==known)
+        # Agreeing again starts empty, and nothing comes back by itself.
+        ask("since","subject-alex","no")
+        ask("consent","subject-alex","yes")
+        self.assertEqual(phone.write("late"),{"error":"catch_up_first"})
+        self.assertEqual((phone.read(),laptop.read(),blair.read()),([],[],["one"]))
+        self.assertIn("ok",phone.write("fresh"))
+
+        # Without any device left Alex can still be asked about, and nobody else gets the account.
+        for name in ("phone","laptop"):
+            self.assertEqual(self.supervise("remove-device","--account",self.account(phone),"--device",name)[0],0)
+        self.assertEqual(self.ended(gateway),("superseded",1))
+        self.assertEqual(self.supervise("approve-device","--subject","subject-blair","--account",self.account(phone),
+            "--device","tablet","--digest","a"*64,"--collection",COLLECTION),(2,""))
+        ask("asked")
+        ask("since","subject-alex",str(31*DAY))
+        gateway=self.serve()
+        asked_about(*everyone)
+        self.assertEqual(stored(),("0","1"))
+        self.eventually(lambda:[d["position"] for d in self.written_down()]==[4])
+        self.assertEqual(blair.read(),["one"])
+        self.assertEqual(gateway.poll(),None)
+
     def test_a_deletion_that_nobody_wrote_down_is_found_at_the_next_start(self):
         self.approve(self.phone)
         gateway=self.serve()
@@ -716,6 +792,9 @@ class Program(unittest.TestCase):
                 ("consent",None),("consent",{**self.settings["consent"],"purposes":{}}),
                 ("consent",{**self.settings["consent"],"scope":"shield.choices.write"}),
                 ("consent",{**self.settings["consent"],"address":"http://localhost"}),
+                ("withdrawals",None),("withdrawals",{**self.settings["withdrawals"],"client":"opensync-api"}),
+                ("withdrawals",{**self.settings["withdrawals"],"scope":"opensync.state.write"}),
+                ("withdrawals",{**self.settings["withdrawals"],"key_file":str(self.config)}),
                 ("identity",{**self.settings["identity"],"key_file":str(self.config)})):
             (self.root/"shared").mkdir(exist_ok=True)
             (self.root/"shared").chmod(0o755)

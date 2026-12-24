@@ -76,6 +76,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(args,["--config","/config","--floor","0"])
         self.assertEqual((opened["open"]["epoch"],opened["open"]["grants"]),(1,[list(D1)]))
         self.assertEqual(json.loads(opened["open"]["enrollments"])["epoch"],1)
+        self.assertEqual(opened["open"]["people"],[["a","subject-1"]])
         self.assertIsNone(l.check())
         self.approve("d2","2")
         self.assertIsNone(l.check())
