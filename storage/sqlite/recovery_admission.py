@@ -12,11 +12,11 @@ import secrets
 
 from queue_store import ident, integer
 from recovery_authority import (MAX_DEVICE_BYTES, MAX_GRANT_BYTES, Snapshot,
-    canonical_devices, canonical_grants)
+    canonical_deletions, canonical_devices, canonical_grants)
 
-DOMAIN="open-sync-recovery-admission-v2"
+DOMAIN="open-sync-recovery-admission-v3"
 HEX=re.compile(r"[0-9a-f]{64}")
-MAX_ENVELOPE=MAX_GRANT_BYTES+MAX_DEVICE_BYTES
+MAX_ENVELOPE=2*MAX_GRANT_BYTES+MAX_DEVICE_BYTES
 
 @dataclass(frozen=True)
 class Challenge:
@@ -50,12 +50,14 @@ def signed_bytes(challenge,snapshot):
             or canonical_grants(snapshot.grants)!=snapshot.grants
             or type(snapshot.devices) is not tuple
             or canonical_devices(snapshot.devices)!=snapshot.devices
+            or type(snapshot.deletions) is not tuple
+            or canonical_deletions(snapshot.deletions)!=snapshot.deletions
             or not integer(snapshot.revision,snapshot.epoch)
             # Nothing may be opened during a deliberate lock-out.
             or snapshot.held is not False):
         raise ValueError("invalid recovery snapshot")
     payload=json.dumps([DOMAIN,*fields,snapshot.epoch,snapshot.revision,
-                        snapshot.grants,snapshot.devices],
+                        snapshot.grants,snapshot.devices,snapshot.deletions],
                        ensure_ascii=True,separators=(",",":")).encode("ascii")
     if len(payload)>MAX_ENVELOPE:
         raise ValueError("recovery envelope capacity")

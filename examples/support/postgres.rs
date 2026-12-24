@@ -156,18 +156,19 @@ fn receipts(text: &str, batch: &[Mutation]) -> Result<Vec<Receipt>, Error> {
 }
 fn page(text: &str, after: u64, limit: usize) -> Result<Page, Error> {
     let lines: Vec<_> = text.lines().collect();
-    let (next_cursor, has_more) = match lines
+    let (next_cursor, has_more, start) = match lines
         .first()
         .map(|l| l.split('|').collect::<Vec<_>>())
         .as_deref()
     {
-        Some(["page", pos, more]) => (
+        Some(["page", pos, more, start]) => (
             num(pos)?,
             match *more {
                 "true" => true,
                 "false" => false,
                 _ => return Err(Error::BackendUncertain),
             },
+            num(start)?,
         ),
         _ => return Err(error(&lines)),
     };
@@ -196,6 +197,7 @@ fn page(text: &str, after: u64, limit: usize) -> Result<Page, Error> {
         events,
         next_cursor,
         has_more,
+        start,
     };
     page.follows(after, limit)
         .then_some(page)
@@ -338,6 +340,20 @@ impl StorageBackend for FixtureBackend {
             limit,
         )
     }
+    fn forget(&mut self, p: &Principal, app: &str) -> Result<(), Error> {
+        let (account, device) = (p.account_id(), p.device_id());
+        if !p.uses(app) || ![account, device, app].iter().all(|s| valid_id(s)) {
+            return Err(Error::Denied);
+        }
+        let e = self.bound()?;
+        let text = self.query(&format!(
+            "SELECT * FROM fixture_bridge.forget({e},'{account}','{device}','{app}');"
+        ))?;
+        match text.lines().collect::<Vec<_>>().as_slice() {
+            ["ok"] => Ok(()),
+            lines => Err(error(lines)),
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -357,21 +373,25 @@ mod tests {
         assert_eq!(error(&["conflict|m|r|1|2"]), Error::BackendUncertain);
         assert_eq!(error(&["retry"]), Error::RetryTransaction);
         assert_eq!(error(&["stale"]), Error::StaleEpoch);
-        assert!(page("page|2|false\ne|2|r|1|1|put|01", 0, 1).is_ok());
+        assert_eq!(page("page|2|false|2", 0, 1).unwrap().start, 2);
+        assert!(page("page|2|false|0\ne|2|r|1|1|put|01", 0, 1).is_ok());
         for bad in [
-            "page|3|false\ne|2|r|1|1|put|01",
-            "page|1|false\ne|1|r|2|1|put|01",
-            "page|2|true",
+            "page|3|false|0\ne|2|r|1|1|put|01",
+            "page|1|false|0\ne|1|r|2|1|put|01",
+            "page|2|true|0",
+            "page|2|false|0",
             "page|2|false",
+            "page|2|false|3",
+            "page|2|false|2\ne|2|r|1|1|put|01",
         ] {
             assert_eq!(page(bad, 0, 1), Err(Error::BackendUncertain), "{bad}");
         }
         assert_eq!(
-            page("page|2|false\ne|2|r|1|1|put|01", 2, 1),
+            page("page|2|false|0\ne|2|r|1|1|put|01", 2, 1),
             Err(Error::BackendUncertain)
         );
         assert_eq!(
-            page("page|1|false\ne|1|r|1|1|put|ZZ", 0, 1),
+            page("page|1|false|0\ne|1|r|1|1|put|ZZ", 0, 1),
             Err(Error::BackendUncertain)
         );
         assert_eq!(

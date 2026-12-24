@@ -1,8 +1,8 @@
 # Implemented features
 
-**Internal document revision:** rev.4
+**Internal document revision:** rev.5
 
-**Last edited:** 2026-12-23T22:05:16+00:00
+**Last edited:** 2026-12-24T12:55:40+00:00
 
 Everything here is an experimental reference, tested on Linux with synthetic people and disposable services. Nothing is released or deployed, and no real data should be used. Evidence is in the pull requests listed in the [change log](CHANGELOGS.md).
 
@@ -15,6 +15,8 @@ Everything here is an experimental reference, tested on Linux with synthetic peo
 **Operators (experimental):** approving a device, removing one and ending a lock-out need a person whom the owner named, with the permission `opensync.devices.manage` and a sign-in from the last five minutes. The ledger records who made each change. They sign in with their browser, on a page that shows the change; no token is shown, typed or stored. Locking out needs no sign-in and survives restarts. See the [rules](RECOVERY-GATEWAY.md#operators).
 
 **Consent (experimental):** nothing in a collection is read or written unless its owner currently agrees to it in GoreeShield. The gateway asks before every request and keeps no answer, so a withdrawal counts at once. No answer means no. Tested with GoreeShield's own Privacy Center. See the [rules and limits](../adapters/identity/README.md#consent).
+
+**Deleting an app's data (experimental):** one request from any of a person's approved devices deletes everything they keep for that app on the server, also after they withdrew consent. Every device learns of it before it can send anything, drops its copy and never sends old changes again by itself. The recovery ledger remembers the deletion, so restoring an older backup repeats it before anyone can connect. See the [rules and limits](PROTOCOL.md#deleting-an-apps-data).
 
 **Forgetting replaced versions (experimental):** a collection keeps only the newest change of each record, so replacing the same records never fills it. A device that was away for any length of time still gets the current state, deletions included. Retry receipts are limited to each device's newest 256 and hold no content in PostgreSQL. A client notices when a current record is left out. See the [rules and limits](PROTOCOL.md#forgetting-replaced-versions).
 

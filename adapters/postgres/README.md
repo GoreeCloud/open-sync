@@ -1,8 +1,8 @@
 # Native PostgreSQL adapter
 
-**Internal document revision:** rev.5
+**Internal document revision:** rev.6
 
-**Last edited:** 2026-12-23T13:00:53+00:00
+**Last edited:** 2026-12-24T12:55:40+00:00
 
 Experimental native `StorageBackend` for the Open Sync recovery gateway. It speaks the PostgreSQL protocol through [tokio-postgres](https://github.com/rust-postgres/rust-postgres) and calls only the three fenced gateway routines in [`storage/postgres/schema.sql`](../../storage/postgres/schema.sql). It is tested with synthetic data against disposable databases. It is not deployed, and it is not an authentication, consent or encryption layer.
 
@@ -24,7 +24,7 @@ GRANT open_sync_gateway TO open_sync_native;
 
 ## Recovery fence program
 
-`open-sync-fence` lets the recovery authority inspect or advance the fence, and set the grants of its epoch, over the same kind of private local socket. It uses its own login, which must belong to `open_sync_recovery` and to no other Open Sync role.
+`open-sync-fence` lets the recovery authority inspect or advance the fence, set the grants of its epoch, and list and repeat deletions, over the same kind of private local socket. It uses its own login, which must belong to `open_sync_recovery` and to no other Open Sync role.
 
 ```sql
 CREATE ROLE open_sync_recoverer LOGIN NOINHERIT;
@@ -35,9 +35,13 @@ GRANT open_sync_recovery TO open_sync_recoverer;
 open-sync-fence --socket DIR --port 5432 --database NAME --login open_sync_recoverer --deadline 10 status
 open-sync-fence ... advance --instance ID --epoch N
 open-sync-fence ... grant --instance ID --epoch N < GRANTS
+open-sync-fence ... deletions --instance ID --epoch N
+open-sync-fence ... restore-deletions --instance ID --epoch N < DELETIONS
 ```
 
 `grant` reads the complete list from standard input, as JSON rows of `[account, device, app, profile, collection]`. Nobody can connect after an `advance` until it has run. Within one epoch it can be repeated and can only add.
+
+`deletions` prints what people [deleted](../../docs/PROTOCOL.md#deleting-an-apps-data), as rows of `[account, app, profile, collection, start]` without content. `restore-deletions` reads such rows, repeats those that the database does not know, and prints the complete list. It works only between `advance` and `grant`.
 
 It prints one JSON object on success. Exit codes: 2 configuration, login or server refused; 3 the database is at another epoch; 4 unavailable or uncertain, so repeat the exact call; 5 the database belongs to another instance. Use it through the [recovery supervisor](../../docs/RECOVERY-GATEWAY.md#recovery-supervisor), which reserves the epoch first. Advancing by hand with a number the ledger never reserved leaves the ledger behind the database.
 

@@ -265,6 +265,24 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual([(r[2],r[6]) for r in self.a.history()][4:],[("lock-out",None),
             ("remove","operator-1"),("release","operator-2"),("recover",None)])
 
+    def test_deletions_only_ever_grow(self):
+        one,two=("a","browser","main","x",5),("a","browser","main","y",3)
+        revision=self.a.current().revision
+        new=self.a.record_deletions(revision,[one])
+        self.assertEqual((new.deletions,new.epoch,new.revision),((one,),self.a.current().epoch,revision+1))
+        with self.assertRaises(StaleState):self.a.record_deletions(revision,[two])
+        self.assertEqual(self.a.record_deletions(new.revision,[(*one[:4],4),two]).deletions,(one,two))
+        for epoch_change in (self.a.reserve,self.a.lock_out,lambda e:self.a.release(e,"op")):
+            self.assertEqual(epoch_change(self.a.current().epoch).deletions,(one,two))
+        now=self.a.current()
+        for bad in ([one[:4]],[(*one[:4],0)],[(*one[:4],-1)],[(*one[:4],2**52)],[(*one[:4],True)],[(*one[:4],"5")],
+                [("a b",*one[1:])],[one,(*one[:4],9)],"x",None,[("a","b","p","c%d"%n,1) for n in range(4097)]):
+            with self.subTest(bad=str(bad)[:60]),self.assertRaises(ValueError):self.a.record_deletions(now.revision,bad)
+        self.assertEqual(self.a.current(),now)
+        for damage in ("[]x",b"[]",'[["a","browser","main","y",3],["a","browser","main","x",5]]'):
+            self.a.db.execute("UPDATE authority SET deletions=?",(damage,))
+            with self.subTest(damage=damage),self.assertRaises(ValueError):self.a.current()
+
     def test_damaged_devices_or_history_admit_nobody(self):
         self.family()
         original=self.path.read_bytes()

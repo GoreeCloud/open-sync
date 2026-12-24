@@ -28,6 +28,11 @@ pub trait StorageBackend {
         after: u64,
         limit: usize,
     ) -> Result<Page, Error>;
+    /// Delete everything the principal's account keeps for one application, in
+    /// every collection and for every device, in one step. Positions are not
+    /// reused, and the next pull from zero reports the new [`Page::start`].
+    /// Repeating it must be harmless.
+    fn forget(&mut self, principal: &Principal, app: &str) -> Result<(), Error>;
 }
 impl StorageBackend for Engine {
     /// The gateway owns this memory exclusively, so only ordering can be wrong.
@@ -52,6 +57,9 @@ impl StorageBackend for Engine {
     }
     fn pull(&mut self, p: &Principal, c: &Collection, a: u64, l: usize) -> Result<Page, Error> {
         Engine::pull(self, p, c, a, l)
+    }
+    fn forget(&mut self, p: &Principal, app: &str) -> Result<(), Error> {
+        Engine::forget(self, p, app)
     }
 }
 
@@ -323,7 +331,7 @@ impl<B: StorageBackend> Gateway<B> {
         Ok(())
     }
 
-    pub(crate) fn authorize(&self, s: &Session, c: &Collection) -> Result<Principal, GatewayError> {
+    fn current(&self, s: &Session) -> Result<&Principal, GatewayError> {
         if !self.active {
             return Err(GatewayError::Closed);
         }
@@ -333,10 +341,13 @@ impl<B: StorageBackend> Gateway<B> {
         if s.epoch != self.floor {
             return Err(GatewayError::StaleEpoch);
         }
-        let p = self
-            .grants
+        self.grants
             .get(&(s.account.clone(), s.device.clone()))
-            .ok_or(GatewayError::Denied)?;
+            .ok_or(GatewayError::Denied)
+    }
+
+    pub(crate) fn authorize(&self, s: &Session, c: &Collection) -> Result<Principal, GatewayError> {
+        let p = self.current(s)?;
         if !p.allows(c) {
             return Err(GatewayError::Denied);
         }
@@ -425,6 +436,23 @@ impl<B: StorageBackend> Gateway<B> {
         }
         self.backend
             .push(&p, c, &batch.mutations)
+            .map_err(|e| self.backend_error(e))
+    }
+
+    /// Delete everything the session's account keeps for one application. Every
+    /// device, this one included, must then catch up from zero before it can
+    /// read or write there again, and so learns of it before it could send
+    /// anything.
+    pub fn forget(&mut self, s: &Session, app: &str) -> Result<(), GatewayError> {
+        let p = self.current(s)?.clone();
+        if !p.uses(app) {
+            return Err(GatewayError::Denied);
+        }
+        // Before the attempt: the data may be gone even if its answer is lost.
+        self.bootstrap
+            .retain(|(account, _, c), _| *account != s.account || c.app != app);
+        self.backend
+            .forget(&p, app)
             .map_err(|e| self.backend_error(e))
     }
 
@@ -682,6 +710,10 @@ mod tests {
         fn pull(&mut self, _: &Principal, _: &Collection, _: u64, _: usize) -> Result<Page, Error> {
             self.calls += 1;
             Err(self.fail.clone().unwrap_or(Error::Capacity))
+        }
+        fn forget(&mut self, _: &Principal, _: &str) -> Result<(), Error> {
+            self.calls += 1;
+            self.fail.clone().map_or(Ok(()), Err)
         }
     }
 
@@ -959,6 +991,91 @@ mod tests {
         ) -> Result<crate::Page, Error> {
             Ok(self.0.clone())
         }
+        fn forget(&mut self, _: &Principal, _: &str) -> Result<(), Error> {
+            Err(Error::BackendUncertain)
+        }
+    }
+
+    #[test]
+    fn after_a_deletion_every_device_catches_up_before_it_can_send() {
+        let (b, k) = (c("browser"), c("keyboard"));
+        let both = vec![b.clone(), k.clone()];
+        let people = vec![
+            p("a", "d1", both.clone()),
+            p("a", "d2", both.clone()),
+            p("a", "d3", vec![k.clone()]),
+            p("x", "d1", both),
+        ];
+        let mut g = Gateway::new(Engine::default(), "fixture-instance", 0).unwrap();
+        g.reconcile(1, people).unwrap();
+        let sessions: Vec<_> = [("a", "d1"), ("a", "d2"), ("x", "d1")]
+            .map(|(a, d)| g.synthetic_session(a, d).unwrap())
+            .into();
+        let ready = |g: &mut Gateway<Engine>, s: &Session, c: &Collection| {
+            let at = g.pull(s, c, None, 9).unwrap();
+            g.acknowledge_bootstrap(s, c, &at.next).unwrap();
+            at
+        };
+        let mut before = Vec::new();
+        for s in &sessions {
+            for c in [&b, &k] {
+                before.push(ready(&mut g, s, c).next);
+            }
+        }
+        let [one, two, other] = &sessions[..] else {
+            panic!()
+        };
+        let work = |s: &Session, c: &Collection| QueuedBatch::synthetic(s, c, vec![m()]).unwrap();
+        g.push(one, &b, &work(one, &b)).unwrap();
+        g.push(other, &b, &work(other, &b)).unwrap();
+        // Half-way through catching up when it happens.
+        g.begin_bootstrap(two, &b).unwrap();
+        let halfway = g.pull(two, &b, None, 1).unwrap().next;
+
+        let narrow = g.synthetic_session("a", "d3").unwrap();
+        assert_eq!(g.forget(&narrow, "browser"), Err(GatewayError::Denied));
+        assert!(g.pull(one, &b, Some(&before[0]), 9).is_ok());
+        g.forget(one, "browser").unwrap();
+        for (s, at) in [(one, &before[0]), (two, &before[2]), (two, &halfway)] {
+            assert_eq!(g.pull(s, &b, Some(at), 9), Err(GatewayError::InvalidCursor));
+            assert_eq!(
+                g.push(s, &b, &work(s, &b)),
+                Err(GatewayError::BootstrapRequired)
+            );
+        }
+        // Another application and another person notice nothing.
+        assert!(g.push(two, &k, &work(two, &k)).is_ok());
+        assert!(g.pull(other, &b, Some(&before[4]), 9).is_ok());
+        let found = ready(&mut g, two, &b);
+        assert!(found.page.events.is_empty());
+        assert_eq!((found.page.start, found.next.position), (2, 2));
+        assert_eq!(g.push(two, &b, &work(two, &b)).unwrap()[0].cursor, 3);
+
+        g.revoke("a", "d1").unwrap();
+        assert_eq!(g.forget(one, "browser"), Err(GatewayError::Denied));
+        g.begin_recovery();
+        assert_eq!(g.forget(two, "browser"), Err(GatewayError::Closed));
+        g.reconcile(2, vec![p("a", "d2", vec![b])]).unwrap();
+        assert_eq!(g.forget(two, "browser"), Err(GatewayError::StaleEpoch));
+    }
+
+    #[test]
+    fn an_unclear_deletion_still_makes_every_device_catch_up() {
+        let c = c("browser");
+        let mut g = Gateway::new(Spy::default(), "fixture-instance", 0).unwrap();
+        g.reconcile(1, vec![p("a", "d", vec![c.clone()])]).unwrap();
+        let s = g.synthetic_session("a", "d").unwrap();
+        let key = Gateway::<Spy>::key(&s, &c);
+        let ready = Bootstrap::Ready { generation: 1 };
+        g.bootstrap.insert(key.clone(), ready);
+        g.backend.fail = Some(Error::BackendUncertain);
+        let unclear = Err(GatewayError::Backend(Error::BackendUncertain));
+        assert_eq!(g.forget(&s, "browser"), unclear);
+        assert!(g.bootstrap.is_empty() && g.is_open());
+        // A deletion can also be what tells a gateway that it was replaced.
+        g.backend.fail = Some(Error::StaleEpoch);
+        assert!(g.forget(&s, "browser").is_err());
+        assert!(!g.is_open());
     }
 
     #[test]
@@ -983,6 +1100,7 @@ mod tests {
                 events: cursors.into_iter().map(event).collect(),
                 next_cursor,
                 has_more,
+                start: 0,
             };
             let mut g = Gateway::new(Scripted(page), "fixture-instance", 0).unwrap();
             g.reconcile(1, vec![p("a", "d", vec![c.clone()])]).unwrap();

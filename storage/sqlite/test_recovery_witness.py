@@ -163,6 +163,16 @@ finally:
             db.execute("UPDATE authority SET devices=replace(devices,?,?)",("1"*64,"2"*64))
         with self.assertRaisesRegex(ValueError,"witness mismatch"):self.reopen()
 
+    def test_a_deletion_cannot_be_changed_in_one_store(self):
+        a=self.provision()
+        a.record_deletions(0,[("account","browser","default","settings",7)]);a.close()
+        good=self.ledger.read_bytes()
+        for wrong in ("[]",'[["account","browser","default","settings",6]]'):
+            self.ledger.write_bytes(good)
+            with closing(sqlite3.connect(self.ledger)) as db, db:
+                db.execute("UPDATE authority SET deletions=?",(wrong,))
+            with self.subTest(wrong=wrong),self.assertRaisesRegex(ValueError,"witness mismatch"):self.reopen()
+
     def test_a_lock_out_cannot_be_lifted_in_one_store(self):
         a=self.provision()
         a.lock_out(0);a.close()

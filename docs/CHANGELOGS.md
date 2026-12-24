@@ -1,22 +1,28 @@
 # Change log
 
-**Internal document revision:** rev.4
+**Internal document revision:** rev.5
 
-**Last edited:** 2026-12-23T22:05:16+00:00
+**Last edited:** 2026-12-24T12:55:40+00:00
 
 There is no release yet, so changes are listed by the day they were merged, newest first. No version numbers, no upgrade path: every database and ledger so far was disposable.
 
 ## Breaking changes
 
+- **Deletion, December 24, 2026:** the database, the recovery ledger with its witness (format 4) and the client queue (version 7) keep where a collection was deleted. Only the client queue upgrades by itself. A client must read `start` in every `pull` answer.
 - **Operator sign-in, December 23, 2026:** `approve-device`, `remove-device` and `release` open a sign-in page instead of reading a token. Standard input is read only with `--operator-token-stdin`. The operator configuration needs a `sign_in` section.
 - **Consent, December 23, 2026:** the gateway's configuration needs a `consent` section, and nothing syncs without GoreeShield. A client must handle `consent_required` and `consent_unavailable`.
 - **Operators, December 23, 2026:** the recovery ledger and its witness have format 3, and older ones are refused. Approving, removing and releasing need an operator's sign-in. A lock-out no longer ends with the next start.
 - **HTTP interface, December 23, 2026:** the gateway speaks HTTP instead of one JSON line for each connection. The JSON itself is unchanged.
 - **Database grants, December 23, 2026:** the recovery fence table and the answer of `open-sync-fence` have a new format. There is no migration.
 
+## 2026-12-24
+
+- Let a person delete everything they keep for an app, on every device, so that no old backup brings it back
+- Record conflicts of records that were changed more than 2,048 times
+
 ## 2026-12-23
 
-- Let operators sign in with their browser
+- Let operators sign in with their browser ([#50](https://github.com/GoreeCloud/open-sync/pull/50))
 - Ask GoreeShield for the person's consent before every read and write ([#49](https://github.com/GoreeCloud/open-sync/pull/49))
 - Require a signed-in operator to approve or remove a device or end a lock-out ([#48](https://github.com/GoreeCloud/open-sync/pull/48))
 - Give every document a revision and a full timestamp ([#47](https://github.com/GoreeCloud/open-sync/pull/47))

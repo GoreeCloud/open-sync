@@ -56,6 +56,8 @@ pub struct Service<B: StorageBackend, P: IdentityProvider, C: Clock> {
     epoch: u64,
     granted: Granted,
     refusals: BTreeMap<&'static str, u64>,
+    /// Requests that may have deleted something the ledger does not know yet.
+    deletions: u64,
 }
 impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
     /// Closed until [`Self::open`]. `floor` is the ledger's epoch at the start.
@@ -72,6 +74,7 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
             epoch: 0,
             granted: Granted::new(),
             refusals: BTreeMap::new(),
+            deletions: 0,
         })
     }
     fn enrollments(&self, from: &Handover) -> Result<Enrollments, Refused> {
@@ -132,7 +135,8 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
 
     /// For the launcher: fixed reasons and counts, nothing about callers.
     pub fn status(&self) -> Value {
-        json!({"open": self.gateway.is_open(), "refusals": self.refusals})
+        json!({"open": self.gateway.is_open(), "refusals": self.refusals,
+            "deletions": self.deletions})
     }
 
     pub fn answer(&mut self, request: Request) -> Value {
@@ -169,6 +173,7 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
                             .collect();
                         let next = found.next;
                         json!({"changes": changes, "more": found.page.has_more,
+                            "start": found.page.start,
                             "next": {"epoch": next.epoch, "generation": next.generation,
                                 "position": next.position}})
                     })
@@ -191,6 +196,20 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
                         .collect();
                     json!({"receipts": receipts})
                 }),
+            Ask::Forget { app } => {
+                let done = g.forget(&given, &app);
+                // Only a clear answer proves that nothing was deleted.
+                if matches!(
+                    done,
+                    Ok(())
+                        | Err(RequestError::Gateway(GatewayError::Backend(
+                            Error::BackendUncertain
+                        )))
+                ) {
+                    self.deletions += 1;
+                }
+                done.map(|()| json!({}))
+            }
         };
         result.map_or_else(|e| self.refuse(e), |ok| json!({"ok": ok}))
     }

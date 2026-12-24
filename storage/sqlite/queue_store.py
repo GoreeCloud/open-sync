@@ -124,6 +124,8 @@ class Queue:
             self.db.execute("PRAGMA trusted_schema=OFF")
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA synchronous=FULL")
+            # Deleted content is overwritten in this file, not only unlinked.
+            self.db.execute("PRAGMA secure_delete=ON")
             if self.db.execute("PRAGMA journal_mode").fetchone()!=("delete",):
                 raise ValueError("unexpected queue journal mode")
             with self.tx():
@@ -142,7 +144,7 @@ class Queue:
                     receipt_cursor INTEGER, receipt_revision INTEGER)""")
                 self.db.execute("INSERT OR IGNORE INTO meta VALUES(1,1,?,?,0)",(json.dumps(list(scope)),epoch))
                 version,stored_scope,stored_epoch=self.db.execute("SELECT version,scope,epoch FROM meta WHERE singleton=1").fetchone()
-                if version not in (1,2,3,4,5,6) or stored_scope!=json.dumps(list(scope)):
+                if version not in (1,2,3,4,5,6,7) or stored_scope!=json.dumps(list(scope)):
                     raise ValueError("queue scope or version mismatch")
                 if epoch < stored_epoch:
                     raise ValueError("stale epoch")
@@ -173,21 +175,24 @@ class Queue:
                     ids TEXT NOT NULL, completed INTEGER NOT NULL CHECK(completed IN(0,1)))""")
                 self.db.execute("""CREATE TABLE IF NOT EXISTS applied (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                    changes INTEGER NOT NULL CHECK(changes>=0))""")
+                    changes INTEGER NOT NULL CHECK(changes>=0),
+                    start INTEGER NOT NULL DEFAULT 0 CHECK(start>=0))""")
                 if version<6:
                     # Older versions only accepted a complete history, where the
                     # changes held always equal the position.
-                    self.db.execute("INSERT INTO applied SELECT 1,position FROM checkpoint WHERE singleton=1")
+                    self.db.execute("INSERT INTO applied(singleton,changes) SELECT 1,position FROM checkpoint WHERE singleton=1")
+                if version==6:
+                    self.db.execute("ALTER TABLE applied ADD COLUMN start INTEGER NOT NULL DEFAULT 0 CHECK(start>=0)")
                 if version in (3,4):
                     self.db.execute("DELETE FROM dispatch_attempt")
-                if version in (3,4,5):
-                    self.db.execute("UPDATE meta SET version=6 WHERE singleton=1")
+                if version in (3,4,5,6):
+                    self.db.execute("UPDATE meta SET version=7 WHERE singleton=1")
                 if version in (1,2):
                     # Older versions did not retain an exact dispatch boundary.
                     # Pending work may have reached the server; preserve IDs
                     # and require fresh bootstrap before any retry.
                     self.db.execute("DELETE FROM dispatch")
-                    self.db.execute("UPDATE meta SET version=6,ready=0 WHERE singleton=1")
+                    self.db.execute("UPDATE meta SET version=7,ready=0 WHERE singleton=1")
                 if epoch > stored_epoch:
                     self._advance(epoch)
                 self._validate_existing_schema(scope,epoch)
@@ -211,6 +216,7 @@ class Queue:
             5:{"meta","queue","replica","staging","checkpoint","dispatch","conflict_detail","dispatch_attempt"},
             6:{"meta","queue","replica","staging","checkpoint","dispatch","conflict_detail","dispatch_attempt","applied"},
         }
+        versions[7]=versions[6]
         tables={r[0] for r in self.db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")}
         if "meta" not in tables or "queue" not in tables:
             raise ValueError("missing queue metadata or storage")
@@ -235,10 +241,13 @@ class Queue:
                 raise ValueError("inconsistent checkpoint")
             held=pos
             if version>=6:
-                rows=self.db.execute("SELECT singleton,changes FROM applied").fetchall()
-                if len(rows)!=1 or rows[0][0]!=1 or not integer(rows[0][1]) or rows[0][1]>pos:
+                rows=self.db.execute(f"SELECT singleton,changes,{'start' if version>=7 else 0} FROM applied").fetchall()
+                if len(rows)!=1 or rows[0][0]!=1 or not integer(rows[0][1]) or not integer(rows[0][2]):
                     raise ValueError("inconsistent applied changes")
-                held=rows[0][1]
+                _,held,start=rows[0]
+                # Nothing held yet, or a position after the last known deletion.
+                if start>MAX_POSITION or held>max(pos-start,0) or (pos<start and (pos or complete)):
+                    raise ValueError("inconsistent applied changes")
             # A prior complete replica may remain hidden during rebootstrap.
             # Validate both stores, but bind only the active one to its changes.
             self._validate_replica_rows("replica",held if complete else None if started else 0)
@@ -437,17 +446,35 @@ class Queue:
             self.db.execute("UPDATE applied SET changes=0 WHERE singleton=1")
 
     @staticmethod
-    def _validate_page(epoch,after,events,next_cursor,has_more):
+    def _validate_page(epoch,after,events,next_cursor,has_more,start):
         if (not integer(epoch,1) or not integer(after) or not integer(next_cursor)
+                or not integer(start) or start>next_cursor or 0<after<start
                 or next_cursor>MAX_POSITION or type(has_more) is not bool
                 or not isinstance(events,list) or len(events)>MAX_PAGE
                 or (has_more and (not events or next_cursor==MAX_POSITION))):
             raise ValueError("invalid page")
 
-    def _apply_events(self,table,after,events,next_cursor,has_more):
+    def _forget(self,start):
+        """Everything up to start was deleted for good, so drop every settled copy.
+
+        Changes that were never sent stay for review. Sending them again takes
+        an explicit resolve() with a new ID.
+        """
+        for table in ("dispatch_attempt","dispatch","staging","replica"):
+            self.db.execute("DELETE FROM "+table)
+        settled="status IN ('acked','superseded')"
+        self.db.execute(f"DELETE FROM conflict_detail WHERE id IN (SELECT id FROM queue WHERE {settled})")
+        self.db.execute("DELETE FROM queue WHERE "+settled)
+        self.db.execute("UPDATE queue SET status='quarantined' WHERE status IN ('pending','conflict')")
+        self.db.execute("UPDATE applied SET start=? WHERE singleton=1",(start,))
+
+    def _start(self):
+        return self.db.execute("SELECT start FROM applied WHERE singleton=1").fetchone()[0]
+
+    def _apply_events(self,table,after,events,next_cursor,has_more,start):
         # The table name is internal and never supplied by external input.
         assert table in ("staging","replica")
-        position=after
+        position=max(after,start)
         for event in events:
             if not isinstance(event,dict) or set(event)!={"cursor","record","revision","schema","op","payload"}:
                 raise ValueError("invalid event")
@@ -471,42 +498,54 @@ class Queue:
         if count>MAX_EVENTS or size>MAX_BYTES:
             raise ValueError("replica capacity")
         # Every change raises one record's revision by one, so on the server the
-        # revisions of all records add up to the position. Between pages some are
-        # still to come. At the end a difference means that a record was left out.
+        # revisions of all records add up to the position, counted from the last
+        # deletion. Between pages some are still to come. At the end a difference
+        # means that a record was left out.
         changes=self.db.execute(f"SELECT coalesce(sum(revision),0) FROM {table}").fetchone()[0]
-        if changes>next_cursor or (not has_more and changes!=next_cursor):
+        if changes>next_cursor-start or (not has_more and changes!=next_cursor-start):
             raise ValueError("records and position disagree")
         self.db.execute("UPDATE applied SET changes=? WHERE singleton=1",(changes,))
 
-    def apply_page(self,source_scope,epoch,after,events,next_cursor,has_more):
-        """Stage bootstrap pages and publish the complete snapshot atomically."""
-        self._validate_page(epoch,after,events,next_cursor,has_more)
+    def apply_page(self,source_scope,epoch,after,events,next_cursor,has_more,start=0):
+        """Stage bootstrap pages and publish the complete snapshot atomically.
+
+        A higher start than before means that the collection was deleted. The
+        local copy goes at once, and unsent changes are kept for review only.
+        """
+        self._validate_page(epoch,after,events,next_cursor,has_more,start)
         with self.tx():
             self._validate_existing_schema(self._scope,epoch)
             self._require_source(source_scope)
             checkpoint=self.db.execute("SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
             if self._meta()[0]!=epoch or checkpoint!=(epoch,after,1,0):
                 raise ValueError("stale or out-of-order page")
-            self._apply_events("staging",after,events,next_cursor,has_more)
+            known=self._start()
+            if start<known:
+                raise ValueError("a known deletion was undone")
+            if start>known:
+                if after:
+                    raise ValueError("deleted between two pages")
+                self._forget(start)
+            self._apply_events("staging",after,events,next_cursor,has_more,start)
             if not has_more:
                 self.db.execute("DELETE FROM replica")
                 self.db.execute("INSERT INTO replica SELECT * FROM staging")
                 self.db.execute("DELETE FROM staging")
             self.db.execute("UPDATE checkpoint SET position=?,complete=? WHERE singleton=1",(next_cursor,int(not has_more)))
 
-    def apply_delta(self,source_scope,epoch,after,events,next_cursor,has_more):
+    def apply_delta(self,source_scope,epoch,after,events,next_cursor,has_more,start=0):
         """Apply a committed-history prefix and advance its cursor atomically.
         A retry must fetch from the durable cursor; already-applied pages are rejected.
         Does not rewrite pending mutations or imply that catch-up has finished.
         """
-        self._validate_page(epoch,after,events,next_cursor,has_more)
+        self._validate_page(epoch,after,events,next_cursor,has_more,start)
         with self.tx():
             self._validate_existing_schema(self._scope,epoch)
             self._require_source(source_scope)
             checkpoint=self.db.execute("SELECT epoch,position,started,complete FROM checkpoint WHERE singleton=1").fetchone()
-            if self._meta()!=(epoch,1) or checkpoint!=(epoch,after,1,1):
+            if self._meta()!=(epoch,1) or checkpoint!=(epoch,after,1,1) or self._start()!=start:
                 raise ValueError("bootstrap required or stale delta")
-            self._apply_events("replica",after,events,next_cursor,has_more)
+            self._apply_events("replica",after,events,next_cursor,has_more,start)
             self.db.execute("UPDATE checkpoint SET position=? WHERE singleton=1",(next_cursor,))
 
     def acknowledge_bootstrap(self,source_scope,epoch,cursor):
@@ -666,7 +705,7 @@ class Queue:
         The trusted caller must independently establish atomic rejection and source.
         """
         if (not ident(mid) or not ident(record) or not integer(staged)
-                or not integer(committed) or not 0<=committed<=staged<=MAX_EVENTS):
+                or not integer(committed) or not 0<=committed<=staged<=MAX_POSITION):
             raise ValueError("invalid conflict detail")
         with self.tx():
             self._require_dispatch_owner()
@@ -743,7 +782,7 @@ class Queue:
         try:
             self._require_source(source_scope)
             self._validate_existing_schema(self._scope,epoch)
-            if self.db.execute("SELECT version,epoch FROM meta WHERE singleton=1").fetchone() != (6,epoch):
+            if self.db.execute("SELECT version,epoch FROM meta WHERE singleton=1").fetchone() != (7,epoch):
                 raise ValueError("current continuity epoch required")
             current,ready=self._meta()
             cp_epoch,pos,started,complete=self.db.execute(

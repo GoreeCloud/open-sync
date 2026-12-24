@@ -1,14 +1,14 @@
 # PostgreSQL synthetic transaction fixture
 
-**Internal document revision:** rev.1
+**Internal document revision:** rev.2
 
-**Last edited:** 2026-12-23T13:00:53+00:00
+**Last edited:** 2026-12-24T12:55:40+00:00
 
 This SQL fixture is not a production storage adapter or a deployment. It provisions synthetic account/application/profile/collection scopes and device grants, serializes writes per scope, stores records, ordered events and exact replay receipts in one transaction, and preserves tombstones. The test harness verifies rollback, replay, isolation, input limits, pagination and grant revocation, then abruptly stops and restarts the isolated database and verifies retained receipts, tombstones and revocation.
 
 Run only against the harness-created container, never a live database. Docker is required; pre-pull the digest-pinned PostgreSQL 16 image in test.sh, then run bash storage/postgres/test.sh. The harness exposes no port, uses no host mounts, disables networking, bounds container resources and removes its own container and anonymous volume on exit. The PostgreSQL image is third-party test infrastructure; no image or third-party source is bundled. Its upstream license is PostgreSQL License, with image components carrying their own licenses.
 
-The SQL routines accept trusted harness principals, not authenticated user inputs. No API, Rust database adapter, encryption, account provisioning, scoped cursor tokens, production quotas, production backup/restore or large-scale concurrent-writer stress qualification exists. The fixture uses privileged test SQL and loopback-disabled trust authentication solely inside its disposable network-isolated container; never copy that configuration to a deployment. Payloads are synthetic bytes and not encrypted. SQL functions are not granted to PUBLIC. The fixture uses a non-superuser NOLOGIN owner, a NOLOGIN gateway role limited to three fenced security-definer routines, and a separate NOLOGIN recovery role that can only advance the [recovery fence](../../docs/RECOVERY-GATEWAY.md#database-recovery-fence), with fixed search paths and direct table/grant access denied. The gateway is still trusted to supply synthetic principal IDs; it is not an authentication boundary. Production must implement real identity, service credential provisioning, consent, encrypted payloads and operational recovery.
+The SQL routines accept trusted harness principals, not authenticated user inputs. No API, Rust database adapter, encryption, account provisioning, scoped cursor tokens, production quotas, production backup/restore or large-scale concurrent-writer stress qualification exists. The fixture uses privileged test SQL and loopback-disabled trust authentication solely inside its disposable network-isolated container; never copy that configuration to a deployment. Payloads are synthetic bytes and not encrypted. SQL functions are not granted to PUBLIC. The fixture uses a non-superuser NOLOGIN owner, a NOLOGIN gateway role limited to four fenced security-definer routines, and a separate NOLOGIN recovery role that can only advance the [recovery fence](../../docs/RECOVERY-GATEWAY.md#database-recovery-fence), set grants and list or repeat deletions, with fixed search paths and direct table/grant access denied. The gateway is still trusted to supply synthetic principal IDs; it is not an authentication boundary. Production must implement real identity, service credential provisioning, consent, encrypted payloads and operational recovery.
 
 ## Concurrent transaction tests
 
@@ -42,4 +42,4 @@ The shared fixture adapter in examples/support/postgres.rs now powers both the s
 
 ## Replaced versions
 
-`events` holds one row for each record: its newest change. `receipts` holds each device's newest 256, with a digest instead of the request. See the [rules](../../docs/PROTOCOL.md#forgetting-replaced-versions). This changed both tables, and there is no migration, because only disposable databases have ever used this schema. A lasting database would need one first.
+`events` holds one row for each record: its newest change. `receipts` holds each device's newest 256, with a digest instead of the request. See the [rules](../../docs/PROTOCOL.md#forgetting-replaced-versions). `scopes.start` is the last position that was [deleted for good](../../docs/PROTOCOL.md#deleting-an-apps-data). `forget` empties every collection of one account and app in one transaction. The restore test brings back a backup from before two such deletions and checks that both are repeated. This changed all three tables, and there is no migration, because only disposable databases have ever used this schema. A lasting database would need one first.

@@ -16,8 +16,9 @@ from recovery_authority import Changes, RecoveryAuthority, private_file
 from queue_store import private_parent, integer
 
 def fingerprint(snapshot):
-    body=json.dumps(["open-sync-recovery-witness-v3",snapshot.instance,snapshot.epoch,
-                     snapshot.revision,snapshot.held,snapshot.grants,snapshot.devices],separators=(",",":"))
+    body=json.dumps(["open-sync-recovery-witness-v4",snapshot.instance,snapshot.epoch,
+                     snapshot.revision,snapshot.held,snapshot.grants,snapshot.devices,
+                     snapshot.deletions],separators=(",",":"))
     return hashlib.sha256(body.encode("ascii")).hexdigest()
 
 def locations(ledger,witness):

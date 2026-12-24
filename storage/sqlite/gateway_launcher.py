@@ -4,7 +4,8 @@ Order: compare the stores, start the program and let it reach Identity and the
 database, only then reserve a new epoch, lock out older gateways and hand over
 the grants and approved devices. Afterwards the ledger is watched: a newly
 approved device is added to the database's grants and passed on, and any newer
-epoch ends this gateway.
+epoch ends this gateway. What people delete is copied into the ledger, so that no
+restored database can bring it back.
 
 The program is a child that stops when this process goes away. Trusted local
 operator only. Experimental: synthetic data, no deployment.
@@ -23,7 +24,7 @@ import time
 
 from queue_store import integer
 from recovery_admission import RecoveryIssuer
-from recovery_authority import enrollment_document
+from recovery_authority import StaleState, enrollment_document
 from recovery_supervisor import (BLOCKING, WAITING, FenceCommand, FenceError, FenceRefused,
     FenceUncertain, FenceWrongInstance, RecoveryHalted, RecoverySupervisor,
     Report, trusted_program)
@@ -91,9 +92,10 @@ class GatewayProcess:
         self._hand_over("update",snapshot)
 
     def status(self):
-        """{"open": bool, "refusals": {reason: count}}"""
+        """{"open": bool, "refusals": {reason: count}, "deletions": count}"""
         found=self._order("status")
-        if type(found) is not dict or type(found.get("open")) is not bool:
+        if (type(found) is not dict or type(found.get("open")) is not bool
+                or not integer(found.get("deletions"))):
             raise GatewayFailed("unexpected answer")
         return found
 
@@ -120,6 +122,8 @@ class Launcher:
         self._program,self._config=program,config
         self.gateway=None
         self.epoch=None
+        # How many of this gateway's deletions the ledger certainly knows.
+        self.kept=0
 
     def launch(self):
         """Returns the recovery report. Nothing changes unless the program is ready.
@@ -131,6 +135,7 @@ class Launcher:
         if found.state in BLOCKING|WAITING:
             raise RecoveryHalted(found)
         self.gateway=self._start(self._program,self._config,found.authority_epoch)
+        self.kept=0
         # One process issues and admits here, so the key lives only this long.
         key=secrets.token_bytes(32)
         try:
@@ -156,13 +161,26 @@ class Launcher:
         try:
             if now.revision!=self.gateway.revision and self._grant(now):
                 self.gateway.update(now)
-            if not self.gateway.status()["open"]:
+            status=self.gateway.status()
+            if not status["open"]:
                 return "superseded"
+            if status["deletions"]!=self.kept:
+                self._keep(status["deletions"])
+        except (RecoveryHalted,ValueError,OSError,sqlite3.Error):
+            return "authority-unusable"
         except (FenceRefused,FenceWrongInstance):
             return "superseded"
         except (GatewayFailed,FenceError):
             return "gateway-failed"
         return None
+
+    def _keep(self,count):
+        """Unless it is certain that the ledger has them, the next look tries again."""
+        try:
+            self.supervisor.keep_deletions(self.epoch)
+        except (FenceUncertain,StaleState):
+            return
+        self.kept=count
 
     def _grant(self,now):
         """The database first, so that the gateway never knows a device it refuses.

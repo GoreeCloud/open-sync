@@ -57,6 +57,10 @@ impl Principal {
     pub fn allows(&self, c: &Collection) -> bool {
         c.valid() && self.allowed.contains(c)
     }
+    /// Whether the device may use any collection of this application.
+    pub fn uses(&self, app: &str) -> bool {
+        self.allowed.iter().any(|c| c.app == app)
+    }
 
     pub fn synthetic(account: &str, device: &str, allowed: Vec<Collection>) -> Result<Self, Error> {
         if !valid_id(account)
@@ -115,17 +119,22 @@ pub struct Page {
     pub events: Vec<Event>,
     pub next_cursor: u64,
     pub has_more: bool,
+    /// Where the current data begins. Everything up to here was deleted for
+    /// good, and all revisions add up to the position minus this.
+    pub start: u64,
 }
 impl Page {
     /// Whether this page can be the answer to a pull from `after`: rising
     /// positions, possible revisions, and progress whenever more is promised.
+    /// Only a pull from zero may cross a deletion.
     pub fn follows(&self, after: u64, limit: usize) -> bool {
-        let mut last = after;
-        self.events.len() <= limit
+        let mut last = after.max(self.start);
+        (after == 0 || after >= self.start)
+            && self.events.len() <= limit
             && self.events.iter().all(|e| {
                 let rises = e.cursor > last;
                 last = e.cursor;
-                rises && (1..=e.cursor).contains(&e.revision)
+                rises && (1..=e.cursor - self.start).contains(&e.revision)
             })
             && self.next_cursor == last
             && last <= MAX_POSITION
@@ -154,6 +163,8 @@ pub enum Error {
 }
 #[derive(Clone, Default)]
 struct State {
+    /// Everything up to this position was deleted for good.
+    start: u64,
     /// Newest revision of each record and the position that recorded it.
     heads: BTreeMap<String, Receipt>,
     receipts: BTreeMap<(String, String), (Mutation, Receipt)>,
@@ -165,7 +176,7 @@ impl State {
     fn position(&self) -> u64 {
         self.events
             .last_key_value()
-            .map_or(0, |(cursor, _)| *cursor)
+            .map_or(self.start, |(cursor, _)| *cursor)
     }
     fn revision(&self, record: &str) -> u64 {
         self.heads.get(record).map_or(0, |head| head.revision)
@@ -289,7 +300,8 @@ impl Engine {
         }
         let state = self.scopes.get(&scope);
         let position = state.map_or(0, State::position);
-        if after > position {
+        let start = state.map_or(0, |s| s.start);
+        if after > position || (after > 0 && after < start) {
             return Err(Error::InvalidCursor);
         }
         let events: Vec<_> = state
@@ -298,12 +310,30 @@ impl Engine {
             .take(limit)
             .map(|(_, event)| event.clone())
             .collect();
-        let next_cursor = events.last().map_or(after, |event| event.cursor);
+        let next_cursor = events.last().map_or(after.max(start), |event| event.cursor);
         Ok(Page {
             events,
             next_cursor,
             has_more: next_cursor < position,
+            start,
         })
+    }
+    /// Delete everything this account keeps for one application, for good, in
+    /// every collection and for every device. Repeating it changes nothing.
+    pub fn forget(&mut self, p: &Principal, app: &str) -> Result<(), Error> {
+        if !p.uses(app) {
+            return Err(Error::Denied);
+        }
+        for ((account, c), state) in &mut self.scopes {
+            if *account == p.account && c.app == app && state.position() > state.start {
+                // Uses up one position, so that every earlier one is outdated.
+                *state = State {
+                    start: (state.position() + 1).min(MAX_POSITION),
+                    ..State::default()
+                };
+            }
+        }
+        Ok(())
     }
 }
 
@@ -643,11 +673,32 @@ mod tests {
             schema_version: 1,
             operation: Operation::Delete,
         };
-        let page = |events: &[(u64, u64)], next_cursor, has_more| Page {
+        let from = |start, events: &[(u64, u64)], next_cursor, has_more| Page {
+            start,
             events: events.iter().map(|(c, r)| event(*c, *r)).collect(),
             next_cursor,
             has_more,
         };
+        let page = |events: &[(u64, u64)], next_cursor, more| from(0, events, next_cursor, more);
+        // After a deletion up to position 4, only a pull from zero may cross it.
+        for (good, after) in [
+            (from(4, &[], 4, false), 0),
+            (from(4, &[], 4, false), 4),
+            (from(4, &[(5, 1), (7, 3)], 7, false), 0),
+            (from(4, &[(6, 1)], 6, false), 5),
+        ] {
+            assert!(good.follows(after, 2), "{good:?}");
+        }
+        for (bad, after) in [
+            (from(4, &[], 4, false), 3),
+            (from(4, &[(5, 1)], 5, false), 1),
+            (from(4, &[(4, 1)], 4, false), 0),
+            (from(4, &[(3, 1)], 3, false), 0),
+            (from(4, &[(6, 3)], 6, false), 0),
+            (from(4, &[], 0, false), 0),
+        ] {
+            assert!(!bad.follows(after, 2), "{bad:?}");
+        }
         assert!(page(&[], 3, false).follows(3, 1));
         assert!(page(&[(5, 1), (9, 9)], 9, true).follows(3, 2));
         assert!(page(&[(MAX_POSITION, 1)], MAX_POSITION, false).follows(3, 1));
@@ -686,5 +737,48 @@ mod tests {
             Err(Error::Capacity)
         );
         assert_eq!(e.pull(&p, &c, 0, 9).unwrap().next_cursor, MAX_POSITION);
+    }
+
+    #[test]
+    fn forgetting_an_application_starts_again_after_every_old_position() {
+        let mut e = Engine::default();
+        let (c, other) = (collection("browser"), collection("keyboard"));
+        let all = vec![c.clone(), other.clone()];
+        let p = Principal::synthetic("a", "d1", all.clone()).unwrap();
+        let q = Principal::synthetic("b", "d1", all).unwrap();
+        for (who, c) in [(&p, &c), (&p, &other), (&q, &c)] {
+            e.push(who, c, &[put("one", "r", 0, 1), put("two", "r", 1, 2)])
+                .unwrap();
+        }
+        let narrow = principal("a", "d2", &other);
+        assert_eq!(e.forget(&narrow, "browser"), Err(Error::Denied));
+        assert_eq!(e.pull(&p, &c, 0, 9).unwrap().events.len(), 1);
+        // Repeating it changes nothing.
+        for _ in 0..2 {
+            e.forget(&p, "browser").unwrap();
+            let empty = e.pull(&p, &c, 0, 9).unwrap();
+            assert!(empty.events.is_empty() && !empty.has_more);
+            assert_eq!((empty.start, empty.next_cursor), (3, 3));
+            assert_eq!(e.pull(&p, &c, 3, 9).unwrap(), empty);
+        }
+        for outdated in [1, 2, 4] {
+            assert_eq!(e.pull(&p, &c, outdated, 9), Err(Error::InvalidCursor));
+        }
+        for (who, c) in [(&p, &other), (&q, &c)] {
+            let page = e.pull(who, c, 0, 9).unwrap();
+            assert_eq!((page.start, page.next_cursor), (0, 2));
+        }
+        // Receipts are gone as well, so an old change is new or conflicts.
+        assert!(matches!(
+            e.push(&p, &c, &[put("two", "r", 1, 2)]),
+            Err(Error::Conflict {
+                current_revision: 0,
+                ..
+            })
+        ));
+        let receipt = e.push(&p, &c, &[put("one", "r", 0, 9)]).unwrap();
+        assert_eq!((receipt[0].cursor, receipt[0].revision), (4, 1));
+        let page = e.pull(&p, &c, 0, 9).unwrap();
+        assert!(page.follows(0, 9) && page.follows(3, 9) && !page.follows(2, 9));
     }
 }

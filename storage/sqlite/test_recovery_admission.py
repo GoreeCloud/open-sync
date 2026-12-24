@@ -68,10 +68,13 @@ class AdmissionTests(unittest.TestCase):
     def test_signature_covers_the_devices_and_the_revision(self):
         self.a.approve_device(1,"subject-1","account","d3","a"*64,[D1[2:]])
         self.a.approve_device(2,"subject-1","account","d4","b"*64,[D1[2:]])
+        self.a.record_deletions(3,[("account","browser","default","settings",7)])
         devices=self.a.current().devices
         for change,reason in ((dict(devices=devices[:1]),"authentication failed"),
                 (dict(devices=()),"authentication failed"),
-                (dict(revision=4),"authentication failed"),
+                (dict(revision=5),"authentication failed"),
+                (dict(deletions=()),"authentication failed"),
+                (dict(deletions=[]),"invalid recovery snapshot"),
                 (dict(devices=devices[::-1]),"invalid recovery snapshot"),
                 (dict(devices=list(devices)),"invalid recovery snapshot"),
                 (dict(revision=0),"invalid recovery snapshot")):

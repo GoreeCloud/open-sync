@@ -67,7 +67,12 @@ impl<B: StorageBackend> Fixture<B> {
             .ok_or_else(|| "unknown synthetic session".into())
     }
     fn render_page(page: &open_sync_core::Page) -> String {
-        let mut response = format!("ok {} {}", page.next_cursor, u8::from(page.has_more));
+        let mut response = format!(
+            "ok {} {} {}",
+            page.next_cursor,
+            u8::from(page.has_more),
+            page.start
+        );
         for event in &page.events {
             let (op, body) = match &event.operation {
                 Operation::Put(bytes) => (
@@ -167,6 +172,13 @@ impl<B: StorageBackend> Fixture<B> {
                     }
                     cursor = Some(page.next);
                 }
+            }
+            ["forget", device] => {
+                let session = self.session(self.epoch, device)?;
+                self.gateway
+                    .forget(&session, &self.collection.app)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok("ok".into())
             }
             ["revoke", device] => {
                 self.gateway

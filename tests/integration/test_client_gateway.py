@@ -112,12 +112,12 @@ class Integration(unittest.TestCase):
             result=self.call("page d1 "+mode)
             self.assertTrue(result.startswith("ok "),result)
             parts=result.split()
-            position,more=int(parts[1]),bool(int(parts[2]))
+            position,more,start=int(parts[1]),bool(int(parts[2])),int(parts[3])
             events=[]
-            for i in range(3,len(parts),6):
+            for i in range(4,len(parts),6):
                 cursor,record,revision,schema,op,payload=parts[i:i+6]
                 events.append(dict(cursor=int(cursor),record=record,revision=int(revision),schema=int(schema),op=op,payload=None if op=="delete" else payload))
-            self.q.apply_page(self.scope,epoch,after,events,position,more)
+            self.q.apply_page(self.scope,epoch,after,events,position,more,start)
             after=position
             if not more:
                 break
@@ -245,7 +245,7 @@ class Integration(unittest.TestCase):
         self.q.enqueue(1,m("pending"))
         batch=self.issue(1)
         self.q.begin_bootstrap(1)
-        self.assertEqual(self.call("page d1 start"),"ok 0 0")
+        self.assertEqual(self.call("page d1 start"),"ok 0 0 0")
         self.assertIn("BootstrapRequired",self.send(batch))
         with self.assertRaises(ValueError):self.issue(1)
         self.q.apply_page(self.scope,1,0,[],0,False)
@@ -259,12 +259,12 @@ class Integration(unittest.TestCase):
     def apply_delta_response(self,epoch,after,result):
         self.assertTrue(result.startswith("ok "),result)
         parts=result.split()
-        position,more=int(parts[1]),bool(int(parts[2]))
+        position,more,start=int(parts[1]),bool(int(parts[2])),int(parts[3])
         events=[]
-        for i in range(3,len(parts),6):
+        for i in range(4,len(parts),6):
             cursor,record,revision,schema,op,payload=parts[i:i+6]
             events.append(dict(cursor=int(cursor),record=record,revision=int(revision),schema=int(schema),op=op,payload=None if op=="delete" else payload))
-        self.q.apply_delta(self.scope,epoch,after,events,position,more)
+        self.q.apply_delta(self.scope,epoch,after,events,position,more,start)
         return position,more
 
     def test_incremental_cross_device_updates_and_lost_page(self):
@@ -284,6 +284,29 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.q.replica_snapshot(1),(3,[("keep",1,b"\xff",0),("r",2,None,1)]))
         self.assertEqual(self.apply_delta_response(1,3,self.call("delta d1 3")),(3,False))
 
+    def test_everyone_learns_of_a_deletion_and_nothing_comes_back(self):
+        self.bootstrap()
+        self.assertEqual(self.call("bootstrap d2"),"ok 0 0")
+        self.q.enqueue(1,m("one",payload="ab"))
+        self.ack(self.scope,1,self.send(self.issue(1)))
+        self.q.enqueue(1,m("two",1,payload="cd"))
+        self.assertEqual(self.apply_delta_response(1,0,self.call("delta d1 0")),(1,False))
+        waiting=self.issue(1)
+        # The other device deletes. A lost answer is repeated without harm.
+        for _ in range(2):self.assertEqual(self.call("forget d2"),"ok")
+        self.assertEqual(self.send(waiting),"err BootstrapRequired")
+        self.assertEqual(self.call("delta d1 1"),"err InvalidCursor")
+        self.assertEqual(self.bootstrap(),(2,2))
+        self.assertEqual(self.q.replica_snapshot(1),(2,[]))
+        self.assertEqual((self.issue(1),self.q.statuses()),([],[("two",1,"quarantined")]))
+        # New work starts over, for both.
+        self.q.enqueue(1,m("three",payload="ef"))
+        self.assertEqual(self.send(self.issue(1)),[("three",3,1)])
+        self.assertEqual(self.call("bootstrap d2"),"ok 1 3")
+        self.assertEqual(self.apply_delta_response(1,2,self.call("delta d1 2")),(3,False))
+        self.assertEqual(self.call("revoke d2"),"ok")
+        self.assertEqual(self.call("forget d2"),"err Denied")
+
     def test_delta_after_revocation_and_recovery_denied(self):
         self.bootstrap()
         self.assertEqual(self.call("revoke d1"),"ok")
@@ -298,7 +321,7 @@ class Integration(unittest.TestCase):
         self.bootstrap()
         response=self.send([m("first"),m("second")])
         self.assertEqual(response,"err Conflict second r 1 0")
-        self.assertEqual(self.call("delta d1 0"),"ok 0 0")
+        self.assertEqual(self.call("delta d1 0"),"ok 0 0 0")
         self.assertEqual(self.send([m("first")]),[("first",1,1)])
         response=self.send([m("stale")])
         self.assertEqual(response,"err Conflict stale r 1 1")
@@ -363,7 +386,7 @@ class Integration(unittest.TestCase):
                                             ("next",[]),("next",[]),("next",[]))):
             parts=self.call("page d1 "+mode).split()
             position,more=int(parts[1]),parts[2]=="1"
-            cursor,record,revision,schema,op,payload=parts[3:9]
+            cursor,record,revision,schema,op,payload=parts[4:10]
             self.q.apply_page(self.scope,1,pages[-1][0] if pages else 0,
                 [dict(cursor=int(cursor),record=record,revision=int(revision),schema=int(schema),op=op,payload=payload)],position,more)
             pages.append((position,record,int(revision)))

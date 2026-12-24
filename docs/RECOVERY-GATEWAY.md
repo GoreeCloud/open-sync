@@ -1,8 +1,8 @@
 # Synthetic recovery gateway and storage contract
 
-**Internal document revision:** rev.3
+**Internal document revision:** rev.4
 
-**Last edited:** 2026-12-23T22:05:16+00:00
+**Last edited:** 2026-12-24T12:55:40+00:00
 
 The Rust gateway owns a StorageBackend and begins closed. Its dependency-free interface accepts scoped push/pull calls with the existing core's atomicity and receipt contract. Engine implements this interface in memory; the test-only process bridge and the experimental [native adapter](../adapters/postgres/README.md) implement it over PostgreSQL.
 
@@ -41,7 +41,7 @@ A gateway checks its own epoch, but that cannot stop an older gateway that is st
 | The fence records the server and database it was opened on | A logical restore elsewhere starts closed, even for the epoch in the backup |
 | A new epoch admits nobody until its complete grants are set with `set_grants` | A lock-out really closes the database, and a recovery that stops halfway admits nobody |
 | Within one epoch, `set_grants` can only add | Taking access away always locks out running gateways first |
-| Gateways can call only `confirm_epoch`, `fenced_push` and `fenced_pull` | The unfenced routines are not reachable with a gateway login |
+| Gateways can call only `confirm_epoch`, `fenced_push`, `fenced_pull` and `fenced_forget` | The unfenced routines are not reachable with a gateway login |
 
 Use the [recovery supervisor](#recovery-supervisor) rather than calling these routines by hand.
 
@@ -51,7 +51,7 @@ A gateway that the database refuses with `StaleEpoch` closes itself. Its offline
 
 ## Recovery supervisor
 
-[`recovery_supervisor.py`](../storage/sqlite/recovery_supervisor.py) runs a recovery in a fixed order: compare the ledger, the witness and the database; reserve a new epoch; lock out older gateways; set the database's grants from the same snapshot; admit one new gateway. It reaches the database through [`open-sync-fence`](../adapters/postgres/README.md#recovery-fence-program), whose login can move the fence and set grants but cannot read synchronized data.
+[`recovery_supervisor.py`](../storage/sqlite/recovery_supervisor.py) runs a recovery in a fixed order: compare the ledger, the witness and the database; reserve a new epoch; lock out older gateways; repeat [deletions](#deletions) that the database lost; set the database's grants from the same snapshot; admit one new gateway. It reaches the database through [`open-sync-fence`](../adapters/postgres/README.md#recovery-fence-program), whose login can move the fence, set grants and see where collections were deleted, but cannot read synchronized data.
 
 `status` changes nothing and reports one state:
 
@@ -77,7 +77,19 @@ A refused state changes nothing and is never repaired automatically. `authority-
 
 **Launcher.** [`gateway_launcher.py`](../gateway/README.md) runs the recovery and then one gateway program, and stops it when a newer epoch appears.
 
-**Limits.** The witness and ledger use format 3, which adds lock-outs and [operators](#operators). Older formats are refused; none was ever deployed. Trusted local supervisor only, without production deployment or key custody.
+**Limits.** The witness and ledger use format 4, which adds [deletions](#deletions). Older formats are refused; none was ever deployed. Trusted local supervisor only, without production deployment or key custody.
+
+## Deletions
+
+A person can [delete an app's data](PROTOCOL.md#deleting-an-apps-data) from the server. A database backup from before that still holds it, so the ledger remembers every deletion: account, app, profile, collection and the last deleted position. It never holds content.
+
+1. The gateway deletes at once and counts the request.
+2. The launcher notices within seconds and copies the list from the database into the ledger and its witness.
+3. Every recovery repeats what the database does not know, before it sets any grants. Deletions that only the database knows are added to the ledger.
+
+This needs no operator, because the person already decided and the entries can only grow. `devices` lists them. There can be 4,096; one more is refused with nothing deleted.
+
+**Limits.** If the database is lost within those few seconds, before the ledger has the deletion, an older backup brings the data back. Devices that saw the deletion then refuse to sync with it. Stop the gateway before restoring a database, and let the launcher start the next one.
 
 ## Operators
 
