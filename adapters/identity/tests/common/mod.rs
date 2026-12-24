@@ -18,6 +18,8 @@ pub const ADMIN_CLIENT: &str = "sync-admin";
 pub const SHIELD: &str = "shield-api";
 pub const CONSENT: &str = "shield.consent.read";
 pub const PURPOSE: &str = "demo-app-sync";
+pub const CLEANER: &str = "opensync-cleanup";
+pub const WITHDRAWALS: &str = "shield.withdrawals.read";
 
 pub fn key(index: usize) -> &'static RsaKeyPair {
     static KEYS: OnceLock<Vec<RsaKeyPair>> = OnceLock::new();
@@ -111,6 +113,17 @@ pub fn exchanged(person: &Value) -> Value {
         claims = with(claims, name, json!(value));
     }
     claims
+}
+/// A program's token for itself: nobody signed in.
+pub fn program_claims(issuer: &str, now: i64) -> Value {
+    json!({
+        "iss": issuer, "aud": SHIELD, "sub": "service-account-1",
+        "client_id": CLEANER, "azp": CLEANER, "jti": "program-1",
+        "scope": WITHDRAWALS, "iat": now, "exp": now + 300,
+    })
+}
+pub fn program_answer(token: &str) -> Value {
+    json!({"access_token": token, "token_type": "Bearer", "expires_in": 300})
 }
 pub fn exchange_answer(token: &str) -> Value {
     json!({

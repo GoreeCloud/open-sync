@@ -1,8 +1,8 @@
 # Open Sync gateway program
 
-**Internal document revision:** rev.9
+**Internal document revision:** rev.10
 
-**Last edited:** 2026-12-24T12:55:40+00:00
+**Last edited:** 2026-12-24T18:26:10+00:00
 
 `open-sync-gateway` joins the [PostgreSQL adapter](../adapters/postgres/README.md), the [Identity adapter](../adapters/identity/README.md) and the core gateway into one program. It speaks HTTP on a private Unix socket. Devices elsewhere reach it through an [HTTPS proxy](#https-proxy). It is experimental, tested with synthetic people and disposable services, and not deployed.
 
@@ -55,11 +55,14 @@ One JSON file that only its owner can change. Every setting is required, and an 
   "consent": {
     "address": "https://privacy.example.invalid", "audience": "shield-api", "scope": "shield.consent.read",
     "purposes": {"browser": "PURPOSE"}, "roots_file": "FILE"
-  }
+  },
+  "withdrawals": {"client": "opensync-cleanup", "scope": "shield.withdrawals.read", "key_file": "FILE"}
 }
 ```
 
 `consent` names GoreeShield and its purpose for each app. An app that is missing there is never synchronized. The gateway starts without GoreeShield, and refuses every read and write until it answers. See [consent](../adapters/identity/README.md#consent).
+
+`withdrawals` is the program's second sign-in at Identity, used only to ask GoreeShield [since when someone has withdrawn](../docs/PROTOCOL.md#deleting-30-days-after-a-withdrawal). It needs a client and a key of its own, because the client that serves devices can never act for itself. In Identity, register it with `service_access.py service-client --client-id opensync-cleanup --scope shield.withdrawals.read --public-keys FILE`. In GoreeShield, list it under `deleters`.
 
 The socket's directory must be private to one user. That user's programs can connect, but each request still needs a sign-in and a device secret.
 
@@ -133,13 +136,14 @@ The token and the secret belong in the body only, because proxies log addresses 
 
 - **Afterwards** every device gets `catch_up_first` or `invalid_position` and has to catch up. Then `start` is higher than before: drop the synchronized copy, and do not send old changes again without asking.
 - **Other apps and other people** are not affected.
+- **After a withdrawal** the program deletes the data by itself, 30 days later. It looks right after each start and every six hours. If it gets no answer, it deletes nothing, writes one line without names to standard error and tries again in ten minutes.
 - **Backups:** the launcher copies each deletion into the recovery ledger, so an older database backup cannot bring the data back. The backup files still hold it until they expire. See the [rules and limits](../docs/PROTOCOL.md#deleting-an-apps-data).
 
 ## Fair turns
 
 Requests are served one at a time, and people take turns.
 
-- **Whose turn:** the person served longest ago is next, with their device served longest ago. So a request waits for the launcher, the request being served, and at most one request of each other person who is waiting.
+- **Whose turn:** the person served longest ago is next, with their device served longest ago. So a request waits for the launcher, the request being served, and at most one request of each other person who is waiting. Looking for old withdrawals takes turns like one more person.
 - **How many can wait:** two requests for each device and four for each person, counting the one being served. More are refused as `busy`.
 - **Strangers:** a request without the secret of an approved device is refused at once. It takes no turn, and Identity is not asked about it.
 
@@ -172,7 +176,7 @@ sync.example.invalid {
 
 - **Requests are served one at a time**, and each waits for Identity, GoreeShield and the database. If GoreeShield is down, nobody can sync. Sixteen connections are open at most and the next ones wait in line. A request must arrive within ten seconds, and its answer must be read within another ten.
 - **Local only.** There is no network listener. HTTPS needs the proxy.
-- **Withdrawing consent does not delete anything by itself yet.** What the server already holds stays until the person [deletes it](#delete-an-apps-data). Deleting it 30 days after a withdrawal is decided and not built.
+- **The 30 days need every part to work.** If Identity or GoreeShield is unreachable for longer, the data stays that much longer. An app that is no longer in `purposes` cannot be asked about, so delete its data before removing it there.
 - **One process issues and admits a recovery,** so the signature between them adds no protection here.
 - Linux only. No service unit or installer.
 - Reviewed only by its author.

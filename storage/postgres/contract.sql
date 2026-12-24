@@ -211,8 +211,14 @@ BEGIN
  IF r <> '[{"cursor":4,"revision":1}]' THEN RAISE EXCEPTION 'new start: %',r; END IF;
  r:=pull('gone','d','browser','default','settings',0,1);
  IF r->>'start' <> '3' OR r->>'next_cursor' <> '4' OR r->>'has_more' <> 'false' THEN RAISE EXCEPTION 'after the new start: %',r; END IF;
- PERFORM forget('gone','d','browser');
+ -- Nobody's device is needed when consent was withdrawn.
+ UPDATE grants SET active=false WHERE scope_id IN (SELECT id FROM scopes WHERE account='gone');
+ PERFORM expire('gone','browser');
+ PERFORM expire('gone','browser');
+ PERFORM expire('nobody','browser');
+ UPDATE grants SET active=true WHERE device='d' AND scope_id IN (SELECT id FROM scopes WHERE account='gone');
  IF (SELECT array_agg(start ORDER BY id) FROM scopes WHERE account='gone') <> '{5,3,0,0}' THEN RAISE EXCEPTION 'second deletion'; END IF;
+ IF pull('stay','d','browser','default','settings',0,9)->>'next_cursor' <> '2' THEN RAISE EXCEPTION 'someone else expired'; END IF;
  -- Nothing goes past the last position, and there is a limit to what can be remembered.
  UPDATE scopes SET cursor=4503599627370495 WHERE account='gone' AND collection='tabs';
  PERFORM forget('gone','d','browser');

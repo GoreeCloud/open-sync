@@ -224,6 +224,14 @@ impl FixtureBackend {
         )
         .expect("fixture grants");
     }
+    fn decide(&self, what: &str, account: &str, app: &str) -> Result<String, Error> {
+        if ![account, app].iter().all(|s| valid_id(s)) {
+            return Err(Error::Denied);
+        }
+        let e = self.bound()?;
+        let sql = format!("SELECT open_sync.fenced_{what}({e},'{account}','{app}');");
+        Ok(self.query(&sql)?.trim().into())
+    }
     fn bound(&self) -> Result<u64, Error> {
         self.epoch.ok_or(Error::StaleEpoch)
     }
@@ -339,6 +347,19 @@ impl StorageBackend for FixtureBackend {
             after,
             limit,
         )
+    }
+    fn holds(&mut self, account: &str, app: &str) -> Result<bool, Error> {
+        match &*self.decide("holds", account, app)? {
+            "t" => Ok(true),
+            "f" => Ok(false),
+            _ => Err(Error::BackendUncertain),
+        }
+    }
+    fn expire(&mut self, account: &str, app: &str) -> Result<(), Error> {
+        let e = self.bound()?.to_string();
+        (self.decide("expire", account, app)? == e)
+            .then_some(())
+            .ok_or(Error::BackendUncertain)
     }
     fn forget(&mut self, p: &Principal, app: &str) -> Result<(), Error> {
         let (account, device) = (p.account_id(), p.device_id());

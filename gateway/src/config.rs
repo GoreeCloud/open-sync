@@ -1,5 +1,5 @@
 //! Operator configuration. Nothing has a default and nothing here is secret;
-//! the one secret, Identity's client key, stays in its own file.
+//! the secrets, two client keys for Identity, stay in files of their own.
 use crate::Stop;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -14,6 +14,7 @@ pub struct Config {
     pub postgres: Postgres,
     pub identity: Identity,
     pub consent: Consent,
+    pub withdrawals: Withdrawals,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +45,15 @@ pub struct Consent {
     pub scope: String,
     pub purposes: BTreeMap<String, String>,
     pub roots_file: PathBuf,
+}
+/// The program that deletes data after a withdrawal. It asks GoreeShield as
+/// itself, so it has its own client and key at Identity.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Withdrawals {
+    pub client: String,
+    pub scope: String,
+    pub key_file: PathBuf,
 }
 impl Config {
     /// The file decides whom to trust, so nobody else may be able to change it.

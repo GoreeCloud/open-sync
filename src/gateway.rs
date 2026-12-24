@@ -33,6 +33,10 @@ pub trait StorageBackend {
     /// reused, and the next pull from zero reports the new [`Page::start`].
     /// Repeating it must be harmless.
     fn forget(&mut self, principal: &Principal, app: &str) -> Result<(), Error>;
+    /// Whether an account still keeps anything for one application.
+    fn holds(&mut self, account: &str, app: &str) -> Result<bool, Error>;
+    /// Like [`Self::forget`], decided by the service and not by a device.
+    fn expire(&mut self, account: &str, app: &str) -> Result<(), Error>;
 }
 impl StorageBackend for Engine {
     /// The gateway owns this memory exclusively, so only ordering can be wrong.
@@ -60,6 +64,13 @@ impl StorageBackend for Engine {
     }
     fn forget(&mut self, p: &Principal, app: &str) -> Result<(), Error> {
         Engine::forget(self, p, app)
+    }
+    fn holds(&mut self, account: &str, app: &str) -> Result<bool, Error> {
+        Ok(Engine::holds(self, account, app))
+    }
+    fn expire(&mut self, account: &str, app: &str) -> Result<(), Error> {
+        Engine::expire(self, account, app);
+        Ok(())
     }
 }
 
@@ -448,11 +459,35 @@ impl<B: StorageBackend> Gateway<B> {
         if !p.uses(app) {
             return Err(GatewayError::Denied);
         }
-        // Before the attempt: the data may be gone even if its answer is lost.
-        self.bootstrap
-            .retain(|(account, _, c), _| *account != s.account || c.app != app);
+        self.start_over(&s.account, app);
         self.backend
             .forget(&p, app)
+            .map_err(|e| self.backend_error(e))
+    }
+    /// Every device has to catch up from zero. Called before a deletion: the
+    /// data may be gone even if its answer is lost.
+    fn start_over(&mut self, account: &str, app: &str) {
+        self.bootstrap
+            .retain(|(a, _, c), _| a != account || c.app != app);
+    }
+
+    /// Trusted service calls: whether an account still keeps anything for one
+    /// application, and deleting it because its owner withdrew consent.
+    pub fn holds(&mut self, account: &str, app: &str) -> Result<bool, GatewayError> {
+        if !self.active {
+            return Err(GatewayError::Closed);
+        }
+        self.backend
+            .holds(account, app)
+            .map_err(|e| self.backend_error(e))
+    }
+    pub fn expire(&mut self, account: &str, app: &str) -> Result<(), GatewayError> {
+        if !self.active {
+            return Err(GatewayError::Closed);
+        }
+        self.start_over(account, app);
+        self.backend
+            .expire(account, app)
             .map_err(|e| self.backend_error(e))
     }
 
@@ -712,6 +747,14 @@ mod tests {
             Err(self.fail.clone().unwrap_or(Error::Capacity))
         }
         fn forget(&mut self, _: &Principal, _: &str) -> Result<(), Error> {
+            self.calls += 1;
+            self.fail.clone().map_or(Ok(()), Err)
+        }
+        fn holds(&mut self, _: &str, _: &str) -> Result<bool, Error> {
+            self.calls += 1;
+            self.fail.clone().map_or(Ok(true), Err)
+        }
+        fn expire(&mut self, _: &str, _: &str) -> Result<(), Error> {
             self.calls += 1;
             self.fail.clone().map_or(Ok(()), Err)
         }
@@ -994,6 +1037,12 @@ mod tests {
         fn forget(&mut self, _: &Principal, _: &str) -> Result<(), Error> {
             Err(Error::BackendUncertain)
         }
+        fn holds(&mut self, _: &str, _: &str) -> Result<bool, Error> {
+            Err(Error::BackendUncertain)
+        }
+        fn expire(&mut self, _: &str, _: &str) -> Result<(), Error> {
+            Err(Error::BackendUncertain)
+        }
     }
 
     #[test]
@@ -1051,10 +1100,24 @@ mod tests {
         assert_eq!((found.page.start, found.next.position), (2, 2));
         assert_eq!(g.push(two, &b, &work(two, &b)).unwrap()[0].cursor, 3);
 
+        // The service's own deletion has the same effect on every device.
+        assert_eq!(g.holds("a", "browser"), Ok(true));
+        g.expire("a", "browser").unwrap();
+        assert_eq!(g.holds("a", "browser"), Ok(false));
+        assert_eq!(
+            g.push(two, &b, &work(two, &b)),
+            Err(GatewayError::BootstrapRequired)
+        );
+        assert_eq!(ready(&mut g, two, &b).page.start, 4);
+        assert!(g.pull(other, &b, Some(&before[4]), 9).is_ok());
+        assert_eq!(g.holds("x", "browser"), Ok(true));
+
         g.revoke("a", "d1").unwrap();
         assert_eq!(g.forget(one, "browser"), Err(GatewayError::Denied));
         g.begin_recovery();
         assert_eq!(g.forget(two, "browser"), Err(GatewayError::Closed));
+        assert_eq!(g.holds("x", "browser"), Err(GatewayError::Closed));
+        assert_eq!(g.expire("x", "browser"), Err(GatewayError::Closed));
         g.reconcile(2, vec![p("a", "d2", vec![b])]).unwrap();
         assert_eq!(g.forget(two, "browser"), Err(GatewayError::StaleEpoch));
     }
@@ -1071,6 +1134,9 @@ mod tests {
         g.backend.fail = Some(Error::BackendUncertain);
         let unclear = Err(GatewayError::Backend(Error::BackendUncertain));
         assert_eq!(g.forget(&s, "browser"), unclear);
+        assert!(g.bootstrap.is_empty() && g.is_open());
+        g.bootstrap.insert(key, ready);
+        assert_eq!(g.expire("a", "browser"), unclear);
         assert!(g.bootstrap.is_empty() && g.is_open());
         // A deletion can also be what tells a gateway that it was replaced.
         g.backend.fail = Some(Error::StaleEpoch);

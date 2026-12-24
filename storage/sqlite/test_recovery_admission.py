@@ -74,6 +74,8 @@ class AdmissionTests(unittest.TestCase):
                 (dict(devices=()),"authentication failed"),
                 (dict(revision=5),"authentication failed"),
                 (dict(deletions=()),"authentication failed"),
+                (dict(people=()),"authentication failed"),
+                (dict(people=[]),"invalid recovery snapshot"),
                 (dict(deletions=[]),"invalid recovery snapshot"),
                 (dict(devices=devices[::-1]),"invalid recovery snapshot"),
                 (dict(devices=list(devices)),"invalid recovery snapshot"),

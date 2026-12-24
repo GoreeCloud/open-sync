@@ -6,21 +6,24 @@ use crate::service::{Handover, Refused, Service};
 use crate::turns::{NoTurn, Turns};
 use crate::wire::Request;
 use open_sync_core::gateway::StorageBackend;
-use open_sync_identity::{Clock, Enrollments, IdentityProvider};
+use open_sync_identity::{Clock, Enrollments, IdentityProvider, ProgramSignIn};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock};
 
+/// Takes turns with the people, and is never one of them: names are not empty.
+const CLEANER: &str = "";
+
 /// Seconds after which a device with too many requests should ask again.
 const RETRY_AFTER: u64 = 1;
 
-pub struct Door<B: StorageBackend, P: IdentityProvider, C: Clock> {
+pub struct Door<B: StorageBackend, P: IdentityProvider + ProgramSignIn, C: Clock> {
     turns: Turns<Service<B, P, C>>,
     known: RwLock<Enrollments>,
     strangers: AtomicU64,
     busy: AtomicU64,
 }
-impl<B: StorageBackend, P: IdentityProvider, C: Clock> Door<B, P, C> {
+impl<B: StorageBackend, P: IdentityProvider + ProgramSignIn, C: Clock> Door<B, P, C> {
     pub fn new(service: Service<B, P, C>) -> Self {
         Self {
             turns: Turns::new(service),
@@ -51,6 +54,21 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Door<B, P, C> {
             }
         }
         Ok(status)
+    }
+
+    // --- Withdrawals --------------------------------------------------------
+    /// Deletes what people withdrew long enough ago. Each question takes one
+    /// turn, so nobody waits longer than for another person's request. Returns
+    /// false if some question got no answer; nothing is deleted then.
+    pub fn clean_up(&self) -> Result<bool, NoTurn> {
+        let everyone = self.turns.client(CLEANER, CLEANER)?.kept();
+        for (account, person, app) in everyone {
+            let mut turn = self.turns.client(CLEANER, CLEANER)?;
+            if !turn.expire(&account, &person, &app) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     // --- Clients ------------------------------------------------------------

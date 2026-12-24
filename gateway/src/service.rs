@@ -1,11 +1,15 @@
 //! The joined gateway: PostgreSQL storage, Identity checks and the grants and
-//! devices that the recovery launcher handed over.
+//! devices that the recovery launcher handed over. It also deletes what people
+//! withdrew.
 use crate::wire::{Ask, Request};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use open_sync_core::auth::{AuthenticatedGateway, RequestError};
 use open_sync_core::gateway::{Gateway, GatewayError, StorageBackend};
 use open_sync_core::{Collection, Error, Operation, Principal};
-use open_sync_identity::{Clock, Enrollments, IdentityAuthenticator, IdentityProvider};
+use open_sync_identity::{
+    Clock, Enrollments, IdentityAuthenticator, IdentityProvider, NoAnswer, ProgramSignIn,
+    Withdrawals,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +24,8 @@ pub struct Handover {
     /// Account, device, application, profile and collection.
     pub grants: Vec<[String; 5]>,
     pub enrollments: String,
+    /// Account and Identity subject of everyone who ever had a device here.
+    pub people: Vec<[String; 2]>,
 }
 impl Handover {
     fn granted(&self) -> Result<Granted, Refused> {
@@ -37,6 +43,17 @@ impl Handover {
         }
         Ok(granted)
     }
+    fn people(&self) -> Result<BTreeMap<String, String>, Refused> {
+        let people: BTreeMap<_, _> = self.people.iter().cloned().map(Into::into).collect();
+        let subjects: BTreeSet<_> = people.values().collect();
+        // Deleting for the wrong person would be worse than not starting.
+        let mixed = people.len() != self.people.len() || subjects.len() != people.len();
+        let missing = self.grants.iter().any(|g| !people.contains_key(&g[0]));
+        if mixed || missing {
+            return Err(Refused("people"));
+        }
+        Ok(people)
+    }
 }
 fn principal(
     (account, device): &(String, String),
@@ -50,29 +67,34 @@ fn principal(
 #[derive(Debug, Eq, PartialEq)]
 pub struct Refused(pub &'static str);
 
-pub struct Service<B: StorageBackend, P: IdentityProvider, C: Clock> {
+pub struct Service<B: StorageBackend, P: IdentityProvider + ProgramSignIn, C: Clock> {
     gateway: AuthenticatedGateway<B, IdentityAuthenticator<P, C>>,
+    withdrawals: Withdrawals<P, C>,
     instance: String,
     epoch: u64,
     granted: Granted,
+    people: BTreeMap<String, String>,
     refusals: BTreeMap<&'static str, u64>,
     /// Requests that may have deleted something the ledger does not know yet.
     deletions: u64,
 }
-impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
+impl<B: StorageBackend, P: IdentityProvider + ProgramSignIn, C: Clock> Service<B, P, C> {
     /// Closed until [`Self::open`]. `floor` is the ledger's epoch at the start.
     pub fn new(
         backend: B,
         checks: IdentityAuthenticator<P, C>,
+        withdrawals: Withdrawals<P, C>,
         instance: &str,
         floor: u64,
     ) -> Result<Self, GatewayError> {
         let gateway = Gateway::new(backend, instance, floor)?;
         Ok(Self {
             gateway: AuthenticatedGateway::new(gateway, checks),
+            withdrawals,
             instance: instance.into(),
             epoch: 0,
             granted: Granted::new(),
+            people: BTreeMap::new(),
             refusals: BTreeMap::new(),
             deletions: 0,
         })
@@ -86,6 +108,7 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
     pub fn open(&mut self, from: &Handover) -> Result<Enrollments, Refused> {
         let enrollments = self.enrollments(from)?;
         let granted = from.granted()?;
+        let people = from.people()?;
         let principals = granted
             .iter()
             .map(|(who, to)| principal(who, to))
@@ -99,7 +122,7 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
         self.gateway
             .authenticator_mut()
             .replace_enrollments(enrollments.clone());
-        (self.epoch, self.granted) = (from.epoch, granted);
+        (self.epoch, self.granted, self.people) = (from.epoch, granted, people);
         Ok(enrollments)
     }
 
@@ -111,6 +134,7 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
         }
         let enrollments = self.enrollments(from)?;
         let granted = from.granted()?;
+        let people = from.people()?;
         if self
             .granted
             .iter()
@@ -129,7 +153,7 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
         self.gateway
             .authenticator_mut()
             .replace_enrollments(enrollments.clone());
-        self.granted = granted;
+        (self.granted, self.people) = (granted, people);
         Ok(enrollments)
     }
 
@@ -137,6 +161,42 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
     pub fn status(&self) -> Value {
         json!({"open": self.gateway.is_open(), "refusals": self.refusals,
             "deletions": self.deletions})
+    }
+
+    /// Everyone and every app that a withdrawal could be about: account, person
+    /// and app.
+    pub fn kept(&self) -> Vec<(String, String, String)> {
+        let apps: Vec<_> = self.withdrawals.apps().collect();
+        self.people
+            .iter()
+            .flat_map(|(account, person)| {
+                apps.iter()
+                    .map(|app| (account.clone(), person.clone(), (*app).to_owned()))
+            })
+            .collect()
+    }
+
+    /// Deletes what one person keeps for one app if they withdrew consent long
+    /// enough ago. GoreeShield is asked only about people whose data is here.
+    /// False if there was no clear answer; the next round asks again.
+    pub fn expire(&mut self, account: &str, person: &str, app: &str) -> bool {
+        match self.gateway.holds(account, app) {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(_) => return self.unanswered("storage"),
+        }
+        match self.withdrawals.due(app, person) {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(NoAnswer(why)) => return self.unanswered(why),
+        }
+        // Even an unclear result may have deleted something.
+        self.deletions += 1;
+        self.gateway.expire(account, app).is_ok() || self.unanswered("storage")
+    }
+    fn unanswered(&mut self, why: &'static str) -> bool {
+        *self.refusals.entry(why).or_default() += 1;
+        false
     }
 
     pub fn answer(&mut self, request: Request) -> Value {
@@ -261,8 +321,11 @@ impl<B: StorageBackend, P: IdentityProvider, C: Clock> Service<B, P, C> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use open_sync_core::Engine;
-    use open_sync_identity::{Consent, ConsentProvider, DeviceSecret, Outage, Policy, SystemClock};
+    use open_sync_core::{Engine, Mutation};
+    use open_sync_identity::{
+        Asking, Consent, ConsentProvider, DeviceSecret, Outage, Policy, SystemClock,
+        WithdrawalProvider,
+    };
 
     pub struct Nobody;
     impl IdentityProvider for Nobody {
@@ -281,7 +344,20 @@ pub mod tests {
             Err(Outage)
         }
     }
+    impl ProgramSignIn for Nobody {
+        fn own_token(&mut self, _: &str) -> Result<Vec<u8>, Outage> {
+            Err(Outage)
+        }
+    }
+    impl WithdrawalProvider for Nobody {
+        fn since(&mut self, _: &str, _: &str, _: &str) -> Result<Vec<u8>, Outage> {
+            Err(Outage)
+        }
+    }
     pub fn service() -> Service<Engine, Nobody, SystemClock> {
+        service_over(Engine::default())
+    }
+    fn service_over(engine: Engine) -> Service<Engine, Nobody, SystemClock> {
         let policy = Policy::new(
             "https://identity.example.invalid/a",
             "opensync-api",
@@ -290,11 +366,20 @@ pub mod tests {
             &["app"],
         )
         .unwrap();
-        let purposes = [("app".into(), "demo-app-sync".into())].into();
+        let purposes: BTreeMap<_, _> = [("app".into(), "demo-app-sync".into())].into();
+        let asking = Asking::new(
+            "https://identity.example.invalid/a",
+            "shield-api",
+            "shield.withdrawals.read",
+            "opensync-cleanup",
+            purposes.clone(),
+            Box::new(Nobody),
+        );
+        let withdrawals = Withdrawals::new(asking.unwrap(), Nobody, SystemClock::default());
         let (theirs, scope) = ("shield-api", "shield.consent.read");
         let consent = Consent::new(&policy, theirs, scope, purposes, Box::new(Nobody)).unwrap();
         let checks = IdentityAuthenticator::new(policy, consent, Nobody, SystemClock::default());
-        Service::new(Engine::default(), checks, "home", 4).unwrap()
+        Service::new(engine, checks, withdrawals, "home", 4).unwrap()
     }
     pub fn handover(epoch: u64, devices: &[(&str, &str)]) -> Handover {
         let rows: Vec<_> = devices
@@ -313,6 +398,7 @@ pub mod tests {
                 .map(|(device, name)| ["a", device, "app", "main", name].map(Into::into))
                 .collect(),
             enrollments: document.to_string(),
+            people: vec![["a", "subject"].map(Into::into)],
         }
     }
 
@@ -333,6 +419,16 @@ pub mod tests {
         repeated.grants.push(repeated.grants[0].clone());
         let refused = s.open(&repeated).err();
         assert_eq!(refused, Some(Refused("repeated grant")));
+        for people in [
+            vec![],
+            vec![["b", "subject"]],
+            vec![["a", "subject"], ["a", "other"]],
+            vec![["a", "subject"], ["b", "subject"]],
+        ] {
+            let mut wrong = handover(5, &[("d1", "x")]);
+            wrong.people = people.iter().map(|p| p.map(Into::into)).collect();
+            assert_eq!(s.open(&wrong).err(), Some(Refused("people")));
+        }
         assert_eq!(s.status()["open"], false);
         s.open(&handover(5, &[("d1", "x")])).unwrap();
         assert_eq!(s.status()["open"], true);
@@ -355,5 +451,49 @@ pub mod tests {
         ] {
             assert!(s.update(&handover(epoch, &devices)).is_err(), "{devices:?}");
         }
+    }
+
+    #[test]
+    fn without_a_clear_answer_nothing_is_deleted() {
+        let kept = Collection {
+            app: "app".into(),
+            profile: "main".into(),
+            name: "x".into(),
+        };
+        let mut engine = Engine::default();
+        for account in ["a", "gone"] {
+            let device = Principal::synthetic(account, "d1", vec![kept.clone()]).unwrap();
+            let change = Mutation {
+                id: "m".into(),
+                record: "r".into(),
+                base_revision: 0,
+                schema_version: 1,
+                operation: Operation::Put(vec![1]),
+            };
+            engine.push(&device, &kept, &[change]).unwrap();
+        }
+        let mut s = service_over(engine);
+        // Closed, so it cannot even look.
+        assert!(!s.expire("a", "subject", "app"));
+        let mut from = handover(5, &[("d1", "x")]);
+        from.people.push(["gone", "other"].map(Into::into));
+        s.open(&from).unwrap();
+        let everyone = [("a", "subject"), ("gone", "other")];
+        assert_eq!(
+            s.kept(),
+            everyone.map(|(a, p)| (a.into(), p.into(), "app".into()))
+        );
+        // Also someone who has no device any more. Nobody answers here.
+        for (account, person) in everyone {
+            assert!(!s.expire(account, person, "app"));
+            assert_eq!(s.gateway.holds(account, "app"), Ok(true));
+        }
+        assert_eq!(s.status()["deletions"], 0);
+        assert_eq!(
+            s.status()["refusals"],
+            json!({"program_sign_in": 2, "storage": 1})
+        );
+        // Nothing is here, so nobody is asked.
+        assert!(s.expire("b", "subject", "app"));
     }
 }

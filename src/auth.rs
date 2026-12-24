@@ -123,6 +123,14 @@ impl<B: StorageBackend, A: Authenticator> AuthenticatedGateway<B, A> {
     pub fn revoke(&mut self, account: &str, device: &str) -> Result<(), GatewayError> {
         self.gateway.revoke(account, device)
     }
+    /// See [`Gateway::holds`].
+    pub fn holds(&mut self, account: &str, app: &str) -> Result<bool, GatewayError> {
+        self.gateway.holds(account, app)
+    }
+    /// See [`Gateway::expire`].
+    pub fn expire(&mut self, account: &str, app: &str) -> Result<(), GatewayError> {
+        self.gateway.expire(account, app)
+    }
     /// For replacing enrollments or reading the last refusal reason.
     pub fn authenticator_mut(&mut self) -> &mut A {
         &mut self.authenticator

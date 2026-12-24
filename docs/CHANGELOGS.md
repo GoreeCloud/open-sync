@@ -1,13 +1,14 @@
 # Change log
 
-**Internal document revision:** rev.5
+**Internal document revision:** rev.6
 
-**Last edited:** 2026-12-24T12:55:40+00:00
+**Last edited:** 2026-12-24T18:26:10+00:00
 
 There is no release yet, so changes are listed by the day they were merged, newest first. No version numbers, no upgrade path: every database and ledger so far was disposable.
 
 ## Breaking changes
 
+- **Deletion after a withdrawal, December 24, 2026:** the gateway's configuration needs a `withdrawals` section with its own Identity client, and GoreeShield must list that client. The recovery ledger and its witness have format 5; there is no upgrade.
 - **Deletion, December 24, 2026:** the database, the recovery ledger with its witness (format 4) and the client queue (version 7) keep where a collection was deleted. Only the client queue upgrades by itself. A client must read `start` in every `pull` answer.
 - **Operator sign-in, December 23, 2026:** `approve-device`, `remove-device` and `release` open a sign-in page instead of reading a token. Standard input is read only with `--operator-token-stdin`. The operator configuration needs a `sign_in` section.
 - **Consent, December 23, 2026:** the gateway's configuration needs a `consent` section, and nothing syncs without GoreeShield. A client must handle `consent_required` and `consent_unavailable`.
@@ -17,8 +18,9 @@ There is no release yet, so changes are listed by the day they were merged, newe
 
 ## 2026-12-24
 
-- Let a person delete everything they keep for an app, on every device, so that no old backup brings it back
-- Record conflicts of records that were changed more than 2,048 times
+- Delete a person's data for an app 30 days after they withdrew consent
+- Let a person delete everything they keep for an app, on every device, so that no old backup brings it back ([#51](https://github.com/GoreeCloud/open-sync/pull/51))
+- Record conflicts of records that were changed more than 2,048 times ([#51](https://github.com/GoreeCloud/open-sync/pull/51))
 
 ## 2026-12-23
 

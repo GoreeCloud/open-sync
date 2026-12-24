@@ -429,6 +429,7 @@ def listing(authority):
         "devices":[{"account":a,"device":d,"subject":s,"collections":grants.get((a,d),[])}
                    for a,d,s,_ in now.devices],
         "locked_out":now.held,
+        "people":[{"account":a,"subject":s} for a,s in now.people],
         "deletions":[{"account":a,"collection":"/".join(name),"position":start}
                      for a,*name,start in now.deletions],
         "history":[dict(zip(("revision","epoch","action","account","device","at","operator"),row))

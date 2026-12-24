@@ -489,6 +489,20 @@ fn a_deletion_is_whole_repeatable_and_survives_an_older_database() {
         b.push(&p, &c, &[put("one", 0, 1)]).unwrap(),
         vec![receipt(8, 1)]
     );
+    // Without any device, and only this account's application.
+    f.sql(
+        "UPDATE open_sync.grants g SET active=false FROM open_sync.scopes s
+           WHERE s.id=g.scope_id AND s.account='native-gone';",
+    );
+    assert_eq!(b.holds("native-gone", "keyboard"), Ok(false));
+    assert_eq!(b.holds("native-gone", "browser"), Ok(true));
+    for _ in 0..2 {
+        b.expire("native-gone", "browser").unwrap();
+        assert_eq!(b.holds("native-gone", "browser"), Ok(false));
+    }
+    assert_eq!(b.expire("not valid", "browser"), Err(Error::Denied));
+    assert_eq!(f.events("native-gone"), "0");
+    assert_eq!(b.holds("native-stays", "browser"), Ok(true));
     assert_eq!(b.pull(&other, &c, 0, 9).unwrap().events.len(), 1);
     f.sql("DELETE FROM open_sync.scopes WHERE account='native-new';");
 }

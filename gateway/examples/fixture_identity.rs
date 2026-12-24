@@ -25,6 +25,10 @@ struct State {
     silent: bool,
     /// People who did not agree, or who withdrew.
     withdrawn: BTreeSet<String>,
+    /// Since when, for programs that ask.
+    since: BTreeMap<String, i64>,
+    /// Who was asked about, in order.
+    asked: Vec<String>,
     /// Who sits in front of the browser, and how long ago they signed in.
     browser: Option<(String, i64)>,
     /// One-time codes: the proof each one needs, and its token.
@@ -116,6 +120,26 @@ fn serve(
         );
         assert_eq!(ask, json!({ "purpose": PURPOSE }));
         json!({"allowed": !state.withdrawn.contains(claims["sub"].as_str()?)})
+    } else if head.starts_with("POST /service/v1/withdrawal ") {
+        down |= state.silent;
+        let token = head.lines().find_map(|l| {
+            let (name, value) = l.split_once(": ")?;
+            name.eq_ignore_ascii_case("authorization")
+                .then(|| value.strip_prefix("Bearer "))?
+        })?;
+        let (claims, ask) = (payload(token), serde_json::from_str::<Value>(&form).ok()?);
+        assert_eq!(claims["client_id"], CLEANER);
+        assert_eq!(
+            (claims.get("auth_time"), &ask["purpose"]),
+            (None, &json!(PURPOSE))
+        );
+        let person = ask["person"].as_str()?;
+        state.asked.push(person.into());
+        json!({"withdrawn_at": state.since.get(person)})
+    } else if head.contains("/token ") && form.contains("grant_type=client_credentials") {
+        assert!(form.contains(&format!("client_id={CLEANER}&")));
+        assert!(form.ends_with(&format!("&scope={WITHDRAWALS}")));
+        program_answer(&sign(0, &header(), &program_claims(issuer, now())))
     } else if head.contains("/auth?") {
         location = authorize(&mut state, issuer, &head)?;
         json!({})
@@ -186,6 +210,8 @@ fn main() {
     write("roots.pem", ca.self_signed(&ca_key).unwrap().pem());
     let service_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     write("client.key", service_key.serialize_pem());
+    let cleaner_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    write("cleaner.key", cleaner_key.serialize_pem());
     let key = rcgen::KeyPair::generate().unwrap();
     let leaf = rcgen::CertificateParams::new(vec!["localhost".into()])
         .unwrap()
@@ -264,6 +290,25 @@ fn main() {
                     state.withdrawn.insert(subject.into());
                 }
                 "ok".into()
+            }
+            // Off since that many seconds ago, or at that moment, or not at all.
+            ["since", subject, "no"] => {
+                state.lock().unwrap().since.remove(subject);
+                "ok".into()
+            }
+            ["since", subject, "at", moment] => {
+                let moment = moment.parse().unwrap();
+                state.lock().unwrap().since.insert(subject.into(), moment);
+                "ok".into()
+            }
+            ["since", subject, seconds] => {
+                let moment = now() - seconds.parse::<i64>().unwrap();
+                state.lock().unwrap().since.insert(subject.into(), moment);
+                "ok".into()
+            }
+            ["asked"] => {
+                let asked = std::mem::take(&mut state.lock().unwrap().asked);
+                format!("[{}]", asked.join(" "))
             }
             ["shield-down", value] => {
                 state.lock().unwrap().silent = value == "yes";

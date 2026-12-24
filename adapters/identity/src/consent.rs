@@ -62,19 +62,25 @@ impl Consent {
         self.purposes.get(app).map(String::as_str)
     }
 }
-fn blank(text: &str) -> bool {
+pub(crate) fn blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
-/// The new access token, if the answer holds that and no other token.
+/// The new access token of an exchange, if the answer holds that and no other.
 pub(crate) fn exchanged(answer: &[u8]) -> Option<String> {
+    let token = single_token(answer)?;
+    let answer: Value = serde_json::from_slice(answer).ok()?;
+    (answer.get("issued_token_type")?.as_str()? == ACCESS_TOKEN).then_some(token)
+}
+/// One bearer token to use now, without any that would last longer.
+pub(crate) fn single_token(answer: &[u8]) -> Option<String> {
     let answer: Value = serde_json::from_slice(answer).ok()?;
     let text = |name| answer.get(name).and_then(Value::as_str);
     let only = ["refresh_token", "id_token"]
         .iter()
         .all(|other| answer.get(*other).is_none());
     let bearer = text("token_type").is_some_and(|t| t.eq_ignore_ascii_case("Bearer"));
-    (only && bearer && text("issued_token_type") == Some(ACCESS_TOKEN))
+    (only && bearer)
         .then(|| text("access_token").map(str::to_owned))
         .flatten()
 }

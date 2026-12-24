@@ -46,6 +46,8 @@ const PULL: &str = "WITH p AS MATERIALIZED \
     FROM p LEFT JOIN LATERAL jsonb_array_elements(p.v->'events') \
         WITH ORDINALITY AS e(v,n) ON true ORDER BY e.n";
 const FORGET: &str = "SELECT open_sync.fenced_forget($1,$2,$3,$4)";
+const HOLDS: &str = "SELECT open_sync.fenced_holds($1,$2,$3)";
+const EXPIRE: &str = "SELECT open_sync.fenced_expire($1,$2,$3)";
 const ADMIT: &str = "SELECT current_user::text, \
         (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication), \
         pg_has_role(session_user, $1, 'MEMBER') OR pg_has_role(session_user, $2, 'MEMBER'), \
@@ -244,6 +246,19 @@ impl PostgresBackend {
             epoch: None,
         })
     }
+    /// A question or decision about one account and application.
+    fn decide(&mut self, sql: &str, account: &str, app: &str) -> Result<Vec<Row>, Error> {
+        if ![account, app].iter().all(|s| valid_id(s)) {
+            return Err(Error::Denied);
+        }
+        let epoch = self.epoch.ok_or(Error::StaleEpoch)?;
+        let given = [
+            (&epoch as &(dyn ToSql + Sync), Type::INT8),
+            (&account, Type::TEXT),
+            (&app, Type::TEXT),
+        ];
+        self.query(sql, &given, |code, _| forget_fault(code))
+    }
     fn query(
         &mut self,
         sql: &str,
@@ -372,6 +387,12 @@ fn push_fault(code: &str, detail: Option<&str>, batch: &[Mutation]) -> Error {
 fn pull_fault(code: &str) -> Error {
     match code {
         "22023" => Error::InvalidCursor,
+        other => common_fault(other),
+    }
+}
+fn forget_fault(code: &str) -> Error {
+    match code {
+        "54000" => Error::Capacity,
         other => common_fault(other),
     }
 }
@@ -584,6 +605,19 @@ impl StorageBackend for PostgresBackend {
         )?;
         page(&rows, after, limit)
     }
+    fn holds(&mut self, account: &str, app: &str) -> Result<bool, Error> {
+        match self.decide(HOLDS, account, app)?.as_slice() {
+            [row] => cell(row, 0),
+            _ => Err(Error::BackendUncertain),
+        }
+    }
+    fn expire(&mut self, account: &str, app: &str) -> Result<(), Error> {
+        let rows = self.decide(EXPIRE, account, app)?;
+        match rows.as_slice() {
+            [row] if cell::<i64>(row, 0).ok() == self.epoch => Ok(()),
+            _ => Err(Error::BackendUncertain),
+        }
+    }
     /// An unclear answer may mean that everything is gone. Repeat it.
     fn forget(&mut self, p: &Principal, app: &str) -> Result<(), Error> {
         let (account, device) = (p.account_id(), p.device_id());
@@ -599,10 +633,7 @@ impl StorageBackend for PostgresBackend {
                 (&device, Type::TEXT),
                 (&app, Type::TEXT),
             ],
-            |code, _| match code {
-                "54000" => Error::Capacity,
-                other => common_fault(other),
-            },
+            |code, _| forget_fault(code),
         )?;
         match rows.as_slice() {
             [row] if cell::<i64>(row, 0)? == epoch => Ok(()),

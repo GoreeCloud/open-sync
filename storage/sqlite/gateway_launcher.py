@@ -81,7 +81,7 @@ class GatewayProcess:
 
     def _hand_over(self,kind,snapshot):
         if self._order({kind:{"epoch":snapshot.epoch,"grants":snapshot.grants,
-                "enrollments":enrollment_document(snapshot)}})!={"done":True}:
+                "enrollments":enrollment_document(snapshot),"people":snapshot.people}})!={"done":True}:
             raise GatewayFailed("handover refused")
         self.revision=snapshot.revision
 
