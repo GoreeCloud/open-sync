@@ -16,6 +16,9 @@ CREATE TABLE scopes (
     collection text NOT NULL CHECK (collection ~ '^[A-Za-z0-9_.-]{1,96}$'),
     -- 2^52 - 1: exact in JSON; positions are never reused.
     cursor bigint NOT NULL DEFAULT 0 CHECK (cursor BETWEEN 0 AND 4503599627370495),
+    -- Everything up to this position was deleted for good. The revisions of all
+    -- records add up to cursor - start.
+    start bigint NOT NULL DEFAULT 0 CHECK (start BETWEEN 0 AND cursor),
     UNIQUE(account, app, profile, collection)
 );
 CREATE TABLE grants (
@@ -93,14 +96,11 @@ BEGIN
     END IF;
 END $$;
 
--- Recovery authority only. Sets the complete grants of the epoch it just opened,
--- as [account, device, app, profile, collection] rows, and only then admits
--- gateways. Within one epoch it can be repeated and can add grants, but never
--- take one away: that needs a new epoch, which locks out running gateways.
--- Rows of removed grants stay, inactive, because receipts refer to them.
-CREATE FUNCTION set_grants(p_instance text, p_epoch bigint, p_grants jsonb) RETURNS bigint
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
-DECLARE f recovery_fence%ROWTYPE; bad boolean;
+-- For the recovery authority's calls about its own, current epoch. The table lock
+-- waits for every admitted transaction and holds back later ones.
+CREATE FUNCTION require_recovery(p_instance text, p_epoch bigint) RETURNS recovery_fence
+LANGUAGE plpgsql SET search_path = pg_catalog, open_sync, pg_temp AS $$
+DECLARE f recovery_fence%ROWTYPE;
 BEGIN
     LOCK TABLE recovery_fence IN EXCLUSIVE MODE;
     SELECT * INTO f FROM recovery_fence FOR UPDATE;
@@ -111,6 +111,19 @@ BEGIN
         OR f.origin IS DISTINCT FROM database_origin() THEN
         RAISE EXCEPTION 'stale epoch' USING ERRCODE='GC003';
     END IF;
+    RETURN f;
+END $$;
+
+-- Recovery authority only. Sets the complete grants of the epoch it just opened,
+-- as [account, device, app, profile, collection] rows, and only then admits
+-- gateways. Within one epoch it can be repeated and can add grants, but never
+-- take one away: that needs a new epoch, which locks out running gateways.
+-- Rows of removed grants stay, inactive, because receipts refer to them.
+CREATE FUNCTION set_grants(p_instance text, p_epoch bigint, p_grants jsonb) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+DECLARE f recovery_fence%ROWTYPE; bad boolean;
+BEGIN
+    f := require_recovery(p_instance, p_epoch);
     IF p_grants IS NULL OR jsonb_typeof(p_grants) <> 'array' OR jsonb_array_length(p_grants) > 4096 THEN
         RAISE EXCEPTION 'invalid grants' USING ERRCODE='22023';
     END IF;
@@ -281,14 +294,91 @@ BEGIN
     PERFORM 1 FROM grants WHERE scope_id=s.id AND device=p_device AND active FOR SHARE;
     IF NOT FOUND THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
     IF after_cursor IS NULL OR after_cursor NOT BETWEEN 0 AND s.cursor OR
+       (after_cursor > 0 AND after_cursor < s.start) OR
        page_limit IS NULL OR page_limit NOT BETWEEN 1 AND 100 THEN
         RAISE EXCEPTION 'invalid cursor or page' USING ERRCODE='22023';
     END IF;
     SELECT coalesce(jsonb_agg(jsonb_build_object('cursor',e.cursor,'record',e.record_id,
         'revision',e.revision,'schema',1,'op',e.operation,'payload',encode(e.payload,'hex')) ORDER BY e.cursor),'[]'::jsonb),
-        coalesce(max(e.cursor),after_cursor) INTO page,next_cursor
+        coalesce(max(e.cursor),greatest(after_cursor,s.start)) INTO page,next_cursor
     FROM (SELECT * FROM events WHERE scope_id=s.id AND cursor>after_cursor ORDER BY cursor LIMIT page_limit) e;
-    RETURN jsonb_build_object('events',page,'next_cursor',next_cursor,'has_more',next_cursor<s.cursor);
+    RETURN jsonb_build_object('events',page,'next_cursor',next_cursor,'has_more',next_cursor<s.cursor,
+        'start',s.start);
+END $$;
+
+-- The caller holds the scope's lock. Its positions go on after p_start.
+CREATE FUNCTION clear_scope(p_scope bigint, p_start bigint) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, open_sync, pg_temp AS $$
+BEGIN
+    DELETE FROM receipts WHERE scope_id=p_scope;
+    DELETE FROM events WHERE scope_id=p_scope;
+    DELETE FROM records WHERE scope_id=p_scope;
+    UPDATE scopes SET cursor=p_start, start=p_start WHERE id=p_scope;
+END $$;
+
+-- Deletes everything one account keeps for one application, at the request of any
+-- of its devices that may use it. All or nothing, and harmless to repeat.
+CREATE FUNCTION forget(p_account text, p_device text, p_app text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+DECLARE s scopes%ROWTYPE;
+BEGIN
+    PERFORM 1 FROM scopes WHERE account=p_account AND app=p_app ORDER BY id FOR UPDATE;
+    PERFORM 1 FROM grants g JOIN scopes t ON t.id=g.scope_id
+        WHERE t.account=p_account AND t.app=p_app AND g.device=p_device AND g.active FOR SHARE OF g;
+    IF NOT FOUND THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
+    FOR s IN SELECT * FROM scopes WHERE account=p_account AND app=p_app AND cursor > start ORDER BY id LOOP
+        -- Uses up one position, so that every earlier one is outdated.
+        PERFORM clear_scope(s.id, least(s.cursor+1, 4503599627370495));
+    END LOOP;
+    -- As many as the recovery authority can remember.
+    IF (SELECT count(*) FROM scopes WHERE start > 0) > 4096 THEN
+        RAISE EXCEPTION 'capacity' USING ERRCODE='54000';
+    END IF;
+END $$;
+
+-- Recovery authority only: names and positions of what was deleted, no content,
+-- as [account, app, profile, collection, start] rows.
+CREATE FUNCTION deletions(p_instance text, p_epoch bigint) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+BEGIN
+    PERFORM require_recovery(p_instance, p_epoch);
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_array(account,app,profile,collection,start) ORDER BY id),'[]'::jsonb)
+        FROM scopes WHERE start > 0);
+END $$;
+-- Recovery authority only, before the epoch's grants admit anybody. Repeats every
+-- deletion that this database does not know, because it was restored from an older
+-- backup, and returns the complete list.
+CREATE FUNCTION restore_deletions(p_instance text, p_epoch bigint, p_known jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+DECLARE f recovery_fence%ROWTYPE; bad boolean; s record;
+BEGIN
+    f := require_recovery(p_instance, p_epoch);
+    IF f.grants_epoch = p_epoch THEN
+        RAISE EXCEPTION 'already admitted' USING ERRCODE='GC003';
+    END IF;
+    IF p_known IS NULL OR jsonb_typeof(p_known) <> 'array' OR jsonb_array_length(p_known) > 4096 THEN
+        RAISE EXCEPTION 'invalid deletions' USING ERRCODE='22023';
+    END IF;
+    SELECT bool_or(CASE WHEN jsonb_typeof(k) <> 'array' THEN true
+        WHEN jsonb_array_length(k) <> 5 OR jsonb_typeof(k->4) <> 'number' THEN true
+        ELSE (k->>4) !~ '^[1-9][0-9]{0,15}$' OR (k->>4)::numeric > 4503599627370495
+            OR EXISTS (SELECT 1 FROM jsonb_array_elements(k - 4) v
+                WHERE jsonb_typeof(v) <> 'string' OR v #>> '{}' !~ '^[A-Za-z0-9_.-]{1,96}$') END)
+        OR count(*) <> count(DISTINCT jsonb_build_array(k->0,k->1,k->2,k->3))
+        INTO bad FROM jsonb_array_elements(p_known) k;
+    IF bad THEN
+        RAISE EXCEPTION 'invalid deletions' USING ERRCODE='22023';
+    END IF;
+    -- A collection that this backup does not have yet starts there as well.
+    INSERT INTO scopes(account, app, profile, collection)
+        SELECT k->>0, k->>1, k->>2, k->>3 FROM jsonb_array_elements(p_known) k ON CONFLICT DO NOTHING;
+    FOR s IN SELECT t.id, greatest(t.cursor, (k->>4)::bigint) AS start
+        FROM scopes t JOIN jsonb_array_elements(p_known) k
+            ON (t.account, t.app, t.profile, t.collection) = (k->>0, k->>1, k->>2, k->>3)
+        WHERE t.start < (k->>4)::bigint ORDER BY t.id FOR UPDATE OF t LOOP
+        PERFORM clear_scope(s.id, s.start);
+    END LOOP;
+    RETURN deletions(p_instance, p_epoch);
 END $$;
 -- Recovery authority only; takes no lock and reveals no synchronized data.
 CREATE FUNCTION recovery_fence_status(OUT instance text, OUT epoch bigint, OUT open_here boolean,
@@ -323,13 +413,23 @@ BEGIN
     PERFORM require_epoch(p_epoch);
     RETURN pull(p_account, p_device, p_app, p_profile, p_collection, after_cursor, page_limit);
 END $$;
+CREATE FUNCTION fenced_forget(p_epoch bigint, p_account text, p_device text, p_app text) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, open_sync, pg_temp AS $$
+BEGIN
+    PERFORM require_epoch(p_epoch);
+    PERFORM forget(p_account, p_device, p_app);
+    RETURN p_epoch;
+END $$;
 REVOKE ALL ON ALL TABLES IN SCHEMA open_sync FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA open_sync FROM PUBLIC;
 GRANT USAGE ON SCHEMA open_sync TO open_sync_gateway, open_sync_recovery;
 GRANT EXECUTE ON FUNCTION confirm_epoch(text,bigint) TO open_sync_gateway;
 GRANT EXECUTE ON FUNCTION fenced_push(bigint,text,text,text,text,text,jsonb) TO open_sync_gateway;
 GRANT EXECUTE ON FUNCTION fenced_pull(bigint,text,text,text,text,text,bigint,integer) TO open_sync_gateway;
+GRANT EXECUTE ON FUNCTION fenced_forget(bigint,text,text,text) TO open_sync_gateway;
 GRANT EXECUTE ON FUNCTION advance_recovery_epoch(text,bigint) TO open_sync_recovery;
+GRANT EXECUTE ON FUNCTION deletions(text,bigint) TO open_sync_recovery;
+GRANT EXECUTE ON FUNCTION restore_deletions(text,bigint,jsonb) TO open_sync_recovery;
 GRANT EXECUTE ON FUNCTION set_grants(text,bigint,jsonb) TO open_sync_recovery;
 GRANT EXECUTE ON FUNCTION recovery_fence_status() TO open_sync_recovery;
 COMMIT;

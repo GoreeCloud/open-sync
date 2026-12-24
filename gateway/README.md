@@ -1,8 +1,8 @@
 # Open Sync gateway program
 
-**Internal document revision:** rev.8
+**Internal document revision:** rev.9
 
-**Last edited:** 2026-12-23T22:05:16+00:00
+**Last edited:** 2026-12-24T12:55:40+00:00
 
 `open-sync-gateway` joins the [PostgreSQL adapter](../adapters/postgres/README.md), the [Identity adapter](../adapters/identity/README.md) and the core gateway into one program. It speaks HTTP on a private Unix socket. Devices elsewhere reach it through an [HTTPS proxy](#https-proxy). It is experimental, tested with synthetic people and disposable services, and not deployed.
 
@@ -104,9 +104,10 @@ The token and the secret belong in the body only, because proxies log addresses 
 | --- | --- |
 | `"epoch"` | `epoch`, to label new offline work |
 | `{"begin": {"collection": C}}` | Empty. Start catching up again |
-| `{"pull": {"collection": C, "from": P, "limit": 1-100}}` | `changes`, `next` and `more`. Leave out `from` to start at the beginning |
+| `{"pull": {"collection": C, "from": P, "limit": 1-100}}` | `changes`, `next`, `more` and `start`. Leave out `from` to start at the beginning. A higher `start` than before means that the collection was [deleted](#delete-an-apps-data) |
 | `{"acknowledge": {"collection": C, "at": P}}` | Empty. Confirms that everything up to the end was stored |
 | `{"push": {"collection": C, "epoch": N, "changes": [...]}}` | `receipts`, in order. Send at most 32 changes, with the epoch they were made in |
+| `{"forget": {"app": "APP"}}` | Empty. Everything this person keeps for the app is [deleted](#delete-an-apps-data) |
 
 - **C** is `{"app", "profile", "name"}`.
 - **P** is the `next` value of the last answer, unchanged. It only works for the same device, collection and epoch.
@@ -119,12 +120,20 @@ The token and the secret belong in the body only, because proxies log addresses 
 | `consent_required` | The person has not agreed to sync this app, or withdrew. Stop, keep the local data, and point to the Privacy Center |
 | `identity_unavailable`, `consent_unavailable`, `retry` | Try the same request again later |
 | `busy` | This device or person has enough requests waiting already. Nothing changed. Ask again after `retry_after` seconds |
-| `uncertain` | Send exactly the same changes again. They may already be stored |
+| `uncertain` | Send exactly the same request again. It may already have worked |
 | `conflict` | Resolve it. The answer names the change and the revisions |
 | `replay_mismatch`, `invalid` | Fix the request. Do not repeat it |
 | `catch_up_first`, `invalid_position` | Begin, pull to the end and acknowledge |
 | `stale_batch`, `stale_epoch`, `closed` | A recovery happened. Get the epoch and catch up; queued work needs review |
 | `capacity` | The collection is full |
+
+## Delete an app's data
+
+`forget` deletes everything one person keeps for one app, in every collection and for all of that person's devices, for good. Ask the person a clear question first. It works after a withdrawal of consent and when GoreeShield is down.
+
+- **Afterwards** every device gets `catch_up_first` or `invalid_position` and has to catch up. Then `start` is higher than before: drop the synchronized copy, and do not send old changes again without asking.
+- **Other apps and other people** are not affected.
+- **Backups:** the launcher copies each deletion into the recovery ledger, so an older database backup cannot bring the data back. The backup files still hold it until they expire. See the [rules and limits](../docs/PROTOCOL.md#deleting-an-apps-data).
 
 ## Fair turns
 
@@ -163,7 +172,7 @@ sync.example.invalid {
 
 - **Requests are served one at a time**, and each waits for Identity, GoreeShield and the database. If GoreeShield is down, nobody can sync. Sixteen connections are open at most and the next ones wait in line. A request must arrive within ten seconds, and its answer must be read within another ten.
 - **Local only.** There is no network listener. HTTPS needs the proxy.
-- **Withdrawing consent does not delete anything.** What the server already holds stays until it is deleted, and there is no deletion command yet.
+- **Withdrawing consent does not delete anything by itself yet.** What the server already holds stays until the person [deletes it](#delete-an-apps-data). Deleting it 30 days after a withdrawal is decided and not built.
 - **One process issues and admits a recovery,** so the signature between them adds no protection here.
 - Linux only. No service unit or installer.
 - Reviewed only by its author.

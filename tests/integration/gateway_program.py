@@ -141,7 +141,9 @@ class Program(unittest.TestCase):
         info=json.loads(docker("inspect",CID))[0]
         if not info["Name"].startswith("/open-sync-fixture-") or info["HostConfig"]["NetworkMode"]!="none":
             raise RuntimeError("not an isolated Open Sync fixture")
-        sql("UPDATE open_sync.recovery_fence SET epoch=0,grants_epoch=0,origin=NULL,instance=NULL;")
+        # A database belongs to one ledger, and every test has a new one.
+        sql("""TRUNCATE open_sync.scopes CASCADE;
+            UPDATE open_sync.recovery_fence SET epoch=0,grants_epoch=0,origin=NULL,instance=NULL;""")
         temp=tempfile.TemporaryDirectory(prefix="osg-")
         self.addCleanup(temp.cleanup)
         self.root=pathlib.Path(temp.name)
@@ -547,6 +549,90 @@ class Program(unittest.TestCase):
         self.assertEqual(laptop.read(),["one","two"])
         self.assertEqual(gateway.poll(),None)
 
+    def forget(self,device,app="browser"):
+        return device.ask({"forget":{"app":app}})
+    def stored(self,device):
+        return sql(f"""SELECT count(*) FROM open_sync.events e JOIN open_sync.scopes s ON s.id=e.scope_id
+            WHERE s.account='{self.account(device)}';""")
+    def written_down(self):
+        return self.supervise("devices")[1]["deletions"]
+
+    def test_one_request_deletes_one_persons_application_for_good(self):
+        for device in (self.phone,self.laptop,self.blair):self.approve(device)
+        gateway=self.serve()
+        phone,laptop,blair=(d.sign_in() for d in (self.phone,self.laptop,self.blair))
+        for device in (phone,laptop,blair):self.assertEqual(device.read(),[])
+        self.assertIn("ok",phone.write("one"))
+        self.assertIn("ok",laptop.write("two"))
+        self.assertIn("ok",blair.write("hers"))
+        backup=docker("exec",CID,"pg_dump","-U","postgres","-d","opensync_fixture","--schema=open_sync","--clean")
+        place=laptop.ask({"pull":{"collection":SCOPE,"limit":9}})["ok"]
+        self.assertEqual((place["start"],place["next"]["position"]),(0,2))
+
+        # Another application, somebody else's sign-in, no sign-in.
+        self.assertEqual(self.forget(phone,"keyboard"),{"error":"denied"})
+        for wrong in ({"token":blair.token},{"token":"x"},{"secret":blair.secret}):
+            self.assertEqual(phone.ask({"forget":{"app":"browser"}},**wrong),{"error":"unauthenticated"})
+        self.assertEqual((self.stored(phone),self.written_down()),("2",[]))
+
+        # It works after withdrawing consent, and even without GoreeShield.
+        self.identity.ask("consent","subject-alex","no")
+        self.identity.ask("shield-down","yes")
+        for _ in range(2):self.assertEqual(self.forget(phone),{"ok":{}})
+        self.identity.ask("shield-down","no")
+        self.assertEqual((self.stored(phone),self.stored(blair)),("0","1"))
+        self.identity.ask("consent","subject-alex","yes")
+        # The other device is told before it can send anything.
+        self.assertEqual(laptop.write("three"),{"error":"catch_up_first"})
+        self.assertEqual(laptop.ask({"pull":{"collection":SCOPE,"from":place["next"],"limit":9}}),{"error":"invalid_position"})
+        self.assertEqual(laptop.read(),[])
+        found=laptop.ask({"pull":{"collection":SCOPE,"limit":9}})["ok"]
+        self.assertEqual((found["start"],found["next"]["position"]),(3,3))
+        self.assertIn("ok",blair.write("later"))
+        known=[{"account":self.account(phone),"collection":COLLECTION,"position":3}]
+        self.eventually(lambda:self.written_down()==known)
+        self.assertEqual(gateway.poll(),None)
+
+        # Yesterday's backup still has everything. It is gone again before anyone connects.
+        gateway.terminate()
+        self.assertEqual(self.ended(gateway),("stopped",0))
+        sql(backup)
+        self.assertEqual(self.stored(phone),"2")
+        self.serve()
+        self.assertEqual((self.stored(phone),self.stored(blair)),("0","1"))
+        self.assertEqual(phone.read(),[])
+        self.assertEqual(blair.read(),["hers"])
+        self.assertIn("ok",phone.write("one"))
+        self.assertEqual(laptop.read(),["one"])
+        self.assertEqual(self.written_down(),known)
+
+    def test_a_deletion_that_nobody_wrote_down_is_found_at_the_next_start(self):
+        self.approve(self.phone)
+        gateway=self.serve()
+        phone=self.phone.sign_in()
+        self.assertEqual(phone.read(),[])
+        self.assertIn("ok",phone.write("one"))
+        # The launcher stops looking, and both end without warning.
+        gateway.send_signal(signal.SIGSTOP)
+        self.assertEqual(self.forget(phone),{"ok":{}})
+        self.assertEqual(self.written_down(),[])
+        gateway.kill()
+        gateway.wait(timeout=10)
+        self.eventually(lambda:not self.endpoint.exists())
+        self.serve()
+        self.assertEqual([d["position"] for d in self.written_down()],[2])
+        self.assertEqual(phone.read(),[])
+        # An outage in the middle leaves it whole or gone, never half, and it can be repeated.
+        self.assertIn("ok",phone.write("two"))
+        docker("kill","--signal","KILL",CID)
+        try:
+            self.assertEqual(self.forget(phone),{"error":"uncertain"})
+        finally:
+            docker("start",CID)
+        self.eventually(lambda:self.forget(phone)=={"ok":{}},30)
+        self.assertEqual(phone.read(),[])
+        self.eventually(lambda:[d["position"] for d in self.written_down()]==[4])
+
     def test_the_real_client_queue_syncs_through_the_program(self):
         self.approve(self.phone);self.approve(self.laptop)
         self.serve()
@@ -563,11 +649,11 @@ class Program(unittest.TestCase):
             found=phone.ask({"pull":{"collection":SCOPE,"from":at,"limit":10}})["ok"]
             events=[dict(cursor=c["position"],record=c["record"],revision=c["revision"],schema=c["schema"],op="put",
                 payload=base64.b64decode(c["op"]["put"]).hex()) for c in found["changes"]]
-            return events,found["next"],found["more"]
+            return events,found["next"],found["more"],found["start"]
         q.begin_bootstrap(self.epoch)
-        events,at,more=page(None)
+        events,at,more,start=page(None)
         self.assertFalse(more)
-        q.apply_page(scope,self.epoch,0,events,at["position"],more)
+        q.apply_page(scope,self.epoch,0,events,at["position"],more,start)
         self.assertEqual(phone.ask({"acknowledge":{"collection":SCOPE,"at":at}}),{"ok":{}})
         q.acknowledge_bootstrap(scope,self.epoch,at["position"])
         token,batch=q.issue_attempt(self.epoch)
@@ -576,11 +662,21 @@ class Program(unittest.TestCase):
         got=phone.ask(push)["ok"]["receipts"]
         self.assertEqual(phone.ask(push)["ok"]["receipts"],got)
         q.acknowledge(scope,self.epoch,[(b["id"],r["position"],r["revision"]) for b,r in zip(batch,got)],attempt=token)
-        events,then,more=page(at)
-        q.apply_delta(scope,self.epoch,at["position"],events,then["position"],more)
+        events,then,more,start=page(at)
+        q.apply_delta(scope,self.epoch,at["position"],events,then["position"],more,start)
         position,records=q.replica_snapshot(self.epoch)
         self.assertEqual((position,[r[0] for r in records]),(4,["from-laptop","r0","r1","r2"]))
         self.assertEqual(laptop.read(),["from-laptop","r0","r1","r2"])
+        # The laptop deletes everything while the phone still has something to send.
+        q.enqueue(self.epoch,dict(id="late",record="r9",base=0,schema=1,op="put",payload="09"))
+        self.assertEqual(self.forget(laptop),{"ok":{}})
+        q.begin_bootstrap(self.epoch)
+        events,at,more,start=page(None)
+        q.apply_page(scope,self.epoch,0,events,at["position"],more,start)
+        self.assertEqual(phone.ask({"acknowledge":{"collection":SCOPE,"at":at}}),{"ok":{}})
+        q.acknowledge_bootstrap(scope,self.epoch,at["position"])
+        self.assertEqual(q.replica_snapshot(self.epoch),(5,[]))
+        self.assertEqual((q.issue_attempt(self.epoch),q.statuses()),((None,[]),[("late",self.epoch,"quarantined")]))
 
     def test_an_outage_never_admits_anyone_and_ends_by_itself(self):
         self.approve(self.phone)

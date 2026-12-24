@@ -13,7 +13,7 @@ import stat
 import time
 from dataclasses import dataclass, replace
 
-from queue_store import ident, integer, private_parent, MAX_INT
+from queue_store import ident, integer, private_parent, MAX_INT, MAX_POSITION
 
 MAX_PRINCIPALS=128
 MAX_COLLECTIONS=32
@@ -41,6 +41,8 @@ class Snapshot:
     revision: int=0
     # Locked out on purpose: no recovery may open a gateway until a release.
     held: bool=False
+    # (account, app, profile, collection, last deleted position)
+    deletions: tuple=()
 
 def canonical_grants(grants):
     if not isinstance(grants,(tuple,list)) or len(grants)>MAX_PRINCIPALS*MAX_COLLECTIONS:
@@ -81,6 +83,25 @@ def canonical_devices(devices):
     if len({row[3] for row in result})!=len(result):
         raise ValueError("two devices share a secret")
     return tuple(sorted(result))
+
+def canonical_deletions(rows):
+    """At most as many as there can be grants, one position per collection."""
+    if not isinstance(rows,(tuple,list)) or len(rows)>MAX_PRINCIPALS*MAX_COLLECTIONS:
+        raise ValueError("invalid deletions")
+    for row in rows:
+        if (not isinstance(row,(tuple,list)) or len(row)!=5 or not all(ident(x) for x in row[:4])
+                or not integer(row[4],1) or row[4]>MAX_POSITION):
+            raise ValueError("invalid deletion")
+    if len({tuple(row[:4]) for row in rows})!=len(rows):
+        raise ValueError("collection deleted twice")
+    return tuple(sorted(map(tuple,rows)))
+
+def merged_deletions(known,found):
+    """The latest deletion of every collection. None is ever dropped."""
+    latest={}
+    for *name,start in (*known,*canonical_deletions(found)):
+        latest[tuple(name)]=max(start,latest.get(tuple(name),0))
+    return canonical_deletions([(*name,start) for name,start in latest.items()])
 
 def enrollment_document(snapshot):
     """What the Identity adapter loads for exactly this epoch."""
@@ -142,6 +163,18 @@ class Changes:
                 grants=canonical_grants((*old.grants,*((account,device,*c) for c in collections))))
         return self._change(make,"approve",account,device,operator)
 
+    def record_deletions(self,expected_revision,found):
+        """Remember what people deleted, so that no restored database brings it back.
+
+        Only ever adds, within the current epoch. It needs no operator: the
+        people themselves decided it, and the database already did it.
+        """
+        def make(old):
+            if old.revision!=expected_revision or old.revision==MAX_INT:
+                raise StaleState("stale or exhausted authority revision")
+            return replace(old,revision=old.revision+1,deletions=merged_deletions(old.deletions,found))
+        return self._change(make,"delete")
+
     def remove_device(self,expected_epoch,account,device,operator=None):
         """Consume a new epoch and drop the device with all its grants.
 
@@ -190,13 +223,14 @@ class RecoveryAuthority(Changes):
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE authority (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                version INTEGER NOT NULL CHECK(version=3),
+                version INTEGER NOT NULL CHECK(version=4),
                 instance TEXT NOT NULL,
                 epoch INTEGER NOT NULL CHECK(epoch>=0),
                 revision INTEGER NOT NULL CHECK(revision>=0),
                 held INTEGER NOT NULL CHECK(held IN (0,1)),
                 grants TEXT NOT NULL,
-                devices TEXT NOT NULL)""")
+                devices TEXT NOT NULL,
+                deletions TEXT NOT NULL)""")
             db.execute("""CREATE TABLE history (
                 revision INTEGER PRIMARY KEY,
                 epoch INTEGER NOT NULL,
@@ -204,7 +238,7 @@ class RecoveryAuthority(Changes):
                 account TEXT, device TEXT,
                 at INTEGER NOT NULL,
                 operator TEXT)""")
-            db.execute("INSERT INTO authority VALUES(1,3,?,0,0,0,?,?)",
+            db.execute("INSERT INTO authority VALUES(1,4,?,0,0,0,?,?,'[]')",
                        (instance,cls._encode(first.grants),cls._encode(first.devices)))
             db.execute("INSERT INTO history VALUES(0,0,'provision',NULL,NULL,?,NULL)",(int(time.time()),))
             db.execute("COMMIT")
@@ -288,12 +322,14 @@ class RecoveryAuthority(Changes):
             CASE WHEN typeof(grants)='text' AND
                 length(CAST(grants AS BLOB)) BETWEEN 2 AND ? THEN grants END,
             CASE WHEN typeof(devices)='text' AND
-                length(CAST(devices AS BLOB)) BETWEEN 2 AND ? THEN devices END
-            FROM authority LIMIT 2""",(MAX_GRANT_BYTES,MAX_DEVICE_BYTES)).fetchall()
+                length(CAST(devices AS BLOB)) BETWEEN 2 AND ? THEN devices END,
+            CASE WHEN typeof(deletions)='text' AND
+                length(CAST(deletions AS BLOB)) BETWEEN 2 AND ? THEN deletions END
+            FROM authority LIMIT 2""",(MAX_GRANT_BYTES,MAX_DEVICE_BYTES,MAX_GRANT_BYTES)).fetchall()
         if len(rows)!=1:
             raise ValueError("missing or duplicate authority state")
-        one,version,instance,epoch,revision,held,grants,devices=rows[0]
-        if ((one,version,instance)!=(1,3,self.instance) or not integer(epoch)
+        one,version,instance,epoch,revision,held,grants,devices,deletions=rows[0]
+        if ((one,version,instance)!=(1,4,self.instance) or not integer(epoch)
                 or not integer(revision,epoch) or type(held) is not int or held not in (0,1)):
             raise ValueError("authority instance, version or epoch mismatch")
         # Every change left exactly one record, and the last one is this state.
@@ -302,7 +338,8 @@ class RecoveryAuthority(Changes):
         if kept!=(revision+1,revision,epoch):
             raise ValueError("authority history mismatch")
         return Snapshot(instance,epoch,self._decode(grants,canonical_grants),
-                        self._decode(devices,canonical_devices),revision,held==1)
+                        self._decode(devices,canonical_devices),revision,held==1,
+                        self._decode(deletions,canonical_deletions))
 
     def current(self):
         with self.tx():
@@ -324,9 +361,9 @@ class RecoveryAuthority(Changes):
         with self.tx():
             old=self._read()
             new=make(old)
-            self.db.execute("""UPDATE authority SET epoch=?,revision=?,held=?,grants=?,devices=?
+            self.db.execute("""UPDATE authority SET epoch=?,revision=?,held=?,grants=?,devices=?,deletions=?
                 WHERE singleton=1""",(new.epoch,new.revision,int(new.held),self._encode(new.grants),
-                                      self._encode(new.devices)))
+                                      self._encode(new.devices),self._encode(new.deletions)))
             self.db.execute("INSERT INTO history VALUES(?,?,?,?,?,?,?)",
                             (new.revision,new.epoch,action,account,device,int(time.time()),operator))
             if confirm is not None:

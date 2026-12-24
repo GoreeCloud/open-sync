@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from recovery_admission import RecoveryIssuer
-from recovery_authority import LockedOut, UnknownDevice
+from recovery_authority import LockedOut, StaleState, UnknownDevice
 from recovery_supervisor import (FenceCommand, FenceRefused, FenceStatus, FenceUncertain,
     FenceUnqualified, FenceWrongInstance, NotSignedIn, OperatorCheck, RecoveryHalted,
     RecoverySupervisor, fence_status, main)
@@ -33,6 +33,10 @@ class FileFence:
         self.calls=[]
         self.lose_grants=0
         self.grants=[]
+        # {collection: last deleted position}, as in the database.
+        self.deleted={}
+        self.lose_deletions=0
+        self.order=[]
         if not self.path.exists():
             self._save(FenceStatus(None,0,False))
     def _save(self,s):
@@ -51,7 +55,21 @@ class FileFence:
             self.lose_replies-=1
             raise FenceUncertain
         return new
+    def deletions(self,instance,epoch):
+        s=self.status()
+        if s.instance!=instance:raise FenceWrongInstance
+        if epoch!=s.epoch or not s.open_here:raise FenceRefused
+        if self.lose_deletions:
+            self.lose_deletions-=1
+            raise FenceUncertain
+        return tuple(sorted((*name,start) for name,start in self.deleted.items()))
+    def restore_deletions(self,instance,epoch,known):
+        self.order.append("deletions")
+        if self.status().granted:raise FenceRefused
+        for *name,start in known:self.deleted[tuple(name)]=max(start,self.deleted.get(tuple(name),0))
+        return self.deletions(instance,epoch)
     def grant(self,instance,epoch,grants):
+        self.order.append("grants")
         s=self.status()
         if s.instance!=instance:raise FenceWrongInstance
         if epoch!=s.epoch or not s.open_here:raise FenceRefused
@@ -145,6 +163,60 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(self.s.assess().state,"open")
         self.assertEqual(self.recover()[1].opened.devices,new.devices)
 
+    GONE=("account","browser","default","settings")
+    def remembered(self):
+        with contextlib.closing(WitnessedAuthority(self.ledger,self.witness,INSTANCE)) as a:
+            return a.current().deletions,[r[2] for r in a.history()]
+
+    def test_a_deletion_survives_every_restored_database(self):
+        self.recover()
+        self.fence.deleted[self.GONE]=7
+        self.s.keep_deletions(1)
+        self.s.keep_deletions(1)
+        self.assertEqual(self.remembered(),(((*self.GONE,7),),["provision","recover","delete"]))
+        # An older backup comes back, here and in another database.
+        for moved in (False,True):
+            self.fence.deleted.clear()
+            if moved:
+                self.fence.restore_elsewhere()
+                self.s.release(OPERATOR)
+            self.fence.order.clear()
+            report,g=self.recover()
+            self.assertEqual(self.fence.deleted,{self.GONE:7})
+            # Before anybody could read what came back.
+            self.assertEqual(self.fence.order,["deletions","grants"])
+            self.assertEqual(g.opened.deletions,((*self.GONE,7),))
+
+    def test_a_recovery_remembers_what_nobody_wrote_down(self):
+        self.recover()
+        other=("account","browser","default","tabs")
+        self.fence.deleted={self.GONE:7,other:3}
+        report,g=self.recover()
+        self.assertEqual(report.state,"open")
+        self.assertEqual(g.opened.deletions,((*self.GONE,7),(*other,3)))
+        self.assertEqual(self.remembered()[1],["provision","recover","recover","delete"])
+        # The later deletion of two counts, whoever knows it.
+        self.fence.deleted={self.GONE:9,other:1}
+        self.assertEqual(self.recover()[1].opened.deletions,((*self.GONE,9),(*other,3)))
+        self.assertEqual(self.fence.deleted,{self.GONE:9,other:3})
+
+    def test_no_gateway_opens_while_deletions_are_unclear(self):
+        self.recover()
+        self.fence.lose_deletions=2
+        self.assertEqual(self.recover()[0].state,"open")
+        self.fence.lose_deletions=3
+        self.halted("fence-uncertain","deletions")
+        self.assertFalse(self.fence.status().granted)
+        self.assertEqual(self.recover()[0].state,"open")
+        epoch=self.fence.status().epoch
+        for old in (epoch-1,epoch+1):
+            with self.assertRaises(FenceRefused):self.s.keep_deletions(old)
+        # A recovery that has just begun is not disturbed.
+        self.fence.deleted[self.GONE]=7
+        with contextlib.closing(WitnessedAuthority(self.ledger,self.witness,INSTANCE)) as a:a.reserve(epoch)
+        with self.assertRaises(StaleState):self.s.keep_deletions(epoch)
+        self.assertEqual(self.remembered()[0],())
+
     def test_removed_device_stays_out_even_if_both_stores_are_rolled_back(self):
         self.recover()
         self.s.approve(OPERATOR,"subject-1","account","d3","a"*64,[D1[2:]])
@@ -191,7 +263,7 @@ class SupervisorTests(unittest.TestCase):
         self.recover()
         expected=1
         for step,state in (("assessed","open"),("reserved","interrupted-recovery"),
-                           ("fenced","closed"),("granted","open"),("admitted","open")):
+                           ("fenced","closed"),("deleted","closed"),("granted","open"),("admitted","open")):
             with self.subTest(step=step):
                 before=self.fence.status().epoch
                 args=[sys.executable,"-B","-c",CRASH,str(HERE),str(self.ledger),
@@ -308,7 +380,7 @@ class SupervisorTests(unittest.TestCase):
                     self.at=None
                     outer.recover()
         for at,state,step in (("assessed","concurrent-recovery","reserve"),
-                              ("reserved","superseded","fence"),("fenced","superseded","grant"),
+                              ("reserved","superseded","fence"),("fenced","superseded","deletions"),("deleted","superseded","grant"),
                               ("granted","superseded","admit")):
             with self.subTest(at=at):
                 s=self.supervisor(Overtaken)
@@ -355,7 +427,7 @@ class SupervisorTests(unittest.TestCase):
                     self.at=None
                     outer.s.lock_out()
         for at,state,step in (("assessed","locked-out","reserve"),("reserved","superseded","fence"),
-                              ("fenced","superseded","grant"),("granted","superseded","admit")):
+                              ("fenced","superseded","deletions"),("deleted","superseded","grant"),("granted","superseded","admit")):
             with self.subTest(at=at):
                 s=self.supervisor(Locked)
                 s.at=at

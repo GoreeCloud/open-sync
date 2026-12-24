@@ -93,8 +93,34 @@ def main(source):
             receipt = sql(target, f"SET ROLE open_sync_gateway; SELECT open_sync.fenced_push({epoch}," + """'restore-new','d','browser','default','settings',
             '[{"id":"new","record":"r","base":0,"schema":1,"op":"put","payload":"01"}]'::jsonb);""")
             assert json.loads(receipt) == [{"cursor":1,"revision":1}]
+            # Two people delete everything. Then the same old backup, which still
+            # has the first one's data and never had the second's, comes back.
+            gateway, recovery = "SET ROLE open_sync_gateway; ", "SET ROLE open_sync_recovery; "
+            before = sql(target, gateway + f"SELECT open_sync.fenced_pull({epoch},'a','d','browser','default','settings',0,9);")
+            assert json.loads(before)["events"]
+            others = "SELECT jsonb_agg(to_jsonb(e) ORDER BY e.scope_id,e.cursor) FROM open_sync.events e JOIN open_sync.scopes s ON s.id=e.scope_id WHERE s.account NOT IN ('a','restore-new');"
+            kept = sql(target, others)
+            for who in ("a", "restore-new"):
+                sql(target, gateway + f"SELECT open_sync.fenced_forget({epoch},'{who}','d','browser');")
+            known = json.loads(sql(target, recovery + f"SELECT open_sync.deletions('fixture',{epoch});"))
+            assert [row[0] for row in known] == ["a", "restore-new"], known
+            sql(target, "DROP SCHEMA open_sync CASCADE;")
+            run("docker","exec","-i",target,"pg_restore","-U","postgres","-d",DB,
+                "--exit-on-error","--single-transaction",data=payload)
+            epoch += 1
+            grants = [[who,"d","browser","default","settings"] for who in ("a","restore-new")]
+            restore = f"SELECT open_sync.restore_deletions('fixture',{epoch},'{json.dumps(known)}');"
+            sql(target, recovery + f"SELECT open_sync.advance_recovery_epoch('fixture',{epoch});")
+            # A lost answer is repeated.
+            for _ in range(2):
+                assert sorted(json.loads(sql(target, recovery + restore))) == sorted(known)
+            sql(target, recovery + f"SELECT open_sync.set_grants('fixture',{epoch},'{json.dumps(grants)}');")
+            for who, *_, start in known:
+                got = json.loads(sql(target, gateway + f"SELECT open_sync.fenced_pull({epoch},'{who}','d','browser','default','settings',0,9);"))
+                assert got == {"events": [], "next_cursor": start, "has_more": False, "start": start}, got
+            assert kept and sql(target, others) == kept, "restoring deletions touched others"
             assert state(source) == original, "restore modified source"
-            print("PASS: fresh-container logical backup/restore, checksum gate, all six tables, restored fence closed, persisted receipts/revocation, privileges, sequence, continuing writes, source unchanged")
+            print("PASS: fresh-container logical backup/restore, checksum gate, all six tables, restored fence closed, persisted receipts/revocation, privileges, sequence, continuing writes, deletions repeated after an older backup, source unchanged")
         finally:
             if target:
                 run("docker","rm","-f","-v",target)

@@ -33,6 +33,16 @@ BEGIN
   RAISE EXCEPTION 'gateway read recovery status' USING ERRCODE='XX000';
  EXCEPTION WHEN insufficient_privilege THEN NULL;
  END;
+ BEGIN
+  PERFORM open_sync.deletions('fixture',current_setting('fixture.stored')::bigint);
+  RAISE EXCEPTION 'gateway listed deletions' USING ERRCODE='XX000';
+ EXCEPTION WHEN insufficient_privilege THEN NULL;
+ END;
+ BEGIN
+  PERFORM open_sync.restore_deletions('fixture',current_setting('fixture.stored')::bigint,'[]');
+  RAISE EXCEPTION 'gateway restored deletions' USING ERRCODE='XX000';
+ EXCEPTION WHEN insufficient_privilege THEN NULL;
+ END;
 END $$;
 SET ROLE open_sync_recovery;
 DO $$
@@ -88,6 +98,11 @@ BEGIN
  EXCEPTION WHEN insufficient_privilege THEN NULL;
  END;
  BEGIN
+  PERFORM open_sync.fenced_forget(e,'a','d','browser');
+  RAISE EXCEPTION 'recovery role used the gateway''s deletion' USING ERRCODE='XX000';
+ EXCEPTION WHEN insufficient_privilege THEN NULL;
+ END;
+ BEGIN
   UPDATE open_sync.recovery_fence SET epoch=e;
   RAISE EXCEPTION 'recovery role wrote the fence directly' USING ERRCODE='XX000';
  EXCEPTION WHEN insufficient_privilege THEN NULL;
@@ -125,11 +140,40 @@ BEGIN
  END LOOP;
  SELECT * INTO f FROM open_sync.recovery_fence_status();
  IF f.granted THEN RAISE EXCEPTION 'refused grants opened the epoch'; END IF;
+ -- Before anyone is admitted, deletions that this database lost are repeated.
+ BEGIN
+  PERFORM open_sync.restore_deletions('another',e,'[]');
+  RAISE EXCEPTION 'another instance restored deletions' USING ERRCODE='XX000';
+ EXCEPTION WHEN SQLSTATE 'GC004' THEN NULL;
+ END;
+ BEGIN
+  PERFORM open_sync.restore_deletions('fixture',e-1,'[]');
+  RAISE EXCEPTION 'deletions restored for an earlier epoch' USING ERRCODE='XX000';
+ EXCEPTION WHEN SQLSTATE 'GC003' THEN NULL;
+ END;
+ FOR wrong IN SELECT * FROM (VALUES (NULL::jsonb),('{}'),('[1]'),('[[]]'),('[["a","app","p","c"]]'),('[["a","app","p","c","5"]]'),
+   ('[["a","app","p","c",0]]'),('[["a","app","p","c",-1]]'),('[["a","app","p","c",1.5]]'),('[["a","app","p","c",4503599627370496]]'),
+   ('[["a","app","p","c",1e30]]'),('[["a","app","p",1,5]]'),('[["a b","app","p","c",5]]'),('[["a","app","p","c",5,6]]'),
+   ('[["a","app","p","c",5],["a","app","p","c",6]]'),
+   ((SELECT jsonb_agg(jsonb_build_array('a','app','p','c'||n,5)) FROM generate_series(1,4097) n))) v LOOP
+  BEGIN
+   PERFORM open_sync.restore_deletions('fixture',e,wrong);
+   RAISE EXCEPTION 'invalid deletions accepted: %',left(wrong::text,60) USING ERRCODE='XX000';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  END;
+ END LOOP;
+ IF open_sync.restore_deletions('fixture',e,'[]') <> '[]' OR open_sync.deletions('fixture',e) <> '[]' THEN RAISE EXCEPTION 'unexpected deletions'; END IF;
  IF open_sync.set_grants('fixture',e,g) <> e OR open_sync.set_grants('fixture',e,g) <> e THEN
   RAISE EXCEPTION 'grants or exact retry failed';
  END IF;
  SELECT * INTO f FROM open_sync.recovery_fence_status();
  IF NOT f.granted THEN RAISE EXCEPTION 'granted epoch misreported'; END IF;
+ BEGIN
+  PERFORM open_sync.restore_deletions('fixture',e,'[]');
+  RAISE EXCEPTION 'deletions restored into an open epoch' USING ERRCODE='XX000';
+ EXCEPTION WHEN SQLSTATE 'GC003' THEN NULL;
+ END;
+ IF open_sync.deletions('fixture',e) <> '[]' THEN RAISE EXCEPTION 'open epoch not listed'; END IF;
  -- Taking a grant away needs a new epoch.
  BEGIN
   PERFORM open_sync.set_grants('fixture',e,g - 0);
@@ -178,6 +222,16 @@ BEGIN
    RAISE EXCEPTION 'unfenced push allowed' USING ERRCODE='XX000';
  EXCEPTION WHEN insufficient_privilege THEN NULL;
  END;
+ BEGIN
+   PERFORM open_sync.forget('a','d','browser');
+   RAISE EXCEPTION 'unfenced deletion allowed' USING ERRCODE='XX000';
+ EXCEPTION WHEN insufficient_privilege THEN NULL;
+ END;
+ BEGIN
+   PERFORM open_sync.clear_scope(1,1);
+   RAISE EXCEPTION 'direct deletion allowed' USING ERRCODE='XX000';
+ EXCEPTION WHEN insufficient_privilege THEN NULL;
+ END;
  FOREACH bad IN ARRAY ARRAY[e-1,e+1,NULL] LOOP
   BEGIN
    PERFORM open_sync.fenced_pull(bad,'a','d','browser','default','settings',0,1);
@@ -187,6 +241,11 @@ BEGIN
   BEGIN
    PERFORM open_sync.fenced_push(bad,'a','d','browser','default','settings','[{"id":"one","record":"r","base":0,"schema":1,"op":"put","payload":"01"}]');
    RAISE EXCEPTION 'wrong epoch replayed a write' USING ERRCODE='XX000';
+  EXCEPTION WHEN SQLSTATE 'GC003' THEN NULL;
+  END;
+  BEGIN
+   PERFORM open_sync.fenced_forget(bad,'a','d','browser');
+   RAISE EXCEPTION 'wrong epoch deleted' USING ERRCODE='XX000';
   EXCEPTION WHEN SQLSTATE 'GC003' THEN NULL;
   END;
  END LOOP;

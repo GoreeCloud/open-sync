@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import pathlib
@@ -19,13 +20,15 @@ log=open({log!r},"a")
 log.write(json.dumps(sys.argv[1:])+"\\n");log.flush()
 if mode=="late":import time;time.sleep(60)
 if mode=="exit":sys.exit(3)
+deletions=0
 if mode=="long":print("x"*200000,end="",flush=True);import time;time.sleep(60)
 print(json.dumps({{"ready":True}}),flush=True)
 for line in sys.stdin:
     order=json.loads(line)
     log.write(line);log.flush()
     mode=open({mode!r}).read()
-    if order=="status":print(json.dumps({{"open":mode!="closed","refusals":{{}}}}),flush=True)
+    if mode.startswith("deleted"):deletions=int(mode[7:])
+    if order=="status":print(json.dumps({{"open":mode!="closed","refusals":{{}},"deletions":deletions}}),flush=True)
     elif mode=="refuse":print(json.dumps({{"refused":"grants"}}),flush=True);sys.exit(5)
     elif mode=="garbage":print("{{",flush=True)
     else:print(json.dumps({{"done":True}}),flush=True)
@@ -98,6 +101,36 @@ class LauncherTests(unittest.TestCase):
         self.approve("d2","2")
         self.fence.grants.append(("x",)*5)
         self.assertEqual(l.check(),"gateway-failed")
+
+    def test_deletions_are_written_down_until_it_is_certain(self):
+        l=self.launcher()
+        l.launch()
+        name=("a","browser","default","settings")
+        def known():
+            with contextlib.closing(WitnessedAuthority(*self.paths,INSTANCE)) as a:return a.current().deletions
+        self.fence.deleted[name]=4
+        self.assertIsNone(l.check())
+        self.assertEqual(known(),())
+        self.mode.write_text("deleted1")
+        self.fence.lose_deletions=1
+        self.assertIsNone(l.check())
+        self.assertEqual(known(),())
+        self.assertIsNone(l.check())
+        self.assertEqual(known(),((*name,4),))
+        # Nothing more to do, although the ledger's revision is handed over once.
+        self.fence.lose_deletions=1
+        self.assertIsNone(l.check())
+        self.assertEqual(self.fence.lose_deletions,1)
+        self.fence.lose_deletions=0
+        self.fence.deleted[name]=9
+        self.mode.write_text("deleted2")
+        self.assertIsNone(l.check())
+        self.assertEqual(known(),((*name,9),))
+        # Whatever the program did not report is found at the next start.
+        self.fence.deleted[name]=12
+        l.close()
+        self.launcher().launch()
+        self.assertEqual(known(),((*name,12),))
 
     def test_nothing_changes_when_the_program_cannot_start(self):
         for mode in ("exit","late","long"):

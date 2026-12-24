@@ -158,6 +158,79 @@ BEGIN
  END;
  RAISE NOTICE 'PASS: record limit, replacement and deletion when full, last position';
 END $$;
+INSERT INTO scopes(account,app,profile,collection) VALUES ('gone','browser','default','settings'),
+ ('gone','browser','work','tabs'),('gone','browser','work','unused'),('gone','keyboard','default','settings'),('stay','browser','default','settings');
+INSERT INTO grants(scope_id,device,active) SELECT id,d,d<>'old' FROM scopes CROSS JOIN (VALUES ('d'),('e'),('old')) v(d) WHERE account IN ('gone','stay');
+UPDATE grants SET active=false WHERE device='e' AND scope_id IN (SELECT id FROM scopes WHERE account='gone' AND app='browser');
+DO $$
+DECLARE m text := '[{"id":"%s","record":"%s","base":%s,"schema":1,"op":"put","payload":"0%s"}]'; r jsonb; kept jsonb; f record;
+BEGIN
+ FOR f IN SELECT account,app,profile,collection FROM scopes WHERE account IN ('gone','stay') AND collection<>'unused' LOOP
+   PERFORM push(f.account,'d',f.app,f.profile,f.collection,format(m,'one','r',0,1)::jsonb);
+   PERFORM push(f.account,'d',f.app,f.profile,f.collection,format(m,'two','r',1,2)::jsonb);
+ END LOOP;
+ kept:=(SELECT jsonb_agg(to_jsonb(e) ORDER BY e.scope_id,e.cursor) FROM events e JOIN scopes s ON s.id=e.scope_id WHERE s.account='stay' OR s.app='keyboard');
+ -- A device without this application, a removed one, a stranger and another account.
+ FOR f IN SELECT * FROM (VALUES ('gone','e','browser'),('gone','old','browser'),('gone','x','browser'),('none','d','browser'),
+   ('gone','d','nothing'),('gone','d',NULL)) v(a,d,p) LOOP
+   BEGIN
+     PERFORM forget(f.a,f.d,f.p);
+     RAISE EXCEPTION 'deletion by %',f USING ERRCODE='XX000';
+   EXCEPTION WHEN insufficient_privilege THEN NULL;
+   END;
+ END LOOP;
+ IF pull('gone','d','browser','work','tabs',0,9)->>'next_cursor' <> '2' THEN RAISE EXCEPTION 'refused deletion deleted'; END IF;
+ -- The same call twice deletes once.
+ PERFORM forget('gone','d','browser');
+ PERFORM forget('gone','d','browser');
+ IF EXISTS (SELECT 1 FROM scopes s WHERE s.account='gone' AND s.app='browser' AND ((s.cursor,s.start) <> (CASE WHEN s.collection='unused' THEN (0::bigint,0::bigint) ELSE (3::bigint,3::bigint) END)
+     OR EXISTS (SELECT 1 FROM events WHERE scope_id=s.id) OR EXISTS (SELECT 1 FROM records WHERE scope_id=s.id) OR EXISTS (SELECT 1 FROM receipts WHERE scope_id=s.id))) THEN
+   RAISE EXCEPTION 'something is left';
+ END IF;
+ IF kept IS DISTINCT FROM (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.scope_id,e.cursor) FROM events e JOIN scopes s ON s.id=e.scope_id WHERE s.account IN ('gone','stay')) THEN
+   RAISE EXCEPTION 'someone else lost data';
+ END IF;
+ -- Catching up shows where the collection starts now; earlier positions are useless.
+ r:=pull('gone','d','browser','default','settings',0,9);
+ IF r <> '{"events":[],"next_cursor":3,"has_more":false,"start":3}' THEN RAISE EXCEPTION 'empty collection: %',r; END IF;
+ IF pull('gone','d','browser','default','settings',3,9) <> r THEN RAISE EXCEPTION 'start as position'; END IF;
+ FOR f IN SELECT n FROM (VALUES (1),(2),(4)) v(n) LOOP
+   BEGIN
+     PERFORM pull('gone','d','browser','default','settings',f.n,9);
+     RAISE EXCEPTION 'outdated position accepted' USING ERRCODE='XX000';
+   EXCEPTION WHEN invalid_parameter_value THEN NULL;
+   END;
+ END LOOP;
+ -- Old work conflicts. New work starts again at revision 1 and a new position.
+ BEGIN
+   PERFORM push('gone','d','browser','default','settings',format(m,'three','r',2,3)::jsonb);
+   RAISE EXCEPTION 'old revision accepted' USING ERRCODE='XX000';
+ EXCEPTION WHEN SQLSTATE 'GC001' THEN NULL;
+ END;
+ r:=push('gone','d','browser','default','settings',format(m,'one','r',0,3)::jsonb);
+ IF r <> '[{"cursor":4,"revision":1}]' THEN RAISE EXCEPTION 'new start: %',r; END IF;
+ r:=pull('gone','d','browser','default','settings',0,1);
+ IF r->>'start' <> '3' OR r->>'next_cursor' <> '4' OR r->>'has_more' <> 'false' THEN RAISE EXCEPTION 'after the new start: %',r; END IF;
+ PERFORM forget('gone','d','browser');
+ IF (SELECT array_agg(start ORDER BY id) FROM scopes WHERE account='gone') <> '{5,3,0,0}' THEN RAISE EXCEPTION 'second deletion'; END IF;
+ -- Nothing goes past the last position, and there is a limit to what can be remembered.
+ UPDATE scopes SET cursor=4503599627370495 WHERE account='gone' AND collection='tabs';
+ PERFORM forget('gone','d','browser');
+ IF (SELECT start FROM scopes WHERE account='gone' AND collection='tabs') <> 4503599627370495 THEN RAISE EXCEPTION 'last position'; END IF;
+ BEGIN
+   INSERT INTO scopes(account,app,profile,collection,cursor,start) SELECT 'many','a','p','c'||n,1,1 FROM generate_series(1,4095) n;
+   PERFORM forget('gone','d','keyboard');
+   RAISE EXCEPTION 'deleted without remembering' USING ERRCODE='XX000';
+ EXCEPTION WHEN program_limit_exceeded THEN NULL;
+ END;
+ IF pull('gone','d','keyboard','default','settings',0,9)->>'next_cursor' <> '2' THEN RAISE EXCEPTION 'half a deletion'; END IF;
+ RAISE NOTICE 'PASS: deletion of one application, denied callers, repetition, outdated positions, new start, limits';
+END $$;
+DELETE FROM receipts WHERE scope_id IN (SELECT id FROM scopes WHERE account IN ('gone','stay'));
+DELETE FROM events WHERE scope_id IN (SELECT id FROM scopes WHERE account IN ('gone','stay'));
+DELETE FROM records WHERE scope_id IN (SELECT id FROM scopes WHERE account IN ('gone','stay'));
+DELETE FROM grants WHERE scope_id IN (SELECT id FROM scopes WHERE account IN ('gone','stay'));
+DELETE FROM scopes WHERE account IN ('gone','stay');
 DELETE FROM receipts WHERE scope_id IN (SELECT id FROM scopes WHERE account IN ('forget','full'));
 DELETE FROM events WHERE scope_id IN (SELECT id FROM scopes WHERE account IN ('forget','full'));
 DELETE FROM records WHERE scope_id IN (SELECT id FROM scopes WHERE account IN ('forget','full'));

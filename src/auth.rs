@@ -5,6 +5,7 @@
 //! one call first. Authentication only says who is calling: the gateway's grant
 //! snapshot, epoch and bootstrap rules still decide what the caller may do, and
 //! nothing in a collection moves unless its owner currently agrees to that.
+//! Deleting is the one thing that needs no consent.
 use crate::gateway::{
     Cursor, Gateway, GatewayError, Position, QueuedBatch, Session, StorageBackend,
 };
@@ -176,6 +177,14 @@ impl<B: StorageBackend, A: Authenticator> AuthenticatedGateway<B, A> {
         let s = self.session_in(credentials, Access::Write, c)?;
         let batch = QueuedBatch::for_epoch(&s, epoch, c, mutations)?;
         Ok(self.gateway.push(&s, c, &batch)?)
+    }
+
+    /// Delete everything the caller's account keeps for one application, on
+    /// every device. It asks for no consent: whoever withdrew it must be able
+    /// to do this too.
+    pub fn forget(&mut self, credentials: &A::Credentials, app: &str) -> Result<(), RequestError> {
+        let s = self.session(credentials, Access::Write)?;
+        Ok(self.gateway.forget(&s, app)?)
     }
 
     /// A session for a collection whose owner currently agrees to its use.

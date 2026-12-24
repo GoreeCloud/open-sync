@@ -1,8 +1,9 @@
 """Supervised recovery: join the witnessed authority to the database fence.
 
 Order is fixed: assess, reserve a new epoch, lock out every older gateway in
-the database, set the database's grants, then admit one new gateway. Each run consumes a new epoch, so a
-crash anywhere is handled by running it again. Disagreement between the
+the database, repeat every recorded deletion that the database lost, set the
+database's grants, then admit one new gateway. Each run consumes a new epoch, so
+a crash anywhere is handled by running it again. Disagreement between the
 ledger, the witness and the database is reported and never repaired here.
 
 Approving or removing a device and ending a lock-out need a signed-in
@@ -25,7 +26,8 @@ import time
 
 from queue_store import ident, integer
 from recovery_admission import RecoveryAdmission
-from recovery_authority import LockedOut, StaleState, UnknownDevice
+from recovery_authority import (LockedOut, StaleState, UnknownDevice, canonical_deletions,
+    merged_deletions, MAX_GRANT_BYTES)
 from recovery_witness import WitnessedAuthority
 
 ATTEMPTS=3
@@ -101,7 +103,7 @@ class FenceCommand:
                     "--database",database,"--login",login,"--deadline",str(deadline)]
         self._timeout=deadline+5
 
-    def _run(self,*request,given=""):
+    def _run(self,*request,given="",read=fence_status,limit=MAX_OUTPUT):
         try:
             done=subprocess.run([*self._argv,*request],input=given.encode("ascii"),
                                 stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
@@ -111,9 +113,9 @@ class FenceCommand:
         if done.returncode:
             raise self.ERRORS.get(done.returncode,FenceUncertain)
         try:
-            if len(done.stdout)>MAX_OUTPUT:
+            if len(done.stdout)>limit:
                 raise ValueError
-            return fence_status(json.loads(done.stdout))
+            return read(json.loads(done.stdout))
         except (ValueError,TypeError,RecursionError):
             raise FenceUncertain from None
 
@@ -133,6 +135,23 @@ class FenceCommand:
         if got!=FenceStatus(instance,epoch,True,True):
             raise FenceUncertain
         return got
+
+    @staticmethod
+    def _deleted(value):
+        if type(value) is not dict or set(value)!={"version","deletions"} or value["version"]!=1:
+            raise ValueError
+        return canonical_deletions(value["deletions"])
+
+    def deletions(self,instance,epoch):
+        """What people deleted: names and positions only."""
+        return self._run("deletions","--instance",instance,"--epoch",str(epoch),
+                         read=self._deleted,limit=MAX_GRANT_BYTES)
+
+    def restore_deletions(self,instance,epoch,known):
+        """Repeat what a restored database lost, before grant(). Returns everything."""
+        return self._run("restore-deletions","--instance",instance,"--epoch",str(epoch),
+                         given=json.dumps(known,separators=(",",":")),
+                         read=self._deleted,limit=MAX_GRANT_BYTES)
 
 class NotSignedIn(Exception):
     """Nothing was changed. The text is fixed and safe to log."""
@@ -341,6 +360,21 @@ class RecoverySupervisor:
         finally:
             authority.close()
 
+    @staticmethod
+    def _remember(authority,now,found):
+        if merged_deletions(now.deletions,found)==now.deletions:
+            return now
+        return authority.record_deletions(now.revision,found)
+
+    def keep_deletions(self,epoch):
+        """Copy what people deleted since from the open database into the ledger."""
+        found=self.fence.deletions(self.instance,epoch)
+        with closing(self._open_authority()) as authority:
+            now=authority.current()
+            if now.epoch!=epoch:
+                raise StaleState("a newer epoch exists")
+            self._remember(authority,now,found)
+
     def _open_authority(self):
         try:
             return self._authority()
@@ -360,6 +394,13 @@ class RecoverySupervisor:
         authority=self._open_authority()
         try:
             old,new=self._advance(authority,self._transition(grants,remove,operator),BLOCKING|WAITING)
+            found=self._settle("deletions",new.epoch,
+                lambda:self.fence.restore_deletions(self.instance,new.epoch,new.deletions))
+            self._step("deleted")
+            try:
+                new=self._remember(authority,new,found)
+            except StaleState:
+                raise RecoveryHalted(Report("concurrent-recovery",new.epoch,new.epoch,"deletions")) from None
             self._settle("grant",new.epoch,lambda:self.fence.grant(self.instance,new.epoch,new.grants))
             self._step("granted")
             admission=RecoveryAdmission(key,self.instance,old)
@@ -388,6 +429,8 @@ def listing(authority):
         "devices":[{"account":a,"device":d,"subject":s,"collections":grants.get((a,d),[])}
                    for a,d,s,_ in now.devices],
         "locked_out":now.held,
+        "deletions":[{"account":a,"collection":"/".join(name),"position":start}
+                     for a,*name,start in now.deletions],
         "history":[dict(zip(("revision","epoch","action","account","device","at","operator"),row))
                    for row in authority.history()]}
 

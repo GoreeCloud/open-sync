@@ -40,6 +40,10 @@ pub enum Ask {
         epoch: u64,
         changes: Vec<Change>,
     },
+    /// Everything of one application, on every device, for good.
+    Forget {
+        app: String,
+    },
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -151,6 +155,7 @@ mod tests {
             json!({"pull": {"collection": scope, "limit": 1}}),
             json!({"pull": {"collection": scope, "from": at, "limit": 1}}),
             json!({"acknowledge": {"collection": scope, "at": at}}),
+            json!({"forget": {"app": "a"}}),
         ] {
             assert!(good(&line(ask.clone())), "{ask}");
         }
@@ -171,6 +176,10 @@ mod tests {
             json!({"pull": {"collection": scope, "limit": 1, "account": "b"}}),
             json!({"pull": {"collection": {"app": "a", "profile": "p"}, "limit": 1}}),
             json!({"acknowledge": {"collection": scope}}),
+            json!("forget"),
+            json!({"forget": {}}),
+            json!({"forget": {"app": "a", "profile": "p"}}),
+            json!({"forget": {"app": "a", "account": "b"}}),
             json!({"begin": {"collection": scope}, "epoch": null}),
         ] {
             assert!(!good(&line(ask.clone())), "{ask}");

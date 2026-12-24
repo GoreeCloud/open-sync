@@ -1,13 +1,18 @@
-//! Inspect or advance one database's recovery fence, or set the grants of its
-//! current epoch, over a private local socket.
+//! Inspect or advance one database's recovery fence, set the grants of its
+//! current epoch, or list and repeat deletions, over a private local socket.
 //!
 //! `grant` reads the complete grants from standard input, as a JSON list of
-//! `[account, device, app, profile, collection]`.
+//! `[account, device, app, profile, collection]`. `restore-deletions` reads the
+//! known deletions, as a JSON list of `[account, app, profile, collection, start]`,
+//! and like `deletions` prints the complete list.
 //!
 //! Prints one JSON object on success. Exit codes: 2 configuration, login or
 //! server refused; 3 the database is at another epoch;
 //! 4 unavailable or uncertain, repeat the exact call; 5 another instance.
-use open_sync_postgres::{AdmissionError, Config, FenceError, FenceStatus, Grant, RecoveryFence};
+use open_sync_postgres::{
+    AdmissionError, Config, Deletion, FenceError, FenceStatus, Grant, RecoveryFence,
+};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
@@ -15,9 +20,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "usage: open-sync-fence --socket DIR --port N --database NAME --login NAME \
---deadline SECONDS (status | advance --instance ID --epoch N | grant --instance ID --epoch N < GRANTS)";
-/// 4096 grants of five 96-byte names fit within this bound.
-const MAX_GRANTS: u64 = 2 * 1024 * 1024;
+--deadline SECONDS (status | (advance | deletions) --instance ID --epoch N | \
+(grant | restore-deletions) --instance ID --epoch N < LIST)";
+/// 4096 rows of five 96-byte names fit within this bound.
+const MAX_LIST: u64 = 2 * 1024 * 1024;
 
 enum Failure {
     Usage,
@@ -28,31 +34,27 @@ enum Failure {
 enum Change {
     Advance,
     Grant(Vec<Grant>),
+    Deletions,
+    Restore(Vec<Deletion>),
 }
 
-fn grants() -> Option<Vec<Grant>> {
+fn given() -> Result<String, Failure> {
     let mut text = String::new();
-    let mut input = std::io::stdin().lock().take(MAX_GRANTS + 1);
-    input.read_to_string(&mut text).ok()?;
-    if text.len() as u64 > MAX_GRANTS {
-        return None;
+    let mut input = std::io::stdin().lock().take(MAX_LIST + 1);
+    if input.read_to_string(&mut text).is_err() || text.len() as u64 > MAX_LIST {
+        return Err(Failure::Usage);
     }
-    serde_json::from_str::<serde_json::Value>(&text)
-        .ok()?
-        .as_array()?
-        .iter()
-        .map(|row| {
-            let names: Option<Vec<_>> = row
-                .as_array()?
-                .iter()
-                .map(|v| v.as_str().map(str::to_owned))
-                .collect();
-            names?.try_into().ok()
-        })
-        .collect()
+    Ok(text)
+}
+fn state(s: FenceStatus) -> Value {
+    json!({"version": 2, "instance": s.instance, "epoch": s.epoch,
+        "open_here": s.open_here, "granted": s.granted})
+}
+fn deleted(found: Vec<Deletion>) -> Value {
+    json!({"version": 1, "deletions": found})
 }
 
-fn run(args: &[String]) -> Result<FenceStatus, Failure> {
+fn run(args: &[String]) -> Result<Value, Failure> {
     let mut options = BTreeMap::new();
     let mut command = None;
     let mut rest = args.iter();
@@ -78,7 +80,13 @@ fn run(args: &[String]) -> Result<FenceStatus, Failure> {
     let change = match command {
         Some("status") => None,
         Some("advance") => Some(Change::Advance),
-        Some("grant") => Some(Change::Grant(grants().ok_or(Failure::Usage)?)),
+        Some("grant") => Some(Change::Grant(
+            serde_json::from_str(&given()?).map_err(|_| Failure::Usage)?,
+        )),
+        Some("deletions") => Some(Change::Deletions),
+        Some("restore-deletions") => Some(Change::Restore(
+            serde_json::from_str(&given()?).map_err(|_| Failure::Usage)?,
+        )),
         _ => return Err(Failure::Usage),
     };
     let target = match &change {
@@ -93,11 +101,15 @@ fn run(args: &[String]) -> Result<FenceStatus, Failure> {
     }
     let mut fence = RecoveryFence::connect(config).map_err(Failure::Admission)?;
     match (change, target) {
-        (Some(Change::Advance), Some((instance, epoch))) => fence.advance(instance, epoch),
-        (Some(Change::Grant(grants)), Some((instance, epoch))) => {
-            fence.grant(instance, epoch, &grants)
-        }
-        _ => fence.status(),
+        (Some(change), Some((instance, epoch))) => match change {
+            Change::Advance => fence.advance(instance, epoch).map(state),
+            Change::Grant(grants) => fence.grant(instance, epoch, &grants).map(state),
+            Change::Deletions => fence.deletions(instance, epoch).map(deleted),
+            Change::Restore(known) => fence
+                .restore_deletions(instance, epoch, &known)
+                .map(deleted),
+        },
+        _ => fence.status().map(state),
     }
     .map_err(Failure::Fence)
 }
@@ -105,16 +117,14 @@ fn run(args: &[String]) -> Result<FenceStatus, Failure> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (code, message) = match run(&args) {
-        Ok(s) => {
-            let out = serde_json::json!({"version": 2, "instance": s.instance,
-                "epoch": s.epoch, "open_here": s.open_here, "granted": s.granted});
+        Ok(out) => {
             println!("{out}");
             return ExitCode::SUCCESS;
         }
         Err(Failure::Usage) => (2, USAGE.into()),
         Err(Failure::Admission(AdmissionError::Unavailable)) => (4, "database unavailable".into()),
         Err(Failure::Admission(e)) => (2, e.to_string()),
-        Err(Failure::Fence(FenceError::Invalid)) => (2, "invalid instance, epoch or grants".into()),
+        Err(Failure::Fence(FenceError::Invalid)) => (2, "invalid instance, epoch or list".into()),
         Err(Failure::Fence(FenceError::Refused)) => {
             (3, "database is not at this epoch, or is past it".into())
         }

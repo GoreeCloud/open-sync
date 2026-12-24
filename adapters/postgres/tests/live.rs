@@ -421,6 +421,113 @@ fn replacing_a_record_never_fills_up_and_an_absent_device_catches_up() {
 
 #[test]
 #[ignore = "needs the disposable database from test.sh"]
+fn a_deletion_is_whole_repeatable_and_survives_an_older_database() {
+    let f = Fixture::new();
+    let (p, q, c) = f.account("native-gone");
+    let (other, _, _) = f.account("native-stays");
+    let mut b = f.backend();
+    for who in [&p, &other] {
+        b.push(who, &c, &[put("one", 0, 1), put("two", 1, 2)])
+            .unwrap();
+    }
+    let elsewhere = Collection {
+        app: "keyboard".into(),
+        ..c.clone()
+    };
+    let narrow = Principal::synthetic("native-gone", "d1", vec![elsewhere]).unwrap();
+    assert_eq!(b.forget(&narrow, "browser"), Err(Error::Denied));
+    // Granted here, but not in the database.
+    let ghost = Principal::synthetic("native-gone", "d9", vec![c.clone()]).unwrap();
+    assert_eq!(b.forget(&ghost, "browser"), Err(Error::Denied));
+    assert_eq!(b.pull(&p, &c, 0, 9).unwrap().events.len(), 1);
+    for _ in 0..2 {
+        b.forget(&q, "browser").unwrap();
+        let empty = b.pull(&p, &c, 0, 9).unwrap();
+        assert!(empty.events.is_empty() && !empty.has_more);
+        assert_eq!((empty.start, empty.next_cursor), (3, 3));
+    }
+    assert_eq!(b.pull(&p, &c, 2, 9), Err(Error::InvalidCursor));
+    assert_eq!(b.pull(&other, &c, 0, 9).unwrap().events.len(), 1);
+
+    let gone = |account: &str, start| {
+        (
+            account.to_owned(),
+            "browser".to_owned(),
+            "default".to_owned(),
+            "settings".to_owned(),
+            start,
+        )
+    };
+    let mut fence = RecoveryFence::connect(f.config(RECOVERY_LOGIN, 5)).unwrap();
+    let mine = |rows: Vec<open_sync_postgres::Deletion>| -> Vec<_> {
+        rows.into_iter()
+            .filter(|row| ["native-gone", "native-new"].contains(&row.0.as_str()))
+            .collect()
+    };
+    let listed = mine(fence.deletions(INSTANCE, 1).unwrap());
+    assert_eq!(listed, [gone("native-gone", 3)]);
+    // Only a closed epoch takes deletions back, and only its own.
+    let known = [gone("native-gone", 7), gone("native-new", 4)];
+    let refused = Err(FenceError::Refused);
+    assert_eq!(fence.restore_deletions(INSTANCE, 1, &known), refused);
+    assert_eq!(fence.deletions(INSTANCE, 2), refused);
+    let foreign = fence.deletions("another", 1);
+    assert_eq!(foreign, Err(FenceError::WrongInstance));
+    fence.advance(INSTANCE, 2).unwrap();
+    let bad = [gone("not valid", 7)];
+    let invalid = Err(FenceError::Invalid);
+    assert_eq!(fence.restore_deletions(INSTANCE, 2, &bad), invalid);
+    for _ in 0..2 {
+        let all = fence.restore_deletions(INSTANCE, 2, &known).unwrap();
+        assert_eq!(mine(all), known);
+    }
+    f.keep_grants();
+    assert_eq!(b.forget(&p, "browser"), Err(Error::StaleEpoch));
+    let mut b = f.bound(10, 2);
+    assert_eq!(b.pull(&p, &c, 0, 9).unwrap().start, 7);
+    assert_eq!(
+        b.push(&p, &c, &[put("one", 0, 1)]).unwrap(),
+        vec![receipt(8, 1)]
+    );
+    assert_eq!(b.pull(&other, &c, 0, 9).unwrap().events.len(), 1);
+    f.sql("DELETE FROM open_sync.scopes WHERE account='native-new';");
+}
+
+#[test]
+#[ignore = "needs the disposable database from test.sh"]
+fn a_deletion_and_writes_at_the_same_time_leave_a_whole_collection() {
+    let f = Fixture::new();
+    let (p, q, c) = f.account("native-rush");
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut b = f.backend();
+            start.wait();
+            for n in 0..60 {
+                let id = format!("m{n}");
+                let record = format!("r{n}");
+                let change = m(&id, &record, 0, Operation::Put(vec![1]));
+                b.push(&p, &c, &[change]).unwrap();
+            }
+        });
+        let mut b = f.backend();
+        start.wait();
+        for _ in 0..20 {
+            b.forget(&q, "browser").unwrap();
+            // Whatever is there adds up from the start of the collection.
+            let page = b.pull(&q, &c, 0, 100).unwrap();
+            let changes: u64 = page.events.iter().map(|e| e.revision).sum();
+            assert_eq!(changes, page.next_cursor - page.start);
+        }
+    });
+    let mut b = f.backend();
+    b.forget(&q, "browser").unwrap();
+    assert_eq!(f.events("native-rush"), "0");
+    assert!(b.pull(&q, &c, 0, 100).unwrap().start >= 61);
+}
+
+#[test]
+#[ignore = "needs the disposable database from test.sh"]
 fn frozen_server_hits_one_overall_deadline() {
     let f = Fixture::new();
     let (p, _, c) = f.account("native-frozen");

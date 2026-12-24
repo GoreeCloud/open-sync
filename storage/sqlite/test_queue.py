@@ -814,7 +814,7 @@ sys.exit(0)
             self.q.db.execute("DROP TABLE applied")
             self.q.db.execute("UPDATE meta SET version=5")
         self.reopen()
-        self.assertEqual(self.q.db.execute("SELECT version,ready FROM meta").fetchone(),(6,1))
+        self.assertEqual(self.q.db.execute("SELECT version,ready FROM meta").fetchone(),(7,1))
         self.assertEqual(self.q.replica_snapshot(1),(3,[("other",1,b"\x01",0),("r",2,b"\x01",0)]))
         self.assertEqual(self.issue(self.q,1),issued)
         self.q.apply_delta(SCOPE,1,3,[self.event(9,8)],9,False)
@@ -840,5 +840,134 @@ sys.exit(0)
         with self.assertRaises(ValueError):self.q.replica_snapshot(1)
         self.q.db.execute("UPDATE applied SET changes=3");self.q.db.execute("UPDATE replica SET revision=3")
         self.assertEqual(self.q.replica_snapshot(1),(5,[("r",3,b"\x01",0)]))
+
+class DeletionTests(QueueTests):
+    """One request elsewhere deleted the collection. Runs without the inherited tests."""
+    def events(self,start,*rows):
+        return [dict(cursor=start+n,record=r,revision=v,schema=1,op="put",payload=p) for n,r,v,p in rows]
+    def catch_up(self,start,*rows,epoch=1):
+        self.q.begin_bootstrap(epoch)
+        last=start+(rows[-1][0] if rows else 0)
+        self.q.apply_page(SCOPE,epoch,0,self.events(start,*rows),last,False,start)
+        return last
+    def rows(self,table):
+        return self.q.db.execute("SELECT count(*) FROM "+table).fetchone()[0]
+
+    def filled(self):
+        """Two records here, one change acknowledged, one conflict, two waiting."""
+        self.catch_up(0,(1,"r",1,"c0ffee"),(2,"s",1,"02"))
+        self.q.acknowledge_bootstrap(SCOPE,1,2)
+        self.q.enqueue(1,m("sent",1,"r","feedface"))
+        self.issue(self.q,1)
+        self.ack(self.q,SCOPE,1,[("sent",3,2)])
+        self.q.enqueue(1,m("stale",0,"s","03"))
+        self.issue(self.q,1)
+        self.conflict(self.q,SCOPE,1,"stale","s",1,1)
+        self.q.resolve(1,"stale",m("fixed",1,"s","04"))
+        self.q.enqueue(1,m("later",0,"t","05"))
+        self.issue(self.q,1)
+
+    def test_a_deletion_removes_settled_copies_and_sends_nothing(self):
+        self.filled()
+        # Until the server says so, nothing changes; a delta cannot say it.
+        with self.assertRaises(ValueError):self.q.apply_delta(SCOPE,1,2,[],9,False,9)
+        self.assertEqual(self.rows("replica"),2)
+        self.assertEqual(self.catch_up(9),9)
+        self.q.acknowledge_bootstrap(SCOPE,1,9)
+        self.reopen()
+        self.assertEqual(self.q.replica_snapshot(1),(9,[]))
+        self.assertEqual(self.q.statuses(),[("fixed",1,"quarantined"),("later",1,"quarantined")])
+        self.assertEqual(self.issue(self.q,1),[])
+        for table in ("dispatch","dispatch_attempt","conflict_detail","staging"):self.assertEqual(self.rows(table),0)
+        self.q.close()
+        # Nothing of it is left in the file either.
+        content=self.path.read_bytes()
+        for gone in (b"\xc0\xff\xee",b"feedface"):self.assertNotIn(gone,content)
+        self.reopen()
+        # Only a person's explicit decision sends such a change again.
+        self.assertTrue(self.q.continuity_snapshot(SCOPE,1)["state"],"review-required")
+        self.q.resolve(1,"later",m("again",0,"t","05"))
+        self.assertEqual([x["id"] for x in self.issue(self.q,1)],["again"])
+        self.ack(self.q,SCOPE,1,[("again",10,1)])
+        self.q.apply_delta(SCOPE,1,9,self.events(9,(1,"t",1,"05")),10,False,9)
+        self.assertEqual(self.q.replica_snapshot(1),(10,[("t",1,b"\x05",0)]))
+
+    def test_the_same_deletion_is_learned_only_once(self):
+        self.filled()
+        self.catch_up(9)
+        self.q.acknowledge_bootstrap(SCOPE,1,9)
+        self.q.enqueue(1,m("new",0,"u"))
+        for epoch in (1,2):
+            if epoch==2:
+                self.q.advance(2)
+                self.q.enqueue(2,m("newer",0,"u"))
+            self.catch_up(9,(1,"x",1,"01"),(3,"y",2,"02"),epoch=epoch)
+            self.q.acknowledge_bootstrap(SCOPE,epoch,12)
+            self.assertEqual([x["id"] for x in self.issue(self.q,epoch)],[["new"],["newer"]][epoch-1])
+
+    def test_a_device_that_was_away_or_is_new_learns_it_too(self):
+        self.filled()
+        # The old copy goes with the first page, not with the last.
+        self.q.begin_bootstrap(1)
+        self.q.apply_page(SCOPE,1,0,self.events(5,(1,"x",1,"01")),6,True,5)
+        self.assertEqual((self.rows("replica"),self.rows("staging")),(0,1))
+        self.reopen(5)
+        self.q.enqueue(5,m("offline",0,"u"))
+        self.catch_up(9,(1,"x",1,"01"),epoch=5)
+        self.q.acknowledge_bootstrap(SCOPE,5,10)
+        self.assertEqual(self.issue(self.q,5),[])
+        self.assertEqual({s for _,_,s in self.q.statuses()},{"quarantined"})
+        self.assertEqual(self.q.replica_snapshot(5),(10,[("x",1,b"\x01",0)]))
+
+    def test_pages_that_do_not_fit_the_deletion_change_nothing(self):
+        self.filled()
+        self.catch_up(9,(1,"x",1,"01"))
+        self.q.begin_bootstrap(1)
+        before=list(self.q.db.iterdump())
+        one=self.events(9,(1,"x",1,"01"))
+        for start,events,last,more in ((8,one,10,False),(0,[],0,False),(0,one,10,False),   # an undone deletion
+                (11,one,10,False),(-1,one,10,False),(True,one,10,False),(9,[],10,False),
+                (9,self.events(9,(0,"x",1,"01")),9,False),        # content from before
+                (9,self.events(9,(1,"x",2,"01")),10,False),       # more versions than positions
+                (9,self.events(9,(2,"x",1,"01")),11,False)):      # something is missing
+            with self.subTest(start=start,last=last),self.assertRaises(ValueError):
+                self.q.apply_page(SCOPE,1,0,events,last,more,start)
+            self.assertEqual(list(self.q.db.iterdump()),before)
+        # Deleted again between two pages: start over.
+        self.q.apply_page(SCOPE,1,0,one,10,True,9)
+        with self.assertRaises(ValueError):self.q.apply_page(SCOPE,1,10,[],12,False,12)
+        for start in (0,10):
+            with self.assertRaises(ValueError):self.q.apply_page(SCOPE,1,10,[],10,False,start)
+        self.assertEqual(self.catch_up(12),12)
+        self.q.acknowledge_bootstrap(SCOPE,1,12)
+        for start in (0,11,13):
+            with self.assertRaises(ValueError):self.q.apply_delta(SCOPE,1,12,self.events(12,(1,"x",1,"01")),13,True,start)
+        self.q.apply_delta(SCOPE,1,12,self.events(12,(1,"x",1,"01")),13,True,12)
+
+    def test_damaged_or_older_files(self):
+        self.catch_up(0,(1,"r",1,"01"))
+        self.q.acknowledge_bootstrap(SCOPE,1,1)
+        with self.q.tx():
+            self.q.db.execute("ALTER TABLE applied DROP COLUMN start")
+            self.q.db.execute("UPDATE meta SET version=6")
+        self.reopen()
+        self.assertEqual(self.q.db.execute("SELECT version,ready FROM meta").fetchone(),(7,1))
+        self.assertEqual(self.q.db.execute("SELECT changes,start FROM applied").fetchone(),(1,0))
+        self.catch_up(9,(1,"r",1,"01"))
+        for bad in (10,11,2**52):
+            self.q.db.execute("UPDATE applied SET start=?",(bad,))
+            with self.subTest(bad=bad),self.assertRaises(ValueError):self.q.replica_snapshot(1)
+        self.q.db.execute("UPDATE applied SET start=9")
+        self.assertEqual(self.q.replica_snapshot(1)[0],10)
+
+    def test_conflicts_of_often_changed_records(self):
+        self.ready()
+        self.q.enqueue(1,m("x",4000))
+        self.issue(self.q,1)
+        self.conflict(self.q,SCOPE,1,"x","r",5000,5000)
+        self.assertEqual(self.q.conflict_details(1),[("x","r",5000,5000)])
+# Inherited tests already ran above.
+for name in dir(QueueTests):
+    if name.startswith("test_"):setattr(DeletionTests,name,None)
 
 if __name__=="__main__":unittest.main()

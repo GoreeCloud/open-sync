@@ -1,5 +1,6 @@
-//! Client for the recovery authority. It can see and advance the fence and
-//! the grants, and nothing else: its role cannot read synchronized data.
+//! Client for the recovery authority. It can see and advance the fence, set the
+//! grants, and see and repeat deletions, and nothing else: its role cannot read
+//! synchronized data.
 use crate::{cell, valid_id, AdmissionError, Config, Profile, Session};
 use crate::{GATEWAY_ROLE, OWNER_ROLE, RECOVERY_ROLE};
 use tokio_postgres::types::{ToSql, Type};
@@ -13,6 +14,8 @@ const STATUS: &str =
     "SELECT instance, epoch, open_here, granted FROM open_sync.recovery_fence_status()";
 const GRANT: &str = "SELECT open_sync.set_grants($1,$2,$3::text::jsonb)";
 const ADVANCE: &str = "SELECT open_sync.advance_recovery_epoch($1,$2)";
+const DELETIONS: &str = "SELECT open_sync.deletions($1,$2)::text";
+const RESTORE: &str = "SELECT open_sync.restore_deletions($1,$2,$3::text::jsonb)::text";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FenceStatus {
@@ -26,6 +29,8 @@ pub struct FenceStatus {
 }
 /// Account, device, application, profile and collection.
 pub type Grant = [String; 5];
+/// Account, application, profile, collection and the last deleted position.
+pub type Deletion = (String, String, String, String, u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FenceError {
     Invalid,
@@ -101,6 +106,49 @@ impl RecoveryFence {
         }
         let grants = serde_json::to_string(grants).map_err(|_| FenceError::Invalid)?;
         self.change(GRANT, instance, epoch, Some(&grants))
+    }
+
+    /// What people deleted, for the recovery authority to remember.
+    pub fn deletions(&mut self, instance: &str, epoch: u64) -> Result<Vec<Deletion>, FenceError> {
+        self.list(DELETIONS, instance, epoch, None)
+    }
+
+    /// Repeat every known deletion that a restored database lost, before anyone
+    /// is admitted. Returns the complete list. Repeating the call is safe.
+    pub fn restore_deletions(
+        &mut self,
+        instance: &str,
+        epoch: u64,
+        known: &[Deletion],
+    ) -> Result<Vec<Deletion>, FenceError> {
+        let known = serde_json::to_string(known).map_err(|_| FenceError::Invalid)?;
+        self.list(RESTORE, instance, epoch, Some(&known))
+    }
+
+    fn list(
+        &mut self,
+        sql: &str,
+        instance: &str,
+        epoch: u64,
+        known: Option<&str>,
+    ) -> Result<Vec<Deletion>, FenceError> {
+        let value = i64::try_from(epoch).map_err(|_| FenceError::Invalid)?;
+        if !valid_id(instance) || value == 0 {
+            return Err(FenceError::Invalid);
+        }
+        let mut given: Vec<(&(dyn ToSql + Sync), Type)> =
+            vec![(&instance, Type::TEXT), (&value, Type::INT8)];
+        if let Some(known) = &known {
+            given.push((known, Type::TEXT));
+        }
+        let rows = self
+            .session
+            .query(sql, &given, FenceError::Uncertain, fault)?;
+        let [row] = rows.as_slice() else {
+            return Err(FenceError::Uncertain);
+        };
+        let text: String = cell(row, 0).map_err(|_| FenceError::Uncertain)?;
+        serde_json::from_str(&text).map_err(|_| FenceError::Uncertain)
     }
 
     /// Either call is confirmed by reading the state back.

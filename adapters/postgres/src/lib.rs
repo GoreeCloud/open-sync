@@ -24,7 +24,7 @@ use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Client, NoTls, Row};
 
 mod fence;
-pub use fence::{FenceError, FenceStatus, Grant, RecoveryFence};
+pub use fence::{Deletion, FenceError, FenceStatus, Grant, RecoveryFence};
 
 /// The only role the adapter executes storage routines as.
 pub const GATEWAY_ROLE: &str = "open_sync_gateway";
@@ -41,9 +41,11 @@ const PULL: &str = "WITH p AS MATERIALIZED \
     (SELECT open_sync.fenced_pull($1,$2,$3,$4,$5,$6,$7,$8) AS v) \
     SELECT (p.v->>'next_cursor')::bigint, (p.v->>'has_more')::boolean, \
         (e.v->>'cursor')::bigint, e.v->>'record', (e.v->>'revision')::bigint, \
-        (e.v->>'schema')::bigint, e.v->>'op', decode(e.v->>'payload','hex') \
+        (e.v->>'schema')::bigint, e.v->>'op', decode(e.v->>'payload','hex'), \
+        (p.v->>'start')::bigint \
     FROM p LEFT JOIN LATERAL jsonb_array_elements(p.v->'events') \
         WITH ORDINALITY AS e(v,n) ON true ORDER BY e.n";
+const FORGET: &str = "SELECT open_sync.fenced_forget($1,$2,$3,$4)";
 const ADMIT: &str = "SELECT current_user::text, \
         (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication), \
         pg_has_role(session_user, $1, 'MEMBER') OR pg_has_role(session_user, $2, 'MEMBER'), \
@@ -463,6 +465,7 @@ fn page(rows: &[Row], after: u64, limit: usize) -> Result<Page, Error> {
     let first = rows.first().ok_or(Error::BackendUncertain)?;
     let next_cursor = history(cell(first, 0)?)?;
     let has_more: bool = cell(first, 1)?;
+    let start = history(cell(first, 8)?)?;
     // An empty page is one header row whose event columns are all NULL.
     let empty = cell::<Option<i64>>(first, 2)?.is_none();
     let rows = if empty { &rows[1..] } else { rows };
@@ -494,6 +497,7 @@ fn page(rows: &[Row], after: u64, limit: usize) -> Result<Page, Error> {
         events,
         next_cursor,
         has_more,
+        start,
     };
     page.follows(after, limit)
         .then_some(page)
@@ -579,6 +583,31 @@ impl StorageBackend for PostgresBackend {
             |code, _| pull_fault(code),
         )?;
         page(&rows, after, limit)
+    }
+    /// An unclear answer may mean that everything is gone. Repeat it.
+    fn forget(&mut self, p: &Principal, app: &str) -> Result<(), Error> {
+        let (account, device) = (p.account_id(), p.device_id());
+        if !p.uses(app) || ![account, device, app].iter().all(|s| valid_id(s)) {
+            return Err(Error::Denied);
+        }
+        let epoch = self.epoch.ok_or(Error::StaleEpoch)?;
+        let rows = self.query(
+            FORGET,
+            &[
+                (&epoch, Type::INT8),
+                (&account, Type::TEXT),
+                (&device, Type::TEXT),
+                (&app, Type::TEXT),
+            ],
+            |code, _| match code {
+                "54000" => Error::Capacity,
+                other => common_fault(other),
+            },
+        )?;
+        match rows.as_slice() {
+            [row] if cell::<i64>(row, 0)? == epoch => Ok(()),
+            _ => Err(Error::BackendUncertain),
+        }
     }
 }
 

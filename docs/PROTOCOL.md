@@ -1,8 +1,8 @@
 # Experimental v1 protocol model
 
-**Internal document revision:** rev.1
+**Internal document revision:** rev.2
 
-**Last edited:** 2026-12-23T13:00:53+00:00
+**Last edited:** 2026-12-24T12:55:40+00:00
 
 This repository contains an in-memory synthetic reference engine, not a production sync service. The trusted synthetic principal is a test input; it is not an identity or authentication mechanism.
 
@@ -58,9 +58,22 @@ A collection keeps the newest change of each record and forgets the one it repla
 - **Records:** a collection holds at most 2,048, deleted ones included. A deletion is kept for good, because a device that was away has no other way to learn of it. Reusing a collection for ever-new record names still fills it.
 - **Absent devices** continue from their old position, however old, and get the newest version of everything that changed since. They never see the versions in between.
 - **Reading while others write** is safe. A record replaced between two pages comes back later at its new position.
-- **Nothing current is missing:** each change raises exactly one record's revision by one, so all revisions add up to the position. A client checks this on the last page and refuses the page if a record was left out. It finds mistakes, not a server that lies about both.
+- **Nothing current is missing:** each change raises exactly one record's revision by one, so all revisions add up to the position, counted from the last [deletion](#deleting-an-apps-data). A client checks this on the last page and refuses the page if a record was left out. It finds mistakes, not a server that lies about both.
 - **Retries:** each device's newest 256 receipts are kept, also after the version they acknowledged is gone. That covers the largest batch eight times over, and a client sends only one batch at a time. A later retry meets a newer revision and is refused as a conflict. It can never be applied twice. An old mutation ID with different content is recognized only while its receipt is kept.
 - **Content:** PostgreSQL receipts hold a SHA-256 digest of the request, not its content. A digest can confirm a guess at short, unencrypted content. Forgetting is not secure erasure: database files, logs and backups can hold old content for longer.
 - **History:** an application that wants earlier versions must store them as records of its own.
+
+## Deleting an app's data
+
+One request deletes everything a person keeps for one app: every profile and collection, for every device. It is different from deleting a record, which leaves a note for other devices.
+
+- **Who:** any approved device of that person that may use the app, with a live sign-in. No consent is needed, so it also works after a withdrawal. An app must ask a clear question first.
+- **All or nothing:** records, changes and receipts go in one transaction. If the answer is lost, send the request again; repeating it changes nothing.
+- **Start:** each collection has a start, which is 0 at first. A deletion uses up one position and makes it the new start. Every pull reports it, and revisions add up to the position minus the start. Positions are still never reused.
+- **Every device learns of it before it can send anything.** Its old position no longer works, and it must catch up from the beginning. There it sees the higher start.
+- **On the device** the client then drops its copy, the content of changes that were already stored, and its receipts. Changes that it had not sent stay for review. They are never sent again without a decision and a new ID.
+- **Going back is refused:** a client does not accept a lower start than one it has seen. If that ever happens, a deletion was lost on the server, and someone has to look into it.
+- **Old backups:** the recovery ledger remembers each deletion and repeats it before anyone can connect to a restored database. See the [recovery supervisor](RECOVERY-GATEWAY.md#deletions).
+- **Not secure erasure:** the backups themselves still hold the content until they expire, and so may the database's files and logs for a while. The app's own copy on each device belongs to the app.
 
 A client from before this rule refuses the gaps and stops; it does not lose data. A client with this rule also accepts a complete history.

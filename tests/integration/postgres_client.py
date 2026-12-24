@@ -165,7 +165,7 @@ class Persistent(Integration):
         # Killed before the database moved: the old gateway is still the owner.
         crash("reserved")
         self.assertEqual(sup.assess().state,"interrupted-recovery")
-        self.assertEqual(self.call("delta d1 0"),"ok 0 0")
+        self.assertEqual(self.call("delta d1 0"),"ok 0 0 0")
         # Killed afterwards: nobody can use the database until recovery runs again.
         crash("fenced")
         self.assertIn("StaleEpoch",self.send(self.issue(1)))

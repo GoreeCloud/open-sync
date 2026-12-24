@@ -44,7 +44,7 @@ SET search_path=pg_catalog,open_sync,pg_temp AS $$
 DECLARE result jsonb; item jsonb;
 BEGIN
     result:=open_sync.fenced_pull(e,a,d,app,p,c,pos,lim);
-    RETURN NEXT concat_ws('|','page',result->>'next_cursor',result->>'has_more');
+    RETURN NEXT concat_ws('|','page',result->>'next_cursor',result->>'has_more',result->>'start');
     FOR item IN SELECT value FROM jsonb_array_elements(result->'events') LOOP
         RETURN NEXT concat_ws('|','e',item->>'cursor',item->>'record',
             item->>'revision',item->>'schema',item->>'op',coalesce(item->>'payload','-'));
@@ -53,6 +53,18 @@ EXCEPTION
     WHEN insufficient_privilege THEN RETURN NEXT 'denied';
     WHEN invalid_parameter_value THEN RETURN NEXT 'cursor';
     WHEN SQLSTATE 'GC003' THEN RETURN NEXT 'stale';
+    WHEN serialization_failure OR deadlock_detected THEN RETURN NEXT 'retry';
+END $$;
+CREATE FUNCTION fixture_bridge.forget(e bigint,a text,d text,app text)
+RETURNS SETOF text LANGUAGE plpgsql SECURITY INVOKER
+SET search_path=pg_catalog,open_sync,pg_temp AS $$
+BEGIN
+    PERFORM open_sync.fenced_forget(e,a,d,app);
+    RETURN NEXT 'ok';
+EXCEPTION
+    WHEN insufficient_privilege THEN RETURN NEXT 'denied';
+    WHEN SQLSTATE 'GC003' THEN RETURN NEXT 'stale';
+    WHEN program_limit_exceeded THEN RETURN NEXT 'capacity';
     WHEN serialization_failure OR deadlock_detected THEN RETURN NEXT 'retry';
 END $$;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA fixture_bridge FROM PUBLIC;
