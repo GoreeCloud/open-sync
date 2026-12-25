@@ -1,8 +1,8 @@
 # Implemented features
 
-**Internal document revision:** rev.6
+**Internal document revision:** rev.7
 
-**Last edited:** 2026-12-24T18:26:10+00:00
+**Last edited:** 2026-12-25T00:49:29+00:00
 
 Everything here is an experimental reference, tested on Linux with synthetic people and disposable services. Nothing is released or deployed, and no real data should be used. Evidence is in the pull requests listed in the [change log](CHANGELOGS.md).
 
@@ -23,6 +23,8 @@ Everything here is an experimental reference, tested on Linux with synthetic peo
 **Forgetting replaced versions (experimental):** a collection keeps only the newest change of each record, so replacing the same records never fills it. A device that was away for any length of time still gets the current state, deletions included. Retry receipts are limited to each device's newest 256 and hold no content in PostgreSQL. A client notices when a current record is left out. See the [rules and limits](PROTOCOL.md#forgetting-replaced-versions).
 
 **Gateway program (experimental):** [`open-sync-gateway`](../gateway/README.md) joins storage, sign-in and approved devices, and serves devices over HTTP on a private local socket. People take turns, so one person's devices cannot hold up another's; see [fair turns](../gateway/README.md#fair-turns). Its launcher recovers first, hands over a new epoch, passes on new approvals to the database and the program, and stops the program when it is superseded. Tested end to end with the real client queue, a disposable database, a stand-in for Identity and GoreeShield, and a disposable HTTPS proxy, and with the disposable GoreeCloud Identity engine. Not deployed, and not ready for the public internet.
+
+**Limits for strangers (experimental):** the gateway decides by address, before it reads a request, who has to wait when it gets crowded. Addresses where somebody signed in lately keep places that strangers cannot take, and a new address has a limited number of tries. Tested with floods from one and from many addresses through a real HTTPS proxy on one computer. See the [rules and what they cannot do](../gateway/README.md#strangers).
 
 **Native PostgreSQL adapter (experimental):** [`adapters/postgres`](../adapters/postgres/README.md) implements the gateway storage contract through a native driver over a private local Unix-domain socket. It refuses over-privileged logins and non-durable servers, bounds every operation with one deadline, validates every response and never retries a write. The live contract and the persistent client scenarios run against a disposable database in the required postgres-contract check. Remote databases, TLS, production credentials, pooling, load and distributed fencing are not qualified.
 

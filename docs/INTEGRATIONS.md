@@ -1,8 +1,8 @@
 # Integrations
 
-**Internal document revision:** rev.6
+**Internal document revision:** rev.7
 
-**Last edited:** 2026-12-24T18:26:10+00:00
+**Last edited:** 2026-12-25T00:49:29+00:00
 
 What Open Sync connects to, and how far each connection is proven. "Tested" means disposable services and synthetic people only.
 
@@ -24,7 +24,7 @@ The missing integrations block Anchor status.
 | Component | Used for | State |
 | --- | --- | --- |
 | PostgreSQL | Stores synchronized state | Tested over a private local socket. Remote databases are not. See the [adapter](../adapters/postgres/README.md) |
-| Caddy 2.11.9 | HTTPS in front of the gateway | Tested with the [settings provided](../gateway/README.md#https-proxy). Any proxy that collects whole requests should work, but only Caddy was tested |
+| Caddy 2.11.9 | HTTPS in front of the gateway | Tested with the [settings provided](../gateway/README.md#https-proxy). Any proxy that names each request's address and collects whole answers should work, but only Caddy was tested |
 | SQLite | Offline queue on a device, recovery ledger and witness | Tested through Python's standard library. See the [reference](../storage/sqlite/README.md) |
 
 Rust libraries are pinned in the lockfile of each crate. The core crate has none.

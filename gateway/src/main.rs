@@ -9,6 +9,7 @@ mod private_json;
 mod server;
 mod service;
 mod turns;
+mod visitors;
 mod wire;
 
 use config::Config;
@@ -27,6 +28,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
+use visitors::Caller;
 
 /// The launcher gives up after 30 seconds without an answer, and it may have to
 /// wait for one request: six answers from Identity and GoreeShield, with three
@@ -212,8 +214,13 @@ fn obey(endpoint: &mut Option<Endpoint>, service: Running) -> Result<(), Stop> {
                     std::thread::spawn(move || {
                         if let Some(endpoint) = endpoint {
                             endpoint.serve(move |body| {
-                                let answer = door.ask(wire::parse(body)?);
-                                Some(answer.unwrap_or_else(|_| std::process::exit(70)))
+                                let Some(request) = wire::parse(body) else {
+                                    return (None, Caller::Stranger);
+                                };
+                                let done = door.ask(request);
+                                let (answer, caller) =
+                                    done.unwrap_or_else(|_| std::process::exit(70));
+                                (Some(answer), caller)
                             });
                         }
                     });
