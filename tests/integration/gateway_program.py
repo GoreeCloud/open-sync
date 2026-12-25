@@ -40,19 +40,29 @@ def sql(query):
                   "-d","opensync_fixture",input=query)
 
 class Http(http.client.HTTPConnection):
-    """HTTP over a Unix socket, with TLS inside for the proxy."""
-    def __init__(self,path,tls=None,wait=20):
+    """HTTP over a Unix socket."""
+    def __init__(self,path,wait=20):
         super().__init__("gateway.test",timeout=wait)
-        self.path,self.tls=str(path),tls
+        self.path=str(path)
     def connect(self):
         s=socket.socket(socket.AF_UNIX)
         s.settimeout(self.timeout)
         s.connect(self.path)
-        self.sock=self.tls.wrap_socket(s,server_hostname="gateway.test") if self.tls else s
+        self.sock=s
+
+class Https(http.client.HTTPConnection):
+    """One client of the proxy, with an address of its own."""
+    def __init__(self,proxy,address,wait):
+        super().__init__("gateway.test",timeout=wait)
+        self.proxy,self.address=proxy,address
+    def connect(self):
+        s=socket.create_connection(("127.0.0.1",self.proxy.port),self.timeout,(self.address,0))
+        self.sock=self.proxy.tls.wrap_socket(s,server_hostname="gateway.test")
 
 class Proxy:
-    """Caddy with the documented settings. It has no network, only two sockets."""
-    def __init__(self,test):
+    """Caddy with the documented settings, on a port of this computer only. Every
+    address that starts with 127 is this computer, so each client can have its own."""
+    def __init__(self,test,log=True):
         self.folder=test.root/"proxy"
         self.folder.mkdir(mode=0o700)
         cert,key=self.folder/"cert.pem",self.folder/"key.pem"
@@ -60,6 +70,9 @@ class Proxy:
             "-subj","/CN=gateway.test","-addext","subjectAltName=DNS:gateway.test","-addext","basicConstraints=critical,CA:FALSE",
             "-keyout",str(key),"-out",str(cert)],check=True,capture_output=True)
         shutil.copy(ROOT/"gateway"/"open-sync.caddy",self.folder)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1",0))
+            self.port=s.getsockname()[1]
         (self.folder/"Caddyfile").write_text("""{
             admin off
             auto_https disable_redirects
@@ -72,22 +85,26 @@ class Proxy:
                 }
             }
         }
-        https://gateway.test {
-            bind unix//proxy/proxy.sock
+        https://gateway.test:PORT {
+            bind 127.0.0.1
             tls /proxy/cert.pem /proxy/key.pem
-            log
+            LOG
             import /proxy/open-sync.caddy /run/open-sync/gateway.sock
         }
-        """)
+        """.replace("PORT",str(self.port)).replace("LOG","log" if log else ""))
         self.name="open-sync-fixture-proxy-"+os.urandom(8).hex()
         test.addCleanup(subprocess.run,["docker","rm","-f","-v",self.name],capture_output=True)
-        docker("run","-d","--pull","never","--name",self.name,"--network","none","--memory","512m","--pids-limit","128",
+        docker("run","-d","--pull","never","--name",self.name,"--network","host","--memory","256m","--pids-limit","128",
             "--read-only","--cap-drop","ALL","--cap-add","NET_BIND_SERVICE","--security-opt","no-new-privileges",
             "--user",f"{os.getuid()}:{os.getgid()}","-e","XDG_DATA_HOME=/tmp","-e","XDG_CONFIG_HOME=/tmp","--tmpfs","/tmp",
             "-v",f"{self.folder}:/proxy","-v",f"{test.endpoint.parent}:/run/open-sync",
             CADDY,"caddy","run","--config","/proxy/Caddyfile","--adapter","caddyfile")
-        self.path,self.tls=self.folder/"proxy.sock",ssl.create_default_context(cafile=str(cert))
-        test.eventually(self.path.is_socket)
+        self.tls=ssl.create_default_context(cafile=str(cert))
+        test.eventually(self.listens)
+    def listens(self):
+        with socket.socket() as s:return s.connect_ex(("127.0.0.1",self.port))==0
+    def link(self,address="127.0.0.1",wait=20):
+        return Https(self,address,wait)
     def logs(self):
         p=subprocess.run(["docker","logs",self.name],check=True,capture_output=True,text=True,timeout=20)
         return p.stdout+p.stderr
@@ -110,12 +127,12 @@ class Device:
         self.test,self.person,self.name=test,person,name
         self.secret=os.urandom(32).hex()
         self.digest=hashlib.sha256(bytes.fromhex(self.secret)).hexdigest()
-        self.token=None
+        self.token,self.address=None,"127.0.0.1"
     def sign_in(self):
         self.token=self.test.identity.ask("token","subject-"+self.person)
         return self
     def ask(self,ask,**change):
-        return self.test.send({"token":self.token,"device":self.name,"secret":self.secret,"ask":ask,**change})
+        return self.test.send({"token":self.token,"device":self.name,"secret":self.secret,"ask":ask,**change},self.address)
     def epoch(self):
         return self.ask("epoch")["ok"]["epoch"]
     def read(self):
@@ -280,10 +297,9 @@ class Program(unittest.TestCase):
     def ledger_epoch(self):
         return self.supervise("devices")[1]["epoch"]
 
-    def post(self,body,address="/v1",kind="application/json",proxy=None):
+    def post(self,body,address="/v1",kind="application/json",source="127.0.0.1"):
         """(status, answer) for one request, through the proxy if there is one."""
-        proxy=self.proxy if proxy is None else proxy
-        link=Http(proxy.path,proxy.tls) if proxy else Http(self.endpoint)
+        link=self.proxy.link(source) if self.proxy else Http(self.endpoint)
         try:
             link.request("POST",address,body,{"Content-Type":kind})
             answer=link.getresponse()
@@ -298,8 +314,12 @@ class Program(unittest.TestCase):
             got=b""
             while part:=s.recv(1<<20):got+=part
         return got
-    def send(self,request):
-        status,answer=self.post(json.dumps(request))
+    def flood_once(self,body,source="127.0.0.1"):
+        """The status, or None if the request was cut off while it was sent."""
+        try:return self.post(body,source=source)[0]
+        except (OSError,http.client.HTTPException):return None
+    def send(self,request,source="127.0.0.1"):
+        status,answer=self.post(json.dumps(request),source=source)
         self.assertEqual(status,200)
         return json.loads(answer)
     def unreachable(self):
@@ -489,7 +509,7 @@ class Program(unittest.TestCase):
         def gone():
             try:self.get(link)
             except ConnectionRefusedError:return True
-        self.eventually(gone,5)
+        self.eventually(gone)
         for wrong in (("remove-device","--account",account,"--device","two words"),(*add[:-1],"only-one")):
             p=subprocess.run([sys.executable,"-B",str(STORAGE/"recovery_supervisor.py"),wrong[0],*self.options(),
                 "--operator-program",PROGRAMS+"/open-sync-operator","--operator-config",str(self.operators),*wrong[1:]],
@@ -859,11 +879,11 @@ class Program(unittest.TestCase):
         self.assertTrue(self.raw(b"nonsense\r\n\r\n").startswith(b"HTTP/1.1 400 "))
         big=phone.read()==[] and phone.write("big",body=os.urandom(64*1024))
         self.assertIn("ok",big)
-        # Sixteen unfinished requests take every place, for ten seconds at most.
-        with self.unfinished(Http,self.endpoint,16):
+        # Unfinished requests of other programs here leave room for this one.
+        with self.unfinished([Http(self.endpoint) for _ in range(20)]):
             start=time.monotonic()
             self.assertEqual(phone.epoch(),self.epoch)
-            self.assertLess(time.monotonic()-start,14)
+            self.assertLess(time.monotonic()-start,3)
 
     def test_nobody_can_use_up_the_turns_of_others(self):
         for device in (self.phone,self.laptop,self.blair):self.approve(device)
@@ -899,9 +919,8 @@ class Program(unittest.TestCase):
         self.assertEqual(phone.epoch(),self.epoch)
 
     @contextlib.contextmanager
-    def unfinished(self,kind,path,count,tls=None):
+    def unfinished(self,links):
         """Clients that announce a request and then stop sending."""
-        links=[kind(path,tls) for _ in range(count)]
         try:
             for link in links:
                 link.putrequest("POST","/v1")
@@ -935,25 +954,20 @@ class Program(unittest.TestCase):
         # Refusals arrive unchanged, and what the gateway never sees has another status.
         self.assertEqual(laptop.ask("epoch",secret=phone.secret),{"error":"unauthenticated"})
         self.assertEqual(self.post(b"{}"),(400,b'{"error":"malformed"}'))
-        self.assertEqual(self.post(b"x"*2_990_000)[0],413)
-        # The proxy refuses anything larger by its announced size alone.
-        link=Http(self.proxy.path,self.proxy.tls)
-        link.putrequest("POST","/v1")
-        link.putheader("Content-Length","3000001")
-        link.endheaders()
-        self.assertEqual(link.getresponse().status,413)
-        link.close()
+        # Anything larger is refused before it is sent in full, so some clients
+        # only see that the connection ends.
+        for size in (2_990_000,3_000_001):self.assertIn(self.flood_once(b"x"*size),(413,None))
 
-        # Slow devices wait at the proxy, not in the gateway's few places.
+        # Slow devices of one home do not hold up the others there.
         def prompt(seconds):
             start=time.monotonic()
             self.assertEqual(phone.epoch(),self.epoch)
             self.assertLess(time.monotonic()-start,seconds)
-        with self.unfinished(Http,self.proxy.path,40,self.proxy.tls):
+        with self.unfinished([self.proxy.link() for _ in range(20)]):
             for _ in range(5):prompt(3)
         some={"pull":{"collection":SCOPE,"limit":8}}
         request=json.dumps({"token":laptop.token,"device":"laptop","secret":laptop.secret,"ask":some})
-        readers=[Http(self.proxy.path,self.proxy.tls) for _ in range(24)]
+        readers=[self.proxy.link() for _ in range(24)]
         waits=[]
         try:
             for link in readers:
@@ -979,6 +993,69 @@ class Program(unittest.TestCase):
         self.assertIn('"uri":"/v1"',logs)
         for secret in (phone.token,phone.secret,laptop.token,laptop.secret,changes[0]["op"]["put"][:40],"r31"):
             self.assertNotIn(secret,logs)
+
+    def test_a_flood_of_strangers_does_not_stop_a_family(self):
+        for device in (self.phone,self.laptop,self.blair):self.approve(device)
+        self.proxy=Proxy(self,log=False)
+        first=self.serve()
+        phone,laptop,blair=(d.sign_in() for d in (self.phone,self.laptop,self.blair))
+        phone.address,laptop.address,blair.address="127.0.1.1","127.0.1.2","127.0.1.3"
+        self.assertEqual(phone.epoch(),self.epoch)
+
+        # One stranger sends everything there is, from one address, as fast as possible.
+        guess={"token":"x"*3000,"device":"phone","secret":"0"*64,"ask":"epoch"}
+        large=json.dumps({**guess,"ask":{"push":{"collection":SCOPE,"epoch":1,"changes":[
+            {"id":f"m{i}","record":"r","base":0,"schema":1,"op":{"put":"A"*87380}} for i in range(32)]}}}).encode()
+        kinds=[json.dumps(guess).encode(),large,b"{"*2_800_000,b"nonsense"]
+        stop,seen,lock=threading.Event(),{},threading.Lock()
+        def flood(source,body):
+            while not stop.is_set():
+                status=self.flood_once(body,source)
+                with lock:seen[status]=seen.get(status,0)+1
+        def during(sources,check):
+            stop.clear();seen.clear()
+            threads=[threading.Thread(target=flood,args=(s,b)) for s in sources for b in kinds]
+            for t in threads:t.start()
+            try:
+                time.sleep(1)
+                return check()
+            finally:
+                stop.set()
+                for t in threads:t.join(40)
+        def family(*devices):
+            waits=[]
+            for device in devices*5:
+                start=time.monotonic()
+                self.assertEqual(device.epoch(),self.epoch)
+                waits.append(time.monotonic()-start)
+            return max(waits)
+        # The laptop and Blair are new at their addresses, and get in as well.
+        self.assertLess(during(["127.0.2.1"]*3,lambda:family(phone,laptop,blair)),3)
+        self.assertGreater(seen.get(429,0),seen.get(200,0)+seen.get(400,0),seen)
+        self.assertLessEqual(seen.get(200,0)+seen.get(400,0),60,seen)
+        # One stranger who is slow on purpose leaves room for another new address.
+        with self.unfinished([self.proxy.link("127.0.5.1") for _ in range(20)]):
+            self.assertEqual(self.post(kinds[0],source="127.0.5.2"),(200,b'{"error":"unauthenticated"}'))
+        # From many addresses at once, whoever has been here keeps their places.
+        crowd=[f"127.0.3.{n}" for n in range(1,13)]
+        self.assertLess(during(crowd,lambda:family(phone,laptop,blair)),3)
+        # Slow ones from yet other addresses take every place there is for strangers.
+        with self.unfinished([self.proxy.link(f"127.0.6.{n}") for n in range(1,13)]):
+            self.assertLess(family(phone),3)
+            self.assertEqual(self.post(kinds[0],source="127.0.4.1"),(503,b'{"error":"crowded"}'))
+            self.assertLess(family(laptop,blair),3)
+        self.eventually(lambda:self.post(kinds[0],source="127.0.4.1")[0]==200)
+        # The proxy wrote nothing down, not even while the gateway was stopped.
+        written=self.proxy.logs()
+        first.terminate()
+        self.assertEqual(self.ended(first),("stopped",0))
+        during(["127.0.2.1"],lambda:time.sleep(2))
+        self.assertGreater(seen.get(502,0),100,seen)
+        self.assertLessEqual(set(seen),{502,None})
+        self.assertEqual(self.proxy.logs(),written)
+        # After a restart nobody is known. A family gets in when a place is free.
+        self.serve()
+        self.assertEqual(phone.epoch(),self.epoch)
 
 if __name__=="__main__":
     unittest.main(verbosity=2)

@@ -4,17 +4,22 @@
 #       import /etc/caddy/open-sync.caddy /run/open-sync/gateway.sock
 #   }
 #
-# Whole requests and answers are collected here, so that a slow device never
-# occupies one of the gateway's few connections. The sizes cover its largest
-# request and answer.
+# Requests are passed on as they arrive, with the address they came from, so
+# that the gateway can turn a crowd away before anything piles up here. Answers
+# are collected, so that a slow reader never occupies a place in the gateway.
+# The sizes cover its largest request and answer.
 request_body {
 	max_size 3MB
 }
 reverse_proxy unix/{args[0]} {
-	request_buffers 3MB
 	response_buffers 10MB
 	transport http {
 		dial_timeout 5s
 		response_header_timeout 60s
 	}
+}
+# Without this part, each request to a stopped gateway would add a line to
+# Caddy's log, and strangers could fill the disk.
+handle_errors {
+	respond "{err.status_code}" {err.status_code}
 }

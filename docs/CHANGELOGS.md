@@ -1,13 +1,14 @@
 # Change log
 
-**Internal document revision:** rev.6
+**Internal document revision:** rev.7
 
-**Last edited:** 2026-12-24T18:26:10+00:00
+**Last edited:** 2026-12-25T00:49:29+00:00
 
 There is no release yet, so changes are listed by the day they were merged, newest first. No version numbers, no upgrade path: every database and ledger so far was disposable.
 
 ## Breaking changes
 
+- **Limits for strangers, December 24, 2026:** `open-sync.caddy` no longer collects requests, and a proxy must name the address of each request in `X-Forwarded-For`. A client must handle the statuses 429 and 503 with `Retry-After`.
 - **Deletion after a withdrawal, December 24, 2026:** the gateway's configuration needs a `withdrawals` section with its own Identity client, and GoreeShield must list that client. The recovery ledger and its witness have format 5; there is no upgrade.
 - **Deletion, December 24, 2026:** the database, the recovery ledger with its witness (format 4) and the client queue (version 7) keep where a collection was deleted. Only the client queue upgrades by itself. A client must read `start` in every `pull` answer.
 - **Operator sign-in, December 23, 2026:** `approve-device`, `remove-device` and `release` open a sign-in page instead of reading a token. Standard input is read only with `--operator-token-stdin`. The operator configuration needs a `sign_in` section.
@@ -18,7 +19,9 @@ There is no release yet, so changes are listed by the day they were merged, newe
 
 ## 2026-12-24
 
-- Delete a person's data for an app 30 days after they withdrew consent
+- Keep strangers from using up the gateway's places, by address and before a request is read
+- Keep a stopped gateway from filling the proxy's log
+- Delete a person's data for an app 30 days after they withdrew consent ([#52](https://github.com/GoreeCloud/open-sync/pull/52))
 - Let a person delete everything they keep for an app, on every device, so that no old backup brings it back ([#51](https://github.com/GoreeCloud/open-sync/pull/51))
 - Record conflicts of records that were changed more than 2,048 times ([#51](https://github.com/GoreeCloud/open-sync/pull/51))
 

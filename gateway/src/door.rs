@@ -4,6 +4,7 @@
 //! caller may do anything is decided afterwards, with a live sign-in.
 use crate::service::{Handover, Refused, Service};
 use crate::turns::{NoTurn, Turns};
+use crate::visitors::Caller;
 use crate::wire::Request;
 use open_sync_core::gateway::StorageBackend;
 use open_sync_identity::{Clock, Enrollments, IdentityProvider, ProgramSignIn};
@@ -72,8 +73,9 @@ impl<B: StorageBackend, P: IdentityProvider + ProgramSignIn, C: Clock> Door<B, P
     }
 
     // --- Clients ------------------------------------------------------------
-    /// Fails only when an earlier request failed half-way.
-    pub fn ask(&self, request: Request) -> Result<Value, NoTurn> {
+    /// The answer, and who asked. Fails only when an earlier request failed
+    /// half-way.
+    pub fn ask(&self, request: Request) -> Result<(Value, Caller), NoTurn> {
         let (device, secret) = (
             &request.credentials.device,
             &request.credentials.device_secret,
@@ -87,13 +89,24 @@ impl<B: StorageBackend, P: IdentityProvider + ProgramSignIn, C: Clock> Door<B, P
         // Costs strangers no one's turn and Identity no question.
         let Some(account) = account else {
             self.strangers.fetch_add(1, Ordering::Relaxed);
-            return Ok(json!({"error": "unauthenticated"}));
+            return Ok((json!({"error": "unauthenticated"}), Caller::Stranger));
         };
         match self.turns.client(&account, device) {
-            Ok(mut turn) => Ok(turn.answer(request)),
+            Ok(mut turn) => {
+                let answer = turn.answer(request);
+                // Only an answer that needed a valid sign-in proves a person.
+                let signed_in = answer.get("ok").is_some();
+                let caller = if signed_in {
+                    Caller::Person
+                } else {
+                    Caller::Device
+                };
+                Ok((answer, caller))
+            }
             Err(NoTurn::Busy) => {
                 self.busy.fetch_add(1, Ordering::Relaxed);
-                Ok(json!({"error": "busy", "retry_after": RETRY_AFTER}))
+                let busy = json!({"error": "busy", "retry_after": RETRY_AFTER});
+                Ok((busy, Caller::Device))
             }
             Err(broken) => Err(broken),
         }
@@ -120,7 +133,8 @@ mod tests {
     #[test]
     fn only_an_approved_device_gets_a_turn() {
         let door = Door::new(service());
-        let refused = json!({"error": "unauthenticated"});
+        let refused = (json!({"error": "unauthenticated"}), Caller::Stranger);
+        let signed_out = (refused.0.clone(), Caller::Device);
         let counts = |door: &Door<_, _, _>| door.status().unwrap()["refusals"].clone();
         // Nobody is known before the launcher has handed over.
         assert_eq!(door.ask(ask("d1", 0)).unwrap(), refused);
@@ -130,7 +144,7 @@ mod tests {
         }
         assert_eq!(counts(&door), json!({"stranger": 4}));
         // The device is known, so its token was looked at.
-        assert_eq!(door.ask(ask("d1", 0)).unwrap(), refused);
+        assert_eq!(door.ask(ask("d1", 0)).unwrap(), signed_out);
         assert_eq!(counts(&door)["stranger"], 4);
         assert_eq!(counts(&door).as_object().unwrap().len(), 2);
         // A device approved later is known at once; a refused update changes nothing.
@@ -152,7 +166,7 @@ mod tests {
             // One more may wait. It finishes once the first turn is over.
             let waiting = scope.spawn(|| door.ask(ask("d1", 0)));
             let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            let busy = json!({"error": "busy", "retry_after": 1});
+            let busy = (json!({"error": "busy", "retry_after": 1}), Caller::Device);
             while !waiting.is_finished() && door.turns.waiting() == 0 {
                 assert!(std::time::Instant::now() < end);
                 std::thread::sleep(std::time::Duration::from_millis(1));

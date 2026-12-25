@@ -1,8 +1,8 @@
 # Open Sync gateway program
 
-**Internal document revision:** rev.10
+**Internal document revision:** rev.11
 
-**Last edited:** 2026-12-24T18:26:10+00:00
+**Last edited:** 2026-12-25T00:49:29+00:00
 
 `open-sync-gateway` joins the [PostgreSQL adapter](../adapters/postgres/README.md), the [Identity adapter](../adapters/identity/README.md) and the core gateway into one program. It speaks HTTP on a private Unix socket. Devices elsewhere reach it through an [HTTPS proxy](#https-proxy). It is experimental, tested with synthetic people and disposable services, and not deployed.
 
@@ -96,11 +96,12 @@ Send `POST /v1` with `Content-Type: application/json`. One connection carries on
 
 The token and the secret belong in the body only, because proxies log addresses and headers. A request with anything after `/v1` is refused.
 
-**Status 200** means that the gateway answered. The answer holds `ok` or `error`. **Any other status**, or none, means that the request was not understood or did not arrive:
+**Status 200** means that the gateway answered. The answer holds `ok` or `error`. **Any other status**, or none, means that the request was not understood or did not arrive. If the connection ends while a large request is still being sent, wait and try again in the same way:
 
 | Status | Meaning |
 | --- | --- |
 | 400, 404, 405, 413, 415, 431 | Wrong address, method, type, size or content. Do not repeat it |
+| 429, 503 with `Retry-After` | [Too crowded](#strangers). The request was not read. Wait that many seconds and send it again |
 | 408, 502, 503, 504 | Too slow, or the gateway is not running. Try again later. Treat a `push` like `uncertain` |
 
 | `ask` | Answer in `ok` |
@@ -147,7 +148,27 @@ Requests are served one at a time, and people take turns.
 - **How many can wait:** two requests for each device and four for each person, counting the one being served. More are refused as `busy`.
 - **Strangers:** a request without the secret of an approved device is refused at once. It takes no turn, and Identity is not asked about it.
 
-There is no limit on requests per minute, so a device that is catching up is never slowed down while nobody else is waiting. These rules protect people from each other's devices. They do not protect the program from a flood by strangers; that is the proxy's job.
+There is no limit on requests per minute, so a device that is catching up is never slowed down while nobody else is waiting. These rules protect people from each other's devices. The next ones protect everyone from strangers.
+
+## Strangers
+
+Whoever has no approved device can still send requests. So the program first looks at the address a request comes from, before it reads anything. An address never lets anyone in; it only decides who waits when it gets crowded.
+
+| Address | Places for requests at the same time | Time to send one |
+| --- | --- | --- |
+| Known: somebody signed in from it within the last seven days | 24 for each, 40 together | 60 seconds |
+| New | 4 for each, 8 together | 20 seconds |
+
+- **Known addresses keep their places.** Strangers elsewhere cannot take them, however many they are.
+- **Wasted requests:** a new address has 30 tries, and one more every two seconds. A request that makes no sense, or comes without an approved device, uses one up. An approved device uses up none, not even with an old sign-in.
+- **What counts as one address:** one IPv4 address, or one IPv6 network (/64), which is what one home usually has.
+- **Memory only.** Addresses are never written down, and a restart forgets them.
+
+**What this cannot do**
+
+- People at the same address share its places. A stranger in the same home, or behind the same mobile provider address, can slow them down.
+- During a flood from many addresses, a device at a new address may have to try for a while. After a restart, every address is new.
+- Connections that send nothing stay at the proxy. It has no limit for them here.
 
 ## HTTPS proxy
 
@@ -167,14 +188,15 @@ sync.example.invalid {
 }
 ```
 
-- **Keep the buffers.** The proxy collects each whole request and answer. Without that, a few slow devices could occupy every place in the gateway.
+- **The proxy must name the address** a request comes from, as the last entry of `X-Forwarded-For`. Caddy does. Without it, everyone counts as one local program, and strangers can take the places of the family.
+- **Requests are passed on as they arrive.** Do not collect them in the proxy: a stranger could then fill its memory before the gateway has seen anything. Answers are collected, so that a slow reader never holds a place in the gateway.
 - **Keep the timeouts.** Caddy itself waits for slow senders without a limit.
-- **Logs:** Caddy's access log shows addresses, headers and sizes, never tokens or content.
-- **Not ready for the public internet.** There is no limit per address yet, and each waiting request can use up to 3 MB in the proxy, and each answer up to 10 MB.
+- **Logs:** the settings write nothing for each request, not even while the gateway is stopped, so a flood cannot fill the disk. If you switch on Caddy's access log, it shows addresses, headers and sizes, never tokens or content. Limit its size then.
+- **Not deployed.** These rules were tested on one computer with made-up addresses. Before anything is reachable from the internet, the server itself needs a limit for open connections.
 
 ## Limits
 
-- **Requests are served one at a time**, and each waits for Identity, GoreeShield and the database. If GoreeShield is down, nobody can sync. Sixteen connections are open at most and the next ones wait in line. A request must arrive within ten seconds, and its answer must be read within another ten.
+- **Requests are served one at a time**, and each waits for Identity, GoreeShield and the database. If GoreeShield is down, nobody can sync. Sixteen are prepared at the same time, and together they use at most about 140 MB. An answer must be read within ten seconds.
 - **Local only.** There is no network listener. HTTPS needs the proxy.
 - **The 30 days need every part to work.** If Identity or GoreeShield is unreachable for longer, the data stays that much longer. An app that is no longer in `purposes` cannot be asked about, so delete its data before removing it there.
 - **One process issues and admits a recovery,** so the signature between them adds no protection here.
