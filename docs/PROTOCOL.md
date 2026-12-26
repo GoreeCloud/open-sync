@@ -1,8 +1,8 @@
 # Experimental v1 protocol model
 
-**Internal document revision:** rev.3
+**Internal document revision:** rev.4
 
-**Last edited:** 2026-12-24T18:26:10+00:00
+**Last edited:** 2026-12-26T17:04:20+00:00
 
 This repository contains an in-memory synthetic reference engine, not a production sync service. The trusted synthetic principal is a test input; it is not an identity or authentication mechanism.
 
@@ -49,6 +49,15 @@ Recovery ledger candidate: stop old writers, read independent current floor, con
 Witnessed recovery candidate: explicitly provision a separate epoch/snapshot-digest witness; require exact ledger and witness agreement before reading or reserving. Commit witness before final ledger commit under ordered transactions. Any mismatch, missing state or interrupted cross-store commit closes recovery; never auto-repair. The witness digest is an unkeyed integrity comparison against a separately retained trusted reference, not authenticated provenance. Both stores rolling back together cannot be detected by this reference.
 
 Synthetic recovery admission candidate: issue fresh instance/floor-bound challenge, authenticate current witnessed snapshot with domain-separated HMAC-SHA-256, consume challenge on admission attempt, verify exact current witnessed state under ordered locks, consume admitted epoch before local reconciliation and close gateway on failure. An obsolete authenticated snapshot is not sufficient. This is an in-process reference with injected synthetic key, not a network protocol, Rust verifier, production identity/consent assertion or distributed fence.
+
+## Locked content
+
+The server is meant to store only what it cannot read. An app locks each value on the device with the [sealing library](../sealing/README.md), before it is put into the queue.
+
+- **The server checks the form,** not the content, and refuses anything else as `not_locked`. Apps that lock in another way, such as a vault, are listed in the gateway's configuration.
+- **A value belongs to one revision,** the one after its `base`. After a conflict, the app locks the content again.
+- **A retry** sends exactly the same bytes, so the queue keeps the locked value.
+- **Deletions** and all names stay visible to the server.
 
 ## Forgetting replaced versions
 

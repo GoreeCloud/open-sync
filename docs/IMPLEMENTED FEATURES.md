@@ -1,8 +1,8 @@
 # Implemented features
 
-**Internal document revision:** rev.8
+**Internal document revision:** rev.9
 
-**Last edited:** 2026-12-26T16:35:51+00:00
+**Last edited:** 2026-12-26T17:04:20+00:00
 
 Everything here is an experimental reference, tested on Linux with synthetic people and disposable services. Nothing is released or deployed, and no real data should be used. Evidence is in the pull requests listed in the [change log](CHANGELOGS.md).
 
@@ -26,7 +26,7 @@ Everything here is an experimental reference, tested on Linux with synthetic peo
 
 **Limits for strangers (experimental):** the gateway decides by address, before it reads a request, who has to wait when it gets crowded. Addresses where somebody signed in lately keep places that strangers cannot take, and a new address has a limited number of tries. Tested with floods from one and from many addresses through a real HTTPS proxy on one computer. See the [rules and what they cannot do](../gateway/README.md#strangers).
 
-**Locking on the device (experimental library):** [`sealing`](../sealing/README.md) locks a value for exactly one app, record and version with a key that comes from the person's sync code. The server never sees code or key. A second implementation with another library gives exactly the same results. No app uses it yet, and the server still accepts content that is not locked.
+**Locking on the device (experimental library):** [`sealing`](../sealing/README.md) locks a value for exactly one app, record and version with a key that comes from the person's sync code. The server never sees code or key. A second implementation with another library gives exactly the same results. The gateway refuses content without this form, except from apps that are listed because they lock it in another way. An end-to-end test found nothing readable in the database. No app uses the library yet.
 
 **Native PostgreSQL adapter (experimental):** [`adapters/postgres`](../adapters/postgres/README.md) implements the gateway storage contract through a native driver over a private local Unix-domain socket. It refuses over-privileged logins and non-durable servers, bounds every operation with one deadline, validates every response and never retries a write. The live contract and the persistent client scenarios run against a disposable database in the required postgres-contract check. Remote databases, TLS, production credentials, pooling, load and distributed fencing are not qualified.
 

@@ -70,6 +70,7 @@ pub struct Refused(pub &'static str);
 pub struct Service<B: StorageBackend, P: IdentityProvider + ProgramSignIn, C: Clock> {
     gateway: AuthenticatedGateway<B, IdentityAuthenticator<P, C>>,
     withdrawals: Withdrawals<P, C>,
+    locked_by_app: BTreeSet<String>,
     instance: String,
     epoch: u64,
     granted: Granted,
@@ -84,6 +85,7 @@ impl<B: StorageBackend, P: IdentityProvider + ProgramSignIn, C: Clock> Service<B
         backend: B,
         checks: IdentityAuthenticator<P, C>,
         withdrawals: Withdrawals<P, C>,
+        locked_by_app: BTreeSet<String>,
         instance: &str,
         floor: u64,
     ) -> Result<Self, GatewayError> {
@@ -91,6 +93,7 @@ impl<B: StorageBackend, P: IdentityProvider + ProgramSignIn, C: Clock> Service<B
         Ok(Self {
             gateway: AuthenticatedGateway::new(gateway, checks),
             withdrawals,
+            locked_by_app,
             instance: instance.into(),
             epoch: 0,
             granted: Granted::new(),
@@ -201,6 +204,19 @@ impl<B: StorageBackend, P: IdentityProvider + ProgramSignIn, C: Clock> Service<B
 
     pub fn answer(&mut self, request: Request) -> Value {
         let (given, ask) = (request.credentials, request.ask);
+        // An app that forgot to lock its content must not leave it here.
+        if let Ask::Push {
+            collection,
+            changes,
+            ..
+        } = &ask
+        {
+            let elsewhere = self.locked_by_app.contains(collection.app());
+            if !elsewhere && !changes.iter().all(|change| change.is_locked()) {
+                *self.refusals.entry("not_locked").or_default() += 1;
+                return json!({"error": "not_locked"});
+            }
+        }
         let g = &mut self.gateway;
         let result = match ask {
             Ask::Epoch => g.epoch(&given).map(|epoch| json!({"epoch": epoch})),
@@ -379,7 +395,8 @@ pub mod tests {
         let (theirs, scope) = ("shield-api", "shield.consent.read");
         let consent = Consent::new(&policy, theirs, scope, purposes, Box::new(Nobody)).unwrap();
         let checks = IdentityAuthenticator::new(policy, consent, Nobody, SystemClock::default());
-        Service::new(engine, checks, withdrawals, "home", 4).unwrap()
+        let vault = [String::from("vault")].into();
+        Service::new(engine, checks, withdrawals, vault, "home", 4).unwrap()
     }
     pub fn handover(epoch: u64, devices: &[(&str, &str)]) -> Handover {
         let rows: Vec<_> = devices
@@ -433,6 +450,48 @@ pub mod tests {
         s.open(&handover(5, &[("d1", "x")])).unwrap();
         assert_eq!(s.status()["open"], true);
         assert!(s.open(&handover(6, &[("d1", "x")])).is_err());
+    }
+
+    #[test]
+    fn content_that_is_not_locked_goes_no_further() {
+        let mut s = service();
+        s.open(&handover(5, &[("d1", "x")])).unwrap();
+        let mut ask = |app: &str, ops: Value| {
+            let changes: Vec<_> = ops
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|op| json!({"id": "m", "record": "r", "base": 0, "schema": 1, "op": op}))
+                .collect();
+            let line = json!({"token": "t", "device": "d1", "secret": "00".repeat(32),
+                "ask": {"push": {"collection": {"app": app, "profile": "main", "name": "x"},
+                    "epoch": 5, "changes": changes}}});
+            let request = crate::wire::parse(line.to_string().as_bytes()).unwrap();
+            s.answer(request)["error"].as_str().unwrap().to_owned()
+        };
+        let put = |bytes: &[u8]| json!({"put": STANDARD.encode(bytes)});
+        let mut locked = b"GCSYNC\x01\x01".to_vec();
+        locked.resize(48 + 256 + 16, 7);
+        let (locked, open) = (put(&locked), put(br#"{"theme":"dark"}"#));
+        // Whoever gets past this check is asked to sign in.
+        for ops in [
+            json!([locked]),
+            json!(["delete"]),
+            json!([locked, "delete", locked]),
+        ] {
+            assert_eq!(ask("app", ops), "unauthenticated");
+        }
+        for ops in [
+            json!([open]),
+            json!([locked, open]),
+            json!([open, "delete"]),
+            json!([put(b"")]),
+        ] {
+            assert_eq!(ask("app", ops), "not_locked");
+        }
+        assert_eq!(ask("vault", json!([open])), "unauthenticated");
+        assert_eq!(ask("vault2", json!([open])), "not_locked");
+        assert_eq!(s.status()["refusals"]["not_locked"], 5);
     }
 
     #[test]

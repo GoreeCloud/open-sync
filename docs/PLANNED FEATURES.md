@@ -1,8 +1,8 @@
 # Planned features
 
-**Internal document revision:** rev.8
+**Internal document revision:** rev.9
 
-**Last edited:** 2026-12-26T16:35:51+00:00
+**Last edited:** 2026-12-26T17:04:20+00:00
 
 Nothing here is finished. Parts of the later list exist as tested references; see [implemented features](IMPLEMENTED%20FEATURES.md).
 
@@ -10,7 +10,7 @@ Nothing here is finished. Parts of the later list exist as tested references; se
 
 | Feature | Needs first | Done when |
 | --- | --- | --- |
-| Encryption by the device | The [sealing library](../sealing/README.md), which exists | The server refuses content that is not locked, and a person can change their code without losing anything, shown by tests |
+| Changing the sync code | The [sealing library](../sealing/README.md), which exists | A person can change their code without losing anything, also after an interruption and with devices that were away, shown by tests |
 | First client library | The items above | A real app passes the shared conformance tests offline and online |
 
 ## Later

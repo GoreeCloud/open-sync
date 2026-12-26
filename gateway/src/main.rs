@@ -153,8 +153,15 @@ fn prepare() -> Result<(Endpoint, Running), Stop> {
         AdmissionError::PrivilegedLogin => wrong("the database login is over-privileged"),
         AdmissionError::UnqualifiedServer => wrong("the database server is not qualified"),
     })?;
-    let service = Service::new(database, checks, withdrawals, &config.instance, floor)
-        .map_err(|_| wrong("invalid instance"))?;
+    let service = Service::new(
+        database,
+        checks,
+        withdrawals,
+        config.locked_by_app,
+        &config.instance,
+        floor,
+    )
+    .map_err(|_| wrong("invalid instance"))?;
     Ok((endpoint, service))
 }
 

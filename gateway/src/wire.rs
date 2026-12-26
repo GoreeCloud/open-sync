@@ -52,6 +52,11 @@ pub struct Scope {
     profile: String,
     name: String,
 }
+impl Scope {
+    pub fn app(&self) -> &str {
+        &self.app
+    }
+}
 impl From<Scope> for Collection {
     fn from(s: Scope) -> Self {
         Self {
@@ -98,6 +103,15 @@ fn base64<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<u8>, D::Error> {
     STANDARD
         .decode(text)
         .map_err(|_| D::Error::custom("base64"))
+}
+impl Change {
+    /// Whether the content has the form of a locked value. A deletion has none.
+    pub fn is_locked(&self) -> bool {
+        match &self.op {
+            Op::Put(body) => open_sync_sealing::is_sealed(body),
+            Op::Delete => true,
+        }
+    }
 }
 impl From<Change> for Mutation {
     fn from(c: Change) -> Self {
