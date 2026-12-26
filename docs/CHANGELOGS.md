@@ -1,8 +1,8 @@
 # Change log
 
-**Internal document revision:** rev.7
+**Internal document revision:** rev.8
 
-**Last edited:** 2026-12-25T00:49:29+00:00
+**Last edited:** 2026-12-26T16:35:51+00:00
 
 There is no release yet, so changes are listed by the day they were merged, newest first. No version numbers, no upgrade path: every database and ledger so far was disposable.
 
@@ -17,10 +17,14 @@ There is no release yet, so changes are listed by the day they were merged, newe
 - **HTTP interface, December 23, 2026:** the gateway speaks HTTP instead of one JSON line for each connection. The JSON itself is unchanged.
 - **Database grants, December 23, 2026:** the recovery fence table and the answer of `open-sync-fence` have a new format. There is no migration.
 
+## 2026-12-26
+
+- Add a library that locks an app's content on the device; no app uses it yet
+
 ## 2026-12-24
 
-- Keep strangers from using up the gateway's places, by address and before a request is read
-- Keep a stopped gateway from filling the proxy's log
+- Keep strangers from using up the gateway's places, by address and before a request is read ([#53](https://github.com/GoreeCloud/open-sync/pull/53))
+- Keep a stopped gateway from filling the proxy's log ([#53](https://github.com/GoreeCloud/open-sync/pull/53))
 - Delete a person's data for an app 30 days after they withdrew consent ([#52](https://github.com/GoreeCloud/open-sync/pull/52))
 - Let a person delete everything they keep for an app, on every device, so that no old backup brings it back ([#51](https://github.com/GoreeCloud/open-sync/pull/51))
 - Record conflicts of records that were changed more than 2,048 times ([#51](https://github.com/GoreeCloud/open-sync/pull/51))
