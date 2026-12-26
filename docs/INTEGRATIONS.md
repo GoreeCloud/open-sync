@@ -1,8 +1,8 @@
 # Integrations
 
-**Internal document revision:** rev.7
+**Internal document revision:** rev.8
 
-**Last edited:** 2026-12-25T00:49:29+00:00
+**Last edited:** 2026-12-26T16:35:51+00:00
 
 What Open Sync connects to, and how far each connection is proven. "Tested" means disposable services and synthetic people only.
 
@@ -25,6 +25,7 @@ The missing integrations block Anchor status.
 | --- | --- | --- |
 | PostgreSQL | Stores synchronized state | Tested over a private local socket. Remote databases are not. See the [adapter](../adapters/postgres/README.md) |
 | Caddy 2.11.9 | HTTPS in front of the gateway | Tested with the [settings provided](../gateway/README.md#https-proxy). Any proxy that names each request's address and collects whole answers should work, but only Caddy was tested |
+| RustCrypto | Locks content on the device | In the [sealing library](../sealing/README.md#libraries), in the versions that GoreeCloud Vault uses. Compared with libsodium in tests |
 | SQLite | Offline queue on a device, recovery ledger and witness | Tested through Python's standard library. See the [reference](../storage/sqlite/README.md) |
 
 Rust libraries are pinned in the lockfile of each crate. The core crate has none.

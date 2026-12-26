@@ -1,8 +1,8 @@
 # Implemented features
 
-**Internal document revision:** rev.7
+**Internal document revision:** rev.8
 
-**Last edited:** 2026-12-25T00:49:29+00:00
+**Last edited:** 2026-12-26T16:35:51+00:00
 
 Everything here is an experimental reference, tested on Linux with synthetic people and disposable services. Nothing is released or deployed, and no real data should be used. Evidence is in the pull requests listed in the [change log](CHANGELOGS.md).
 
@@ -25,6 +25,8 @@ Everything here is an experimental reference, tested on Linux with synthetic peo
 **Gateway program (experimental):** [`open-sync-gateway`](../gateway/README.md) joins storage, sign-in and approved devices, and serves devices over HTTP on a private local socket. People take turns, so one person's devices cannot hold up another's; see [fair turns](../gateway/README.md#fair-turns). Its launcher recovers first, hands over a new epoch, passes on new approvals to the database and the program, and stops the program when it is superseded. Tested end to end with the real client queue, a disposable database, a stand-in for Identity and GoreeShield, and a disposable HTTPS proxy, and with the disposable GoreeCloud Identity engine. Not deployed, and not ready for the public internet.
 
 **Limits for strangers (experimental):** the gateway decides by address, before it reads a request, who has to wait when it gets crowded. Addresses where somebody signed in lately keep places that strangers cannot take, and a new address has a limited number of tries. Tested with floods from one and from many addresses through a real HTTPS proxy on one computer. See the [rules and what they cannot do](../gateway/README.md#strangers).
+
+**Locking on the device (experimental library):** [`sealing`](../sealing/README.md) locks a value for exactly one app, record and version with a key that comes from the person's sync code. The server never sees code or key. A second implementation with another library gives exactly the same results. No app uses it yet, and the server still accepts content that is not locked.
 
 **Native PostgreSQL adapter (experimental):** [`adapters/postgres`](../adapters/postgres/README.md) implements the gateway storage contract through a native driver over a private local Unix-domain socket. It refuses over-privileged logins and non-durable servers, bounds every operation with one deadline, validates every response and never retries a write. The live contract and the persistent client scenarios run against a disposable database in the required postgres-contract check. Remote databases, TLS, production credentials, pooling, load and distributed fencing are not qualified.
 

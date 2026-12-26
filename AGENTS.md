@@ -1,8 +1,8 @@
 # Open Sync repository engineering guidance
 
-**Internal document revision:** rev.2
+**Internal document revision:** rev.3
 
-**Last edited:** 2026-12-23T13:33:44+00:00
+**Last edited:** 2026-12-26T16:35:51+00:00
 
 ## Scope and ownership
 
@@ -31,6 +31,9 @@ private governance, infrastructure or credentials.
   private local socket, with settings for an HTTPS proxy, run by `storage/sqlite/gateway_launcher.py`. Own toolchain pin and
   lockfile. It must stay closed until a recovery hands over a new epoch.
   `open-sync-operator` checks who may change the approved devices.
+- `sealing/`: experimental library that locks content on the device. Own toolchain
+  pin and lockfile. Its format may only change with a new version number, and
+  `second.py` must stay independent of it.
 - `storage/sqlite/`: private offline queue, replica, recovery authority/witness,
   continuity observation, broker and local ownership reference.
 - `tests/integration/`: synthetic cross-language client/gateway conformance.

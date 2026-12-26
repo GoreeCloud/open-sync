@@ -1,8 +1,8 @@
 # Planned features
 
-**Internal document revision:** rev.7
+**Internal document revision:** rev.8
 
-**Last edited:** 2026-12-25T00:49:29+00:00
+**Last edited:** 2026-12-26T16:35:51+00:00
 
 Nothing here is finished. Parts of the later list exist as tested references; see [implemented features](IMPLEMENTED%20FEATURES.md).
 
@@ -10,7 +10,7 @@ Nothing here is finished. Parts of the later list exist as tested references; se
 
 | Feature | Needs first | Done when |
 | --- | --- | --- |
-| Encryption by the device | A reviewed, maintained library and a recovery policy | The server stores only what it cannot read, and a lost device does not mean lost data |
+| Encryption by the device | The [sealing library](../sealing/README.md), which exists | The server refuses content that is not locked, and a person can change their code without losing anything, shown by tests |
 | First client library | The items above | A real app passes the shared conformance tests offline and online |
 
 ## Later
