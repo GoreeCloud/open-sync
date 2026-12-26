@@ -1,8 +1,8 @@
 # Open Sync gateway program
 
-**Internal document revision:** rev.11
+**Internal document revision:** rev.12
 
-**Last edited:** 2026-12-25T00:49:29+00:00
+**Last edited:** 2026-12-26T17:04:20+00:00
 
 `open-sync-gateway` joins the [PostgreSQL adapter](../adapters/postgres/README.md), the [Identity adapter](../adapters/identity/README.md) and the core gateway into one program. It speaks HTTP on a private Unix socket. Devices elsewhere reach it through an [HTTPS proxy](#https-proxy). It is experimental, tested with synthetic people and disposable services, and not deployed.
 
@@ -56,13 +56,16 @@ One JSON file that only its owner can change. Every setting is required, and an 
     "address": "https://privacy.example.invalid", "audience": "shield-api", "scope": "shield.consent.read",
     "purposes": {"browser": "PURPOSE"}, "roots_file": "FILE"
   },
-  "withdrawals": {"client": "opensync-cleanup", "scope": "shield.withdrawals.read", "key_file": "FILE"}
+  "withdrawals": {"client": "opensync-cleanup", "scope": "shield.withdrawals.read", "key_file": "FILE"},
+  "locked_by_app": []
 }
 ```
 
 `consent` names GoreeShield and its purpose for each app. An app that is missing there is never synchronized. The gateway starts without GoreeShield, and refuses every read and write until it answers. See [consent](../adapters/identity/README.md#consent).
 
 `withdrawals` is the program's second sign-in at Identity, used only to ask GoreeShield [since when someone has withdrawn](../docs/PROTOCOL.md#deleting-30-days-after-a-withdrawal). It needs a client and a key of its own, because the client that serves devices can never act for itself. In Identity, register it with `service_access.py service-client --client-id opensync-cleanup --scope shield.withdrawals.read --public-keys FILE`. In GoreeShield, list it under `deleters`.
+
+`locked_by_app` lists apps that lock their content in a form of their own, such as `vault`. For every other app, the gateway refuses content that does not have the form of the [sealing library](../sealing/README.md), so that a mistake in an app cannot leave readable data here. It checks the form only: it has no key and cannot tell whether something is really locked.
 
 The socket's directory must be private to one user. That user's programs can connect, but each request still needs a sign-in and a device secret.
 
@@ -121,6 +124,7 @@ The token and the secret belong in the body only, because proxies log addresses 
 | --- | --- |
 | `unauthenticated` | Sign in again. If that does not help, the device is not approved |
 | `insufficient_scope`, `denied` | Ask the operator |
+| `not_locked` | The app sent content that was not [locked](../sealing/README.md) first. Nothing was stored. Correct the app |
 | `consent_required` | The person has not agreed to sync this app, or withdrew. Stop, keep the local data, and point to the Privacy Center |
 | `identity_unavailable`, `consent_unavailable`, `retry` | Try the same request again later |
 | `busy` | This device or person has enough requests waiting already. Nothing changed. Ask again after `retry_after` seconds |
@@ -212,6 +216,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --bins --examples
 (cd ../adapters/postgres && cargo build --locked --bins)
+(cd ../sealing && cargo build --locked --example exchange)
 bash test.sh
 ```
 

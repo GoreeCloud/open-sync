@@ -2,7 +2,7 @@
 //! the secrets, two client keys for Identity, stay in files of their own.
 use crate::Stop;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -15,6 +15,8 @@ pub struct Config {
     pub identity: Identity,
     pub consent: Consent,
     pub withdrawals: Withdrawals,
+    /// Apps that lock their content in a form of their own, such as a vault.
+    pub locked_by_app: BTreeSet<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

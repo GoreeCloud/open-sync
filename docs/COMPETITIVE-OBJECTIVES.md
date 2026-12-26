@@ -1,8 +1,8 @@
 # Competitive objectives
 
-**Internal document revision:** rev.1
+**Internal document revision:** rev.2
 
-**Last edited:** 2026-12-23T13:00:53+00:00
+**Last edited:** 2026-12-26T17:04:20+00:00
 
 I am establishing Open Sync as the mandatory cloud-based application-state synchronization platform for the GoreeCloud ecosystem, distinct from GoreeCloud Sync. It is the sixth MIPS platform under the founder's December 8, 2026 mandate.
 
@@ -26,7 +26,7 @@ Checked at their own repositories and documentation on December 23, 2026. This i
 
 ## Where Open Sync is behind
 
-- **Encryption:** Mozilla's servers cannot read what they store. Open Sync's can, until device encryption exists.
+- **Encryption:** Mozilla's servers cannot read what they store. Open Sync's gateway refuses content that is not [locked on the device](../sealing/README.md), but no app uses that yet.
 - **Client libraries:** there are none yet.
 - **Merging:** Open Sync reports a conflict and lets the app decide. It has no automatic merge.
 - **Proof in use:** no real people, load tests or production operation.

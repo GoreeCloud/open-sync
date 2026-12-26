@@ -28,7 +28,7 @@ sys.path.insert(0,str(STORAGE))
 from queue_store import Queue
 from recovery_witness import WitnessedAuthority
 
-CID,DATABASE,PROGRAMS,IDENTITY,CADDY=(sys.argv.pop(1) for _ in range(5))
+CID,DATABASE,PROGRAMS,IDENTITY,CADDY,SEALING=(sys.argv.pop(1) for _ in range(6))
 INSTANCE="fixture-instance"
 SCOPE={"app":"browser","profile":"default","name":"settings"}
 COLLECTION="/".join(SCOPE.values())
@@ -38,6 +38,32 @@ def docker(*args,**kw):
 def sql(query):
     return docker("exec","-i",CID,"psql","-X","-qAt","-v","ON_ERROR_STOP=1","-U","postgres",
                   "-d","opensync_fixture",input=query)
+
+def locked(content):
+    """Has the form of a locked value and is none. The server cannot tell; that
+    real ones work as well is shown with the real library."""
+    seed=hashlib.sha512(content).digest()
+    filled=content+b"\x80"
+    return b"GCSYNC\x01\x01"+seed[:40]+filled+bytes(-len(filled)%256)+seed[40:56]
+# The most that fits into one record.
+FULL=65279
+
+class Sealing:
+    """The real library, as an app on one device would use it."""
+    def __init__(self,code=None):
+        self.code=code or self.run("code")
+    def run(self,ask):
+        p=subprocess.run([SEALING],input=json.dumps(ask)+"\n",check=True,capture_output=True,text=True,timeout=20)
+        return json.loads(p.stdout)
+    def place(self,record,revision):
+        return dict(code=self.code,app=SCOPE["app"],profile=SCOPE["profile"],collection=SCOPE["name"],
+            record=record,revision=revision,schema=1)
+    def seal(self,record,revision,content):
+        return bytes.fromhex(self.run({**self.place(record,revision),"content":content.hex()}))
+    def open(self,change):
+        sealed=base64.b64decode(change["op"]["put"]).hex()
+        got=self.run({**self.place(change["record"],change["revision"]),"sealed":sealed})
+        return got if got is None else bytes.fromhex(got)
 
 class Http(http.client.HTTPConnection):
     """HTTP over a Unix socket."""
@@ -148,7 +174,7 @@ class Device:
             if not found["ok"]["more"]:break
         done=self.ask({"acknowledge":{"collection":SCOPE,"at":at}})
         return got if done=={"ok":{}} else done
-    def write(self,record,epoch=None,base=0,mid=None,body=b"synthetic"):
+    def write(self,record,epoch=None,base=0,mid=None,body=locked(b"synthetic")):
         epoch=self.test.epoch if epoch is None else epoch
         return self.ask({"push":{"collection":SCOPE,"epoch":epoch,"changes":[{"id":mid or record,
             "record":record,"base":base,"schema":1,"op":{"put":base64.b64encode(body).decode()}}]}})
@@ -178,7 +204,8 @@ class Program(unittest.TestCase):
                 "key_file":str(self.root/"identity"/"client.key"),"roots_file":str(self.root/"identity"/"roots.pem")},
             "consent":{"address":self.identity.issuer.removesuffix("/a"),"audience":"shield-api","scope":"shield.consent.read",
                 "purposes":{"browser":"demo-app-sync"},"roots_file":str(self.root/"identity"/"roots.pem")},
-            "withdrawals":{"client":"opensync-cleanup","scope":"shield.withdrawals.read","key_file":str(self.root/"identity"/"cleaner.key")}}
+            "withdrawals":{"client":"opensync-cleanup","scope":"shield.withdrawals.read","key_file":str(self.root/"identity"/"cleaner.key")},
+            "locked_by_app":[]}
         self.configure()
         self.operators=self.root/"operators.json"
         self.operators.write_text(json.dumps({"issuer":self.identity.issuer,"audience":"opensync-api",
@@ -341,7 +368,7 @@ class Program(unittest.TestCase):
         self.assertEqual(phone.write("one"),{"ok":{"receipts":[{"position":1,"revision":1}]}})
         # A lost answer is retried with the same change and gets the same receipt.
         self.assertEqual(phone.write("one"),{"ok":{"receipts":[{"position":1,"revision":1}]}})
-        self.assertEqual(phone.write("one",body=b"other"),{"error":"replay_mismatch"})
+        self.assertEqual(phone.write("one",body=locked(b"other")),{"error":"replay_mismatch"})
         self.assertEqual(phone.write("one",mid="again"),
             {"error":"conflict","id":"again","record":"one","current":1,"committed":1})
         self.assertEqual(blair.read(),[])
@@ -738,7 +765,7 @@ class Program(unittest.TestCase):
         self.addCleanup(q.close)
         q.claim_dispatch()
         for i in range(3):
-            q.enqueue(self.epoch,dict(id=f"m{i}",record=f"r{i}",base=0,schema=1,op="put",payload="0"+str(i)))
+            q.enqueue(self.epoch,dict(id=f"m{i}",record=f"r{i}",base=0,schema=1,op="put",payload=locked(b"%d"%i).hex()))
         self.assertEqual(laptop.read(),[])
         self.assertIn("ok",laptop.write("from-laptop"))
         def page(at):
@@ -764,7 +791,7 @@ class Program(unittest.TestCase):
         self.assertEqual((position,[r[0] for r in records]),(4,["from-laptop","r0","r1","r2"]))
         self.assertEqual(laptop.read(),["from-laptop","r0","r1","r2"])
         # The laptop deletes everything while the phone still has something to send.
-        q.enqueue(self.epoch,dict(id="late",record="r9",base=0,schema=1,op="put",payload="09"))
+        q.enqueue(self.epoch,dict(id="late",record="r9",base=0,schema=1,op="put",payload=locked(b"9").hex()))
         self.assertEqual(self.forget(laptop),{"ok":{}})
         q.begin_bootstrap(self.epoch)
         events,at,more,start=page(None)
@@ -805,7 +832,7 @@ class Program(unittest.TestCase):
         self.identity.ask("down","yes")
         fails("unavailable")
         self.identity.ask("down","no")
-        for key,value in (("listen",os.path.relpath(self.endpoint)),("listen",str(self.root/"shared"/"g.sock")),("extra",1),
+        for key,value in (("listen",os.path.relpath(self.endpoint)),("listen",str(self.root/"shared"/"g.sock")),("extra",1),("locked_by_app",None),("locked_by_app","vault"),
                 ("postgres",{**self.settings["postgres"],"login":"postgres"}),
                 ("postgres",{**self.settings["postgres"],"deadline_seconds":11}),
                 ("identity",{**self.settings["identity"],"audience":"other"}),
@@ -828,6 +855,40 @@ class Program(unittest.TestCase):
         fails("configuration")
         self.endpoint.unlink()
         self.serve()
+
+    def stored_bytes(self):
+        """Everything the database keeps, as one text."""
+        return docker("exec",CID,"pg_dump","-U","postgres","--data-only","--schema=open_sync","opensync_fixture")
+
+    def test_the_server_stores_only_what_it_cannot_read(self):
+        self.approve(self.phone);self.approve(self.laptop)
+        self.serve()
+        phone,laptop=self.phone.sign_in(),self.laptop.sign_in()
+        self.assertEqual((phone.read(),laptop.read()),([],[]))
+        content=b"https://example.invalid/a-private-address"
+        # An app that forgot to lock its content cannot leave it on the server.
+        for body in (content,b"{}",b"GCSYNC"+content,locked(content)[:-1]):
+            self.assertEqual(phone.write("theme",body=body),{"error":"not_locked"})
+        self.assertEqual(phone.read(),[])
+        # One person, two devices, one code. Another device changes what the first one wrote.
+        mine=Sealing()
+        hers=Sealing(mine.code)
+        first=mine.seal("theme",1,content)
+        self.assertIn("ok",phone.write("theme",body=first))
+        def changes(device):
+            return device.ask({"pull":{"collection":SCOPE,"limit":10}})["ok"]["changes"]
+        self.assertEqual([hers.open(c) for c in changes(laptop)],[content])
+        self.assertIn("ok",laptop.write("theme",base=1,mid="next",body=hers.seal("theme",2,b"second-"+content)))
+        found,=changes(phone)
+        self.assertEqual(mine.open(found),b"second-"+content)
+        # Somebody else's code opens nothing, and the old value does not pass for the new one.
+        self.assertIsNone(Sealing().open(found))
+        self.assertIsNone(mine.open({**found,"op":{"put":base64.b64encode(first).decode()}}))
+        kept=self.stored_bytes()
+        self.assertIn(b"GCSYNC".hex(),kept)
+        for text in (content,b"private-address",mine.code.encode(),mine.code.replace("-","").encode()):
+            self.assertNotIn(text.decode(),kept)
+            self.assertNotIn(text.hex(),kept)
 
     def test_one_gateway_at_a_time_and_none_without_its_launcher(self):
         self.approve(self.phone)
@@ -877,7 +938,7 @@ class Program(unittest.TestCase):
         self.assertEqual(self.post(good,address="/v1?token="+phone.token)[0],404)
         self.assertEqual(self.post(good,kind="text/plain")[0],415)
         self.assertTrue(self.raw(b"nonsense\r\n\r\n").startswith(b"HTTP/1.1 400 "))
-        big=phone.read()==[] and phone.write("big",body=os.urandom(64*1024))
+        big=phone.read()==[] and phone.write("big",body=locked(os.urandom(FULL)))
         self.assertIn("ok",big)
         # Unfinished requests of other programs here leave room for this one.
         with self.unfinished([Http(self.endpoint) for _ in range(20)]):
@@ -940,7 +1001,7 @@ class Program(unittest.TestCase):
         phone,laptop=self.phone.sign_in(),self.laptop.sign_in()
         self.assertEqual(phone.read(),[])
         # The largest batch there is, sent and read back.
-        bodies=[os.urandom(64*1024) for _ in range(32)]
+        bodies=[locked(os.urandom(FULL)) for _ in range(32)]
         changes=[{"id":f"m{i}","record":f"r{i}","base":0,"schema":1,"op":{"put":base64.b64encode(b).decode()}}
             for i,b in enumerate(bodies)]
         push={"push":{"collection":SCOPE,"epoch":self.epoch,"changes":changes}}

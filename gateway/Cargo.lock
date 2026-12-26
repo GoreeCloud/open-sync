@@ -644,6 +644,7 @@ dependencies = [
  "open-sync-core",
  "open-sync-identity",
  "open-sync-postgres",
+ "open-sync-sealing",
  "rcgen",
  "rustls",
  "serde",
@@ -673,6 +674,10 @@ dependencies = [
  "tokio",
  "tokio-postgres",
 ]
+
+[[package]]
+name = "open-sync-sealing"
+version = "0.0.1"
 
 [[package]]
 name = "parking_lot"

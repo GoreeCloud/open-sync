@@ -1,13 +1,14 @@
 # Change log
 
-**Internal document revision:** rev.8
+**Internal document revision:** rev.9
 
-**Last edited:** 2026-12-26T16:35:51+00:00
+**Last edited:** 2026-12-26T17:04:20+00:00
 
 There is no release yet, so changes are listed by the day they were merged, newest first. No version numbers, no upgrade path: every database and ledger so far was disposable.
 
 ## Breaking changes
 
+- **Locked content, December 26, 2026:** the gateway refuses content that is not locked with the [sealing library](../sealing/README.md). Its configuration needs `locked_by_app`, a list of apps that lock their content in another way. A record holds at most 65,279 bytes of content.
 - **Limits for strangers, December 24, 2026:** `open-sync.caddy` no longer collects requests, and a proxy must name the address of each request in `X-Forwarded-For`. A client must handle the statuses 429 and 503 with `Retry-After`.
 - **Deletion after a withdrawal, December 24, 2026:** the gateway's configuration needs a `withdrawals` section with its own Identity client, and GoreeShield must list that client. The recovery ledger and its witness have format 5; there is no upgrade.
 - **Deletion, December 24, 2026:** the database, the recovery ledger with its witness (format 4) and the client queue (version 7) keep where a collection was deleted. Only the client queue upgrades by itself. A client must read `start` in every `pull` answer.
@@ -19,7 +20,8 @@ There is no release yet, so changes are listed by the day they were merged, newe
 
 ## 2026-12-26
 
-- Add a library that locks an app's content on the device; no app uses it yet
+- Refuse content that is not locked, so that an app cannot leave readable data on the server by mistake
+- Add a library that locks an app's content on the device ([#54](https://github.com/GoreeCloud/open-sync/pull/54))
 
 ## 2026-12-24
 
