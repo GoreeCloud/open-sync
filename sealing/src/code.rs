@@ -81,7 +81,7 @@ impl SyncCode {
     }
 
     /// The key of one app, or nothing if Open Sync allows no such name.
-    pub fn app_key(&self, app: &str) -> Option<AppKey> {
+    pub(crate) fn app_key(&self, app: &str) -> Option<AppKey> {
         let mut hash =
             Blake2bMac::<U48>::new_with_salt_and_personal(Some(&*self.0), &[], PURPOSE).ok()?;
         Mac::update(&mut hash, app.as_bytes());
@@ -101,9 +101,10 @@ pub(crate) fn is_name(name: &str) -> bool {
     (1..=96).contains(&name.len()) && name.bytes().all(allowed)
 }
 
-/// Opens and locks the values of one app of one person.
+/// Opens and locks the values of one app of one person. Apps use [`crate::Keys`],
+/// which also knows what to do when the code changes.
 #[derive(Clone, Eq, PartialEq)]
-pub struct AppKey {
+pub(crate) struct AppKey {
     pub(crate) app: String,
     pub(crate) secret: Zeroizing<[u8; SECRET]>,
     name: KeyName,
@@ -114,16 +115,15 @@ impl fmt::Debug for AppKey {
     }
 }
 impl AppKey {
-    pub const STORED: usize = SECRET + NAME;
+    pub(crate) const STORED: usize = SECRET + NAME;
 
-    /// Belongs in the protected storage of the device and nowhere else.
-    pub fn to_stored(&self) -> Zeroizing<[u8; Self::STORED]> {
+    pub(crate) fn to_stored(&self) -> Zeroizing<[u8; Self::STORED]> {
         let mut out = Zeroizing::new([0; Self::STORED]);
         out[..SECRET].copy_from_slice(&*self.secret);
         out[SECRET..].copy_from_slice(&self.name.0);
         out
     }
-    pub fn from_stored(app: &str, stored: &[u8; Self::STORED]) -> Option<Self> {
+    pub(crate) fn from_stored(app: &str, stored: &[u8; Self::STORED]) -> Option<Self> {
         let (secret, name) = stored.split_first_chunk()?;
         is_name(app).then_some(Self {
             app: app.into(),
@@ -131,10 +131,10 @@ impl AppKey {
             name: KeyName(name.try_into().ok()?),
         })
     }
-    pub fn name(&self) -> KeyName {
+    pub(crate) fn name(&self) -> KeyName {
         self.name
     }
-    pub fn app(&self) -> &str {
+    pub(crate) fn app(&self) -> &str {
         &self.app
     }
 }

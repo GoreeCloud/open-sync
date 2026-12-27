@@ -1,8 +1,8 @@
 # Open Sync repository engineering guidance
 
-**Internal document revision:** rev.3
+**Internal document revision:** rev.4
 
-**Last edited:** 2026-12-26T16:35:51+00:00
+**Last edited:** 2026-12-27T05:45:01+00:00
 
 ## Scope and ownership
 
@@ -33,7 +33,8 @@ private governance, infrastructure or credentials.
   `open-sync-operator` checks who may change the approved devices.
 - `sealing/`: experimental library that locks content on the device. Own toolchain
   pin and lockfile. Its format may only change with a new version number, and
-  `second.py` must stay independent of it.
+  `second.py` must stay independent of it. `Keys::ready` must stay the only way
+  to lock anything.
 - `storage/sqlite/`: private offline queue, replica, recovery authority/witness,
   continuity observation, broker and local ownership reference.
 - `tests/integration/`: synthetic cross-language client/gateway conformance.

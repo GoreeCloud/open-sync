@@ -1,8 +1,8 @@
 # Planned features
 
-**Internal document revision:** rev.9
+**Internal document revision:** rev.10
 
-**Last edited:** 2026-12-26T17:04:20+00:00
+**Last edited:** 2026-12-27T05:45:01+00:00
 
 Nothing here is finished. Parts of the later list exist as tested references; see [implemented features](IMPLEMENTED%20FEATURES.md).
 
@@ -10,7 +10,7 @@ Nothing here is finished. Parts of the later list exist as tested references; se
 
 | Feature | Needs first | Done when |
 | --- | --- | --- |
-| Changing the sync code | The [sealing library](../sealing/README.md), which exists | A person can change their code without losing anything, also after an interruption and with devices that were away, shown by tests |
+| Screens for the sync code | Drawings that the founder approved. The [library](../sealing/README.md#changing-the-code) exists | A person can make, type and change their code in an app and understands what a loss means |
 | First client library | The items above | A real app passes the shared conformance tests offline and online |
 
 ## Later

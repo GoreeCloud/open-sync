@@ -90,21 +90,21 @@ def compare(program,rounds=400):
             other.stdin.write(json.dumps(question)+"\n");other.stdin.flush()
             return json.loads(other.stdout.readline())
         for n in range(rounds):
-            text=ask("code") if n%2 else written(chance.randbytes(16))
+            text=ask({"ask":"code"}) if n%2 else written(chance.randbytes(16))
             app,where=chance.choice(("browser","launcher","a","Z"*96)),place(chance,n)
             key,content=stored(read(text),app),chance.randbytes(chance.choice((0,1,40,255,256,5000,65279)))
             question={"code":text,"app":app,**where}
-            theirs=bytes.fromhex(ask({**question,"content":content.hex()}))
+            theirs=bytes.fromhex(ask({**question,"ask":"seal","content":content.hex()})["value"])
             assert unseal(key,app,where,theirs)==content
             mine=seal(key,app,where,content,chance.randbytes(24))
-            assert ask({**question,"sealed":mine.hex()})==content.hex()
+            assert ask({**question,"ask":"open","value":mine.hex()})=={"current":content.hex()}
             # Both refuse the same change.
             at=chance.randrange(len(mine)*8)
             changed=bytearray(mine);changed[at//8]^=1<<at%8
             assert unseal(key,app,where,bytes(changed)) is None
-            assert ask({**question,"sealed":changed.hex()}) is None
+            assert "error" in ask({**question,"ask":"open","value":changed.hex()})
             moved={**where,"revision":where["revision"]-1 or 2}
-            assert unseal(key,app,moved,mine) is None and ask({**question,**moved,"sealed":mine.hex()}) is None
+            assert unseal(key,app,moved,mine) is None and "error" in ask({**question,**moved,"ask":"open","value":mine.hex()})
         other.stdin.close()
     assert other.returncode==0
     print(f"Both implementations agree: {rounds} rounds, libsodium {sodium.sodium_version_string().decode()}")

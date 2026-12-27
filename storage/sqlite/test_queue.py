@@ -156,6 +156,47 @@ class QueueTests(unittest.TestCase):
         self.ready(2)
         self.q.resolve(2,"one",m("new",3));self.reopen(2)
         self.assertEqual(self.issue(self.q,2),[m("new",3)])
+    def test_hold_keeps_everything_and_sends_nothing(self):
+        for i in range(3):self.q.enqueue(1,m(f"m{i}",record=f"r{i}"))
+        self.ready()
+        self.assertEqual(len(self.issue(self.q,1,2)),2)
+        before=self.q.db.execute("SELECT id,body FROM queue ORDER BY seq").fetchall()
+        for wrong in (0,2,None):
+            with self.assertRaises(ValueError):self.q.hold(wrong)
+        self.assertEqual(len(self.issue(self.q,1)),2)
+        self.q.hold(1)
+        for _ in range(2):
+            self.assertEqual(self.q.db.execute("SELECT id,body FROM queue ORDER BY seq").fetchall(),before)
+            self.assertEqual([s for _,_,s in self.q.statuses()],["quarantined"]*3)
+            # A late answer changes nothing, and nothing goes out before the
+            # device has caught up from the beginning.
+            with self.assertRaises(ValueError):self.ack(self.q,SCOPE,1,[("m0",1,1),("m1",2,1)])
+            with self.assertRaises(ValueError):self.issue(self.q,1)
+            with self.assertRaises(ValueError):self.q.acknowledge_bootstrap(SCOPE,1,0)
+            with self.assertRaises(ValueError):self.q.resolve(1,"m0",m("n0",record="r0"))
+            self.reopen()
+        self.ready()
+        self.assertEqual(self.issue(self.q,1),[])
+        for i in range(3):
+            self.q.resolve(1,f"m{i}",m(f"n{i}",record=f"r{i}",payload="02"))
+            self.assertEqual(self.issue(self.q,1),[m(f"n{i}",record=f"r{i}",payload="02")])
+            self.ack(self.q,SCOPE,1,[(f"n{i}",i+1,1)])
+        self.assertEqual([s for _,_,s in self.q.statuses()],["superseded"]*3+["acked"]*3)
+        # Sent changes stay sent.
+        self.q.hold(1)
+        self.assertEqual([s for _,_,s in self.q.statuses()],["superseded"]*3+["acked"]*3)
+    def test_hold_after_a_conflict_and_without_ownership(self):
+        self.q.enqueue(1,m());self.q.enqueue(1,m("two",1));self.ready()
+        self.issue(self.q,1)
+        self.conflict(self.q,SCOPE,1,"one","r",1,1)
+        self.q.release_dispatch()
+        with self.assertRaises(PermissionError):self.q.hold(1)
+        self.assertEqual([s for _,_,s in self.q.statuses()],["conflict","quarantined"])
+        self.q.claim_dispatch()
+        self.q.hold(1);self.reopen();self.ready()
+        self.assertEqual([s for _,_,s in self.q.statuses()],["quarantined"]*2)
+        self.q.resolve(1,"two",m("new",3))
+        self.assertEqual(self.issue(self.q,1),[m("new",3)])
     def test_capacity_and_validation(self):
         with self.assertRaises(ValueError):self.q.enqueue(1,m(payload="A1"))
         with self.assertRaises(ValueError):self.q.enqueue(1,m(base=True))
