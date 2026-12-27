@@ -51,19 +51,39 @@ FULL=65279
 class Sealing:
     """The real library, as an app on one device would use it."""
     def __init__(self,code=None):
-        self.code=code or self.run("code")
+        self.code=code or self.run(dict(ask="code"))
+        self.keys=self.run(dict(ask="keys",code=self.code,app=SCOPE["app"]))
+        self.name=bytes.fromhex(self.keys)[3+32:3+48]
     def run(self,ask):
         p=subprocess.run([SEALING],input=json.dumps(ask)+"\n",check=True,capture_output=True,text=True,timeout=20)
         return json.loads(p.stdout)
     def place(self,record,revision):
-        return dict(code=self.code,app=SCOPE["app"],profile=SCOPE["profile"],collection=SCOPE["name"],
+        return dict(keys=self.keys,app=SCOPE["app"],profile=SCOPE["profile"],collection=SCOPE["name"],
             record=record,revision=revision,schema=1)
     def seal(self,record,revision,content):
-        return bytes.fromhex(self.run({**self.place(record,revision),"content":content.hex()}))
+        return bytes.fromhex(self.run({**self.place(record,revision),"ask":"seal","content":content.hex()})["value"])
+    def look(self,change,held=None):
+        """What a value from the server is, and its content. `held` is what this
+        device had before, as revision and value."""
+        got=self.run({**self.place(change["record"],change["revision"]),"ask":"open","value":value(change).hex(),
+            "held":held and dict(revision=held[0],value=held[1].hex())})
+        (what,found),=got.items()
+        return what,found if what=="error" else bytes.fromhex(found)
     def open(self,change):
-        sealed=base64.b64decode(change["op"]["put"]).hex()
-        got=self.run({**self.place(change["record"],change["revision"]),"sealed":sealed})
-        return got if got is None else bytes.fromhex(got)
+        what,found=self.look(change)
+        return found if what=="current" else None
+    def again(self,record,revision,body,to,all=()):
+        """The value, locked again as revision `to`, or the unknown keys in `all`."""
+        got=self.run({**self.place(record,revision),"ask":"again","value":body.hex(),"to":to,"all":[v.hex() for v in all]})
+        return bytes.fromhex(got["value"]) if "value" in got else got
+    def change(self,how,code,all=()):
+        """The device keeps the answer, or stays as it was."""
+        keys=self.run(dict(ask=how,keys=self.keys,app=SCOPE["app"],code=code,all=[v.hex() for v in all]))
+        self.keys=keys or self.keys
+        return keys is not None
+
+def value(change):
+    return base64.b64decode(change["op"]["put"])
 
 class Http(http.client.HTTPConnection):
     """HTTP over a Unix socket."""
@@ -889,6 +909,125 @@ class Program(unittest.TestCase):
         for text in (content,b"private-address",mine.code.encode(),mine.code.replace("-","").encode()):
             self.assertNotIn(text.decode(),kept)
             self.assertNotIn(text.hex(),kept)
+
+    def everything(self,device):
+        """Catch up, and give the newest change of each record."""
+        self.assertIsInstance(device.read(),list)
+        return {c["record"]:c for c in device.ask({"pull":{"collection":SCOPE,"limit":20}})["ok"]["changes"]}
+    def catch_up(self,q,scope,device):
+        q.begin_bootstrap(self.epoch)
+        got=device.ask({"begin":{"collection":SCOPE}})
+        self.assertEqual(got,{"ok":{}})
+        found=device.ask({"pull":{"collection":SCOPE,"from":None,"limit":20}})["ok"]
+        self.assertFalse(found["more"])
+        events=[dict(cursor=c["position"],record=c["record"],revision=c["revision"],schema=c["schema"],op="put",
+            payload=value(c).hex()) for c in found["changes"]]
+        at=found["next"]
+        q.apply_page(scope,self.epoch,0,events,at["position"],False,found["start"])
+        self.assertEqual(device.ask({"acknowledge":{"collection":SCOPE,"at":at}}),{"ok":{}})
+        q.acknowledge_bootstrap(scope,self.epoch,at["position"])
+        return {c["record"]:c for c in found["changes"]}
+    def push(self,q,device,limit=32):
+        token,batch=q.issue_attempt(self.epoch,limit)
+        return token,batch,device.ask({"push":{"collection":SCOPE,"epoch":self.epoch,"changes":[dict(id=b["id"],record=b["record"],
+            base=b["base"],schema=1,op={"put":base64.b64encode(bytes.fromhex(b["payload"])).decode()}) for b in batch]}})
+
+    def test_a_new_code_after_a_loss_loses_nothing(self):
+        tablet=Device(self,"alex","tablet")
+        for device in (self.phone,self.laptop,tablet):self.approve(device)
+        first_gateway=self.serve()
+        phone,laptop=self.phone.sign_in(),self.laptop.sign_in()
+        tablet.sign_in()
+        first=Sealing()
+        old=first.code
+        on_phone,on_laptop,on_tablet=first,Sealing(old),Sealing(old)
+        self.assertEqual(phone.read(),[])
+        for record in ("home","theme","zoom"):
+            self.assertIn("ok",phone.write(record,body=on_phone.seal(record,1,b"first "+record.encode())))
+
+        # The laptop changes two things. The first arrives, but its answer does
+        # not. Then the laptop is away.
+        scope=(INSTANCE,self.account(laptop),"laptop",*SCOPE.values())
+        q=Queue(self.root/"queue.sqlite",scope,self.epoch)
+        self.addCleanup(q.close)
+        q.claim_dispatch()
+        kept={r:(c["revision"],value(c)) for r,c in self.catch_up(q,scope,laptop).items()}
+        sent=on_laptop.seal("theme",2,b"from the laptop")
+        unsent=on_laptop.seal("tabs",1,b"made on the train")
+        q.enqueue(self.epoch,dict(id="a",record="theme",base=1,schema=1,op="put",payload=sent.hex()))
+        q.enqueue(self.epoch,dict(id="b",record="tabs",base=0,schema=1,op="put",payload=unsent.hex()))
+        self.assertIn("ok",self.push(q,laptop,1)[2])
+
+        # The tablet is lost. It is removed, and the phone makes a new code.
+        self.assertEqual(self.supervise("remove-device","--account",self.account(tablet),"--device","tablet")[0],0)
+        # There is only ever one gateway, so the next one waits for this.
+        self.assertEqual(self.ended(first_gateway),("superseded",1))
+        self.serve()
+        self.assertEqual(tablet.read(),{"error":"unauthenticated"})
+        held={}
+        for record,c in self.everything(phone).items():
+            self.assertEqual(on_phone.look(c)[0],"current")
+            held[record]=(c["revision"],value(c))
+        self.assertEqual(sorted(held),["home","theme","zoom"])
+        new=on_phone.run(dict(ask="code"))
+        self.assertTrue(on_phone.change("start",new,[v for _,v in held.values()]))
+        self.assertFalse(on_phone.change("join",old))
+        def move(record):
+            """The phone locks one record again and writes it."""
+            revision,body=held[record]
+            body=on_phone.again(record,revision,body,revision+1,[v for _,v in held.values()])
+            self.assertIn("ok",phone.write(record,base=revision,mid=f"{record}-{revision+1}",body=body))
+            held[record]=(revision+1,body)
+        # The phone stops after one record.
+        move("home")
+
+        # The server lets somebody in who has only the tablet.
+        self.assertIn("ok",phone.write("zoom",base=1,mid="thief",body=on_tablet.seal("zoom",2,b"not from the family")))
+
+        # The laptop is back. It cannot open what is new and sends nothing.
+        q.advance(self.epoch)
+        found=self.catch_up(q,scope,laptop)
+        self.assertEqual(on_laptop.look(found["home"])[0],"error")
+        values=[value(c) for c in found.values()]
+        name=on_phone.seal("x",1,b"")[8:24]
+        self.assertEqual(on_laptop.again("tabs",1,unsent,1,values),{"unknown":[name.hex()]})
+        self.assertFalse(on_laptop.change("start",on_laptop.run(dict(ask="code")),values))
+        # It has already taken what the thief wrote, as nobody could tell. The
+        # new code ends that.
+        self.assertEqual(on_laptop.look(found["zoom"]),("current",b"not from the family"))
+        kept={r:(c["revision"],value(c)) for r,c in found.items() if r!="home"}|{"home":kept["home"]}
+        q.hold(self.epoch)
+        self.assertTrue(on_laptop.change("join",new))
+        found=self.catch_up(q,scope,laptop)
+        self.assertEqual({r:on_laptop.look(c,kept.get(r)) for r,c in found.items()},{"home":("current",b"first home"),
+            "theme":("waiting",b"from the laptop"),"zoom":("waiting",b"not from the family")})
+        # What had arrived is not sent twice. What had not is locked again.
+        self.assertEqual(value(found["theme"]),sent)
+        self.assertEqual([s for _,_,s in q.statuses()],["quarantined"]*2)
+        body=on_laptop.again("tabs",1,unsent,1,[value(c) for c in found.values()])
+        q.resolve(self.epoch,"b",dict(id="b2",record="tabs",base=0,schema=1,op="put",payload=body.hex()))
+        token,batch,got=self.push(q,laptop)
+        self.assertEqual([b["id"] for b in batch],["b2"])
+        q.acknowledge(scope,self.epoch,[("b2",r["position"],r["revision"]) for r in got["ok"]["receipts"]],attempt=token)
+
+        # The phone goes on where it stopped. The thief's change is new to it, so
+        # the person sees it, and what was there before stays.
+        found=self.everything(phone)
+        self.assertEqual({r:on_phone.look(c,held.get(r)) for r,c in found.items()},{"home":("current",b"first home"),
+            "theme":("before",b"from the laptop"),"tabs":("current",b"made on the train"),"zoom":("late",b"not from the family")})
+        move("theme")
+        body=on_phone.again("zoom",*held["zoom"],3)
+        self.assertIn("ok",phone.write("zoom",base=2,mid="zoom-3",body=body))
+
+        # Both devices have the same, and only the new code opens it.
+        want={"home":b"first home","theme":b"from the laptop","tabs":b"made on the train","zoom":b"first zoom"}
+        for device,keys in ((phone,on_phone),(laptop,on_laptop),(laptop,Sealing(new))):
+            self.assertEqual({r:keys.open(c) for r,c in self.everything(device).items()},want)
+        for c in self.everything(phone).values():
+            self.assertEqual(on_tablet.look(c)[0],"error")
+        stored=self.stored_bytes()
+        self.assertIn(name.hex(),stored)
+        self.assertNotIn(first.name.hex(),stored)
 
     def test_one_gateway_at_a_time_and_none_without_its_launcher(self):
         self.approve(self.phone)

@@ -54,8 +54,9 @@ impl From<NoRandomness> for SealError {
 pub enum OpenError {
     /// Not a locked value, or one of a later version of this format.
     UnknownForm,
-    /// It names another key, so the code may have been changed. Send nothing
-    /// before the person has said so. The name is not proven.
+    /// It names a key that this device does not know, so the code may have been
+    /// changed. [`Keys::ready`](crate::Keys::ready) keeps the app from sending
+    /// until the person has settled that. The name is not proven.
     OtherKey(KeyName),
     /// Changed, cut, from another place or version, or not really locked with
     /// the key that it names. Which one is not known.
@@ -69,7 +70,7 @@ impl AppKey {
 
     /// Locks a value with a new random number. The same content never looks the
     /// same twice.
-    pub fn seal(&self, place: &Place<'_>, content: &[u8]) -> Result<Vec<u8>, SealError> {
+    pub(crate) fn seal(&self, place: &Place<'_>, content: &[u8]) -> Result<Vec<u8>, SealError> {
         let mut nonce = [0; NONCE];
         getrandom::fill(&mut nonce).map_err(|_| NoRandomness)?;
         self.seal_with(nonce, place, content)
@@ -105,7 +106,11 @@ impl AppKey {
         Ok([&head[..], &locked].concat())
     }
 
-    pub fn open(&self, place: &Place<'_>, value: &[u8]) -> Result<Zeroizing<Vec<u8>>, OpenError> {
+    pub(crate) fn open(
+        &self,
+        place: &Place<'_>,
+        value: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, OpenError> {
         let parts = parts(value).ok_or(OpenError::UnknownForm)?;
         if parts.key != self.name() {
             return Err(OpenError::OtherKey(parts.key));

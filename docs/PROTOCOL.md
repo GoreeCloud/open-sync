@@ -1,8 +1,8 @@
 # Experimental v1 protocol model
 
-**Internal document revision:** rev.4
+**Internal document revision:** rev.5
 
-**Last edited:** 2026-12-26T17:04:20+00:00
+**Last edited:** 2026-12-27T05:45:01+00:00
 
 This repository contains an in-memory synthetic reference engine, not a production sync service. The trusted synthetic principal is a test input; it is not an identity or authentication mechanism.
 
@@ -58,6 +58,7 @@ The server is meant to store only what it cannot read. An app locks each value o
 - **A value belongs to one revision,** the one after its `base`. After a conflict, the app locks the content again.
 - **A retry** sends exactly the same bytes, so the queue keeps the locked value.
 - **Deletions** and all names stay visible to the server.
+- **A new sync code** changes nothing on the server. The devices lock every value again as an ordinary new revision. See [changing the code](../sealing/README.md#changing-the-code).
 
 ## Forgetting replaced versions
 

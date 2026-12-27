@@ -1,13 +1,14 @@
 # Change log
 
-**Internal document revision:** rev.9
+**Internal document revision:** rev.10
 
-**Last edited:** 2026-12-26T17:04:20+00:00
+**Last edited:** 2026-12-27T05:45:01+00:00
 
 There is no release yet, so changes are listed by the day they were merged, newest first. No version numbers, no upgrade path: every database and ledger so far was disposable.
 
 ## Breaking changes
 
+- **Changing the code, December 27, 2026:** apps use `Keys` of the sealing library in place of `AppKey`, which is no longer public, and need its `Sender` to lock anything. Stored app keys of the earlier version cannot be read. The format of locked values is unchanged.
 - **Locked content, December 26, 2026:** the gateway refuses content that is not locked with the [sealing library](../sealing/README.md). Its configuration needs `locked_by_app`, a list of apps that lock their content in another way. A record holds at most 65,279 bytes of content.
 - **Limits for strangers, December 24, 2026:** `open-sync.caddy` no longer collects requests, and a proxy must name the address of each request in `X-Forwarded-For`. A client must handle the statuses 429 and 503 with `Retry-After`.
 - **Deletion after a withdrawal, December 24, 2026:** the gateway's configuration needs a `withdrawals` section with its own Identity client, and GoreeShield must list that client. The recovery ledger and its witness have format 5; there is no upgrade.
@@ -18,9 +19,13 @@ There is no release yet, so changes are listed by the day they were merged, newe
 - **HTTP interface, December 23, 2026:** the gateway speaks HTTP instead of one JSON line for each connection. The JSON itself is unchanged.
 - **Database grants, December 23, 2026:** the recovery fence table and the answer of `open-sync-fence` have a new format. There is no migration.
 
+## 2026-12-27
+
+- Let a person change their sync code without losing anything
+
 ## 2026-12-26
 
-- Refuse content that is not locked, so that an app cannot leave readable data on the server by mistake
+- Refuse content that is not locked, so that an app cannot leave readable data on the server by mistake ([#55](https://github.com/GoreeCloud/open-sync/pull/55))
 - Add a library that locks an app's content on the device ([#54](https://github.com/GoreeCloud/open-sync/pull/54))
 
 ## 2026-12-24

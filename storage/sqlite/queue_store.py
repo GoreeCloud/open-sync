@@ -439,11 +439,30 @@ class Queue:
             self._validate_existing_schema(self._scope,epoch)
             if not integer(epoch,1) or epoch!=self._meta()[0]:
                 raise ValueError("stale bootstrap")
-            self.db.execute("UPDATE meta SET ready=0 WHERE singleton=1")
-            self.db.execute("DELETE FROM dispatch_attempt")
-            self.db.execute("DELETE FROM staging")
-            self.db.execute("UPDATE checkpoint SET epoch=?,position=0,started=1,complete=0 WHERE singleton=1",(epoch,))
-            self.db.execute("UPDATE applied SET changes=0 WHERE singleton=1")
+            self._begin(epoch)
+
+    def _begin(self,epoch):
+        self.db.execute("UPDATE meta SET ready=0 WHERE singleton=1")
+        self.db.execute("DELETE FROM dispatch_attempt")
+        self.db.execute("DELETE FROM staging")
+        self.db.execute("UPDATE checkpoint SET epoch=?,position=0,started=1,complete=0 WHERE singleton=1",(epoch,))
+        self.db.execute("UPDATE applied SET changes=0 WHERE singleton=1")
+
+    def hold(self,epoch):
+        """Send nothing that is queued as it is, because the sync code changes.
+        Call this before the device keeps its new keys, so that no crash leaves
+        something queued that is locked with an ended code. Then catch up from the
+        beginning: an issued batch may have arrived although its answer was lost.
+        Lock what did not arrive again and queue it with resolve, one by one.
+        """
+        with self.tx():
+            self._require_dispatch_owner()
+            self._validate_existing_schema(self._scope,epoch)
+            if epoch!=self._meta()[0]:
+                raise ValueError("stale hold")
+            self._begin(epoch)
+            self.db.execute("DELETE FROM dispatch")
+            self.db.execute("UPDATE queue SET status='quarantined' WHERE status IN ('pending','conflict')")
 
     @staticmethod
     def _validate_page(epoch,after,events,next_cursor,has_more,start):
